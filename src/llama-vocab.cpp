@@ -1122,7 +1122,7 @@ struct llm_tokenizer_bpe_session {
                     continue;
                 }
 
-                const std::string str = std::string(symbol.text, symbol.n);
+                const std::string_view str(symbol.text, symbol.n);
                 const auto token = vocab.text_to_token(str);
 
                 if (token == LLAMA_TOKEN_NULL && tok_pre == LLAMA_VOCAB_PRE_TYPE_SOPRANO) {
@@ -1131,14 +1131,13 @@ struct llm_tokenizer_bpe_session {
                     for (auto j = str.begin(); j != str.end(); ++j) {
                         llama_token token_multibyte = LLAMA_TOKEN_NULL;
                         if (tokenizer.pre.byte_encode) {
-                            std::string byte_str(1, *j);
-                            token_multibyte = vocab.text_to_token(byte_str);
+                            token_multibyte = vocab.text_to_token(std::string_view(&*j, 1));
                         } else {
                             // For non-byte-encoded BPE (e.g. gemma-4), byte tokens use <0xXX> format
                             static const char * hex = "0123456789ABCDEF";
                             const uint8_t ch = (uint8_t)*j;
                             const char buf[7] = { '<', '0', 'x', hex[ch >> 4], hex[ch & 15], '>', 0 };
-                            token_multibyte = vocab.text_to_token(buf);
+                            token_multibyte = vocab.text_to_token(std::string_view(buf, 6));
                         }
                         if (token_multibyte != LLAMA_TOKEN_NULL) {
                             output.push_back(token_multibyte);
@@ -2172,7 +2171,7 @@ struct llm_tokenizer_hybriddna_session : llm_tokenizer_bpe_session {
     void tokenize(const std::string & text, std::vector<llama_token> & output) override {
         dna_begin_id = vocab.text_to_token(open_tag);
         dna_end_id   = vocab.text_to_token(close_tag);
-        dna_oov_id   = vocab.text_to_token("<oov>");
+        dna_oov_id   = vocab.text_to_token(std::string_view("<oov>", 5));
 
         // Fall back to plain BPE if the DNA pieces aren't in the vocab.
         if (dna_begin_id == LLAMA_TOKEN_NULL || dna_end_id == LLAMA_TOKEN_NULL || dna_oov_id == LLAMA_TOKEN_NULL) {
@@ -2480,7 +2479,20 @@ struct llama_vocab::impl {
 
     llama_metaspace_prepend_scheme metaspace_prepend_scheme = LLAMA_METASPACE_PREPEND_SCHEME_NEVER;
 
-    std::unordered_map<std::string, llama_token> token_to_id;
+    // transparent lookup so tokenizers can query with string_view without allocating
+    struct sv_hash {
+        typedef void is_transparent;
+        size_t operator()(std::string_view s) const {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
+    struct sv_eq {
+        typedef void is_transparent;
+        bool operator()(std::string_view a, std::string_view b) const {
+            return a == b;
+        }
+    };
+    std::unordered_map<std::string, llama_token, sv_hash, sv_eq> token_to_id;
     std::vector<token_data>                      id_to_token;
 
     std::vector<llama_token> cache_special_tokens;
@@ -4806,6 +4818,10 @@ llama_token llama_vocab::byte_to_token(uint8_t ch) const {
 }
 
 llama_token llama_vocab::text_to_token(const std::string & text) const {
+    return text_to_token(std::string_view(text));
+}
+
+llama_token llama_vocab::text_to_token(std::string_view text) const {
     GGML_ASSERT(pimpl->type != LLAMA_VOCAB_TYPE_NONE);
     auto it = pimpl->token_to_id.find(text);
     if (it != pimpl->token_to_id.end()) {
