@@ -81,3 +81,8 @@ Remaining levers, in order:
 3. Bandwidth itself: already at ~60-64 GB/s, little headroom.
 
 Note: fusion A/B (GGML_CPU_DISABLE_FUSION) changes tg by <1%, so element-wise compute is cheap; the overhead is in barriers/dispatch, not compute.
+
+
+## cp8: barrier skipping between row-local ops (2026-12-15T23:30:02Z)
+
+Skip the thread barrier between two consecutive ops when both split rows the same way, have equal row counts, and have no row-broadcast second input. Op classification table ggml_row_split_of(): CONTIG for flat contiguous-row ops (ADD/MUL/SUB/DIV/SCALE/FILL/OUT_PROD/SILU_BACK/SIGMOID_BACK/UNARY/ROPE/ACC/ADD_ID), STRIDED_ROW for i01-strided ops (NORM/RMS_NORM/SOFT_MAX/...), STRIDED_FLAT for flat-strided (CLAMP/ARGSORT/TOP_K/TOP_K_MASK). Excluded: single-thread, block-split (DUP/CPY/CONT), scatter (GET_ROWS/SET_ROWS), ne01-basis (SSM_CONV), GROUP_NORM. Forced barrier after fused ops. A/B under host load ~34: 35B tg128 16.22 (no skip) vs 16.50/16.51 (skip, -r 10) = +1.8%; dense tg flat at 55.5. An extra shortcut rule (single-slice cross-family pairs) gave ~+3.5% under lighter load but flaked test-llama-context 2/12, so it was dropped; sa==sb-only rule is 0/12 clean. Correctness: Paris check OK, ctest 5/5 known env fails only.

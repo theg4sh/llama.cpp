@@ -3263,6 +3263,88 @@ struct ggml_cplan ggml_graph_plan(
 }
 
 
+// Row-split patterns of ops that compute each output row from input rows only.
+// CONTIG: thread i gets rows [dr*i, dr*i + dr) of the flat row space.
+// STRIDED_FLAT: thread i gets flat rows i, i + nth, ...
+// STRIDED_ROW: thread i gets rows i, i + nth, ... of ne01, looping i02/i03 inside.
+// The two strided patterns differ when ne02 > 1, so they must not mix.
+enum ggml_row_split {
+    GGML_ROW_SPLIT_NONE = 0,
+    GGML_ROW_SPLIT_CONTIG,
+    GGML_ROW_SPLIT_STRIDED_FLAT,
+    GGML_ROW_SPLIT_STRIDED_ROW,
+};
+
+static enum ggml_row_split ggml_row_split_of(enum ggml_op op) {
+    switch (op) {
+        case GGML_OP_ADD:
+        case GGML_OP_ADD_ID:
+        case GGML_OP_ACC:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+        case GGML_OP_SCALE:
+        case GGML_OP_FILL:
+        case GGML_OP_OUT_PROD:
+        case GGML_OP_SILU_BACK:
+        case GGML_OP_SIGMOID_BACK:
+        case GGML_OP_UNARY:
+        case GGML_OP_ROPE:
+            return GGML_ROW_SPLIT_CONTIG;
+        case GGML_OP_NORM:
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_RMS_NORM_BACK:
+        case GGML_OP_L2_NORM:
+        case GGML_OP_SOFT_MAX:
+            return GGML_ROW_SPLIT_STRIDED_ROW;
+        case GGML_OP_CLAMP:
+        case GGML_OP_ARGSORT:
+        case GGML_OP_TOP_K:
+        case GGML_OP_TOP_K_MASK:
+            return GGML_ROW_SPLIT_STRIDED_FLAT;
+        default:
+            return GGML_ROW_SPLIT_NONE;
+    }
+}
+
+// Number of rows the op splits over. Most ops split rows of src0 (same shape as dst);
+// top_k_mask splits rows of dst instead.
+static int64_t ggml_split_nrows(const struct ggml_tensor * node) {
+    if (node->op == GGML_OP_TOP_K_MASK) {
+        return ggml_nrows(node);
+    }
+    return node->src[0] ? ggml_nrows(node->src[0]) : ggml_nrows(node);
+}
+
+// True when the op has no second input that could be row-broadcast: a broadcast input
+// is read at row (i01 % ne11), which another thread may own.
+static bool ggml_pair_no_row_broadcast(const struct ggml_tensor * a) {
+    if (!a->src[1]) {
+        return true;
+    }
+    const struct ggml_tensor * s0 = a->src[0] ? a->src[0] : a;
+    return a->src[1]->ne[1] == s0->ne[1] &&
+           a->src[1]->ne[2] == s0->ne[2] &&
+           a->src[1]->ne[3] == s0->ne[3];
+}
+
+// Two consecutive ops can run back to back without a barrier when every thread reads
+// back only rows it wrote itself: same split pattern and same row count, no row broadcast.
+static bool ggml_pair_same_row_split(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    const enum ggml_row_split sa = ggml_row_split_of(a->op);
+    const enum ggml_row_split sb = ggml_row_split_of(b->op);
+
+    if (sa == GGML_ROW_SPLIT_NONE || sb == GGML_ROW_SPLIT_NONE) {
+        return false;
+    }
+
+    if (!ggml_pair_no_row_broadcast(a) || !ggml_pair_no_row_broadcast(b)) {
+        return false;
+    }
+
+    return sa == sb && ggml_split_nrows(a) == ggml_split_nrows(b);
+}
+
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
@@ -3344,6 +3426,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+        bool fused = n_fused > 0;
         if (n_fused > 0) {
             node_n += n_fused;
         } else {
@@ -3356,7 +3439,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             tp->ec    = GGML_STATUS_ABORTED;
         }
 
-        if (node_n + 1 < cgraph->n_nodes) {
+        // fused ops may use a different split than their nodes suggest, so always barrier after them
+        const bool skip_barrier = !fused && node_n + 1 < cgraph->n_nodes &&
+                ggml_pair_same_row_split(node, cgraph->nodes[node_n + 1]);
+        if (node_n + 1 < cgraph->n_nodes && !skip_barrier) {
             ggml_barrier(state->threadpool);
         }
     }
