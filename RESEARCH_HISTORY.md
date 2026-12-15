@@ -29,3 +29,37 @@ Decode budget (1.5B Q4_K): ~900 MB weights/token at ~52 GB/s = ~17 ms, measured 
 ## Checkpoint 3: q4_0 GEMV rewrite + MoE path research (2026-12-14T21:25:44Z)
 
 q4_0 GEMV (gemv_q4_b32_8x8_q8_0_lut_avx, covers q4_0/iq4_nl/mxfp4): body was already straight-line (no inner sb loop), only the b-loop branched. Extracted the block body into gemv_q4_b32_8x8_block_avx2 and made the b-loop 2-blocks-per-iteration with tail, same shape as the q4_K rewrite. Bench: Q4_0 synthetic tg32 213.67 vs 212.68 baseline (flat, bandwidth-bound); real-model Q4_0 requant greedy correct ('Paris.'), tg128 61.03 t/s (~61 GB/s). Q4_K main model unchanged (55.75). MoE research: synthetic 8-expert top-2 model (/tmp/gen_bench_moe.py, /tmp/bench-moe.gguf) decodes at 33.6 GB/s effective vs dense 67.8 GB/s; thread sweep peaks at t=16 (127.35) ~= t=32 (125.23), t=64 drops (109.6). Cause: forward_mul_mat_id runs one nr=1 gemv per expert row with nc split across threads -> tiny per-call work (n_ffn/nth outputs), overhead-bound not bandwidth-bound. Matches the user's 35B log (29 vs 52 GB/s). No kernel change; thread guidance: -t 16-32 for MoE. Also noted: q4_0 GEMM has no AVX2 path (AVX512-only, generic fallback here) - larger follow-up candidate.
+
+
+## Checkpoint 4: q4_K AVX2 GEMM sb unroll - reverted (2026-12-14T22:08:58Z)
+
+Extracted the AVX2 GEMM q4_K sb body into gemm_q4_K_8x8_sub_avx2<SB, NG> (4 template calls replace the sb loop in both the 16-row and 4-row paths). Result: pp512 382.02 vs 431.81 HEAD, tg128 55.03 vs 55.24 - a real regression, A/B confirmed (not machine drift). Cause: the sb body is ~150 instructions; 4x inlined copies blow the I-cache working set, while the loop branch was free (well predicted). Lesson: the GEMV sb body was small enough to unroll profitably; the GEMM body is not. Reverted; tree kept at HEAD.
+
+
+## Correction: q4_0 GEMM has an AVX2 path (2026-12-14T22:11:49Z)
+
+Checkpoint 3 claimed gemm_q4_b32_8x8_q8_0_lut_avx lacks an AVX2 path. Wrong: the AVX2 16-row/4-row GEMM code follows the AVX512 section (the AVX512 path returns before it). Q4_0 pp512 = 2522 t/s on the synthetic model already uses it. No missing kernel here.
+
+
+## Checkpoint 5: real 35B MoE validation (Qwen4-35B-A3B-Uncensored-Q4_K_M) (2026-12-14T22:33:36Z)
+
+Ran the sweep on the real 35B (models/Qwen4-35B-A3B, 33.52 GiB Q4_K_M) with the current build (q4_K + q4_0 GEMV rewrites, vocab changes). vs user baseline 06e5baa: t=8 pp512 46.04/52.06 (noisy first run), tg128 14.99/15.02; t=16 pp512 85.20/85.39, tg128 16.42/16.41; t=32 pp512 113.04/114.48, tg128 16.80/16.87. All within noise: the GEMV rewrites are neutral on the MoE path, as expected (bandwidth-bound). t=32 remains the peak. MoE bandwidth gap persists: 16.8 t/s x ~1.7 GB active = ~28.5 GB/s vs dense ~48-52 GB/s (~60%). Candidate causes: scattered expert rows (TLB/DRAM page pressure), per-op thread sync (~64 layers x barrier), small per-thread nc slices in forward_mul_mat_id. Not resolved - needs op-level profiling to attribute.
+
+
+## Checkpoint 6: op-level attribution of 35B tg (2026-12-15T08:23:27Z)
+
+Instrumented ggml_compute_forward with clock_gettime, bucketed by op (MUL_MAT_ID / MUL_MAT / FLASH_ATTN_EXT / other). 35B tg128 t=32 = 16.5-16.7 t/s (60.4 ms/token wall).
+
+Thread-time split (384 tokens): mm=404s (69%), mmid=124s (21%), other=51s (9%), attn=2.1s (0.4%).
+Wall budget per token: mm ~33 ms, mmid ~10 ms, other ~4 ms, attn ~0.2 ms, unexplained ~13 ms (barriers, wakeups, fused nodes).
+Nodes per token: mm 516, mmid 120, other 2263, attn 10 -> ~2900 barriers/token vs ~850 for dense 1.5B.
+
+Dense 1.5B comparison (54.98 t/s, 18.2 ms/token): mm = 81% of tg time, bandwidth-bound.
+
+Findings:
+- MUL_MAT_ID runs near bandwidth peak (~59 GB/s implied): experts are fine.
+- MUL_MAT (attention + shared + recurrent projections) implied only ~16 GB/s, 3.7x worse than mmid: the dense projection path is the top tg target.
+- Fusion A/B (GGML_CPU_DISABLE_FUSION=1): 16.47 vs 16.53 t/s - rms_norm+mul fusion saves ~nothing here.
+- ~13 ms/token unexplained = per-node barrier + thread wakeup overhead; 35B has 3.4x more nodes than dense.
+
+Next targets: (1) why q4_K GEMV for these shapes runs at 16 GB/s (small ops: kv 256 rows, per-op overhead); (2) barrier/node overhead reduction.
