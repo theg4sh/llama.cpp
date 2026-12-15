@@ -63,3 +63,21 @@ Findings:
 - ~13 ms/token unexplained = per-node barrier + thread wakeup overhead; 35B has 3.4x more nodes than dense.
 
 Next targets: (1) why q4_K GEMV for these shapes runs at 16 GB/s (small ops: kv 256 rows, per-op overhead); (2) barrier/node overhead reduction.
+
+
+## Checkpoint 7: byte-accurate bandwidth attribution (2026-12-15T08:42:11Z)
+
+Re-ran the op instrumentation with per-op byte counters (weights bytes read per token). Corrects checkpoint 6.
+
+35B (16.47 t/s, 60.7 ms/token): MUL_MAT reads 2.12 GB/token at ~64 GB/s, MUL_MAT_ID 0.61 GB/token at ~60 GB/s. Both bandwidth-bound, near machine peak. The checkpoint-6 claim of "mm at 16 GB/s" was wrong: the model has many more dense matrices than estimated (ssm_out, hc_* hyper-connection, indexer, output head 248320 vocab = 0.30 GB/token alone).
+
+Dense 1.5B (54.98 t/s): mm reads 0.98 GB/token at ~53 GB/s. Also bandwidth-bound.
+
+Conclusion: tg on this machine is bandwidth-bound for both models. Wall budget 35B: mm 32.9 + mmid 10.2 + other 4.1 + attn 0.2 = 47.4 ms accounted, ~13 ms unexplained (barriers ~2900/token, wakeups, fused nodes). If the overhead were removed, tg would approach ~21-22 t/s vs 16.5 now.
+
+Remaining levers, in order:
+1. Per-node barrier + dispatch overhead (~13 ms/token): fuse element-wise chains or reduce node count.
+2. Bytes/token: fixed by quant choice (Q4_K_M given).
+3. Bandwidth itself: already at ~60-64 GB/s, little headroom.
+
+Note: fusion A/B (GGML_CPU_DISABLE_FUSION) changes tg by <1%, so element-wise compute is cheap; the overhead is in barriers/dispatch, not compute.
