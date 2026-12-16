@@ -3329,8 +3329,9 @@ static bool ggml_pair_no_row_broadcast(const struct ggml_tensor * a) {
 }
 
 // Two consecutive ops can run back to back without a barrier when every thread reads
-// back only rows it wrote itself: same split pattern and same row count, no row broadcast.
-static bool ggml_pair_same_row_split(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+// back only rows it wrote itself: b reads a's output directly, both split rows the same
+// way, and neither has a row-broadcast second input.
+static bool ggml_pair_same_row_split(const struct ggml_tensor * a, const struct ggml_tensor * b, int nth) {
     const enum ggml_row_split sa = ggml_row_split_of(a->op);
     const enum ggml_row_split sb = ggml_row_split_of(b->op);
 
@@ -3342,7 +3343,26 @@ static bool ggml_pair_same_row_split(const struct ggml_tensor * a, const struct 
         return false;
     }
 
-    return sa == sb && ggml_split_nrows(a) == ggml_split_nrows(b);
+    // b must consume a's output directly: an offset view would read rows owned
+    // by other threads when the barrier is skipped
+    const struct ggml_tensor * s0b = b->src[0] ? b->src[0] : b;
+    if (s0b->data != a->data) {
+        return false;
+    }
+
+    const int64_t nra = ggml_split_nrows(a);
+    if (nra != ggml_split_nrows(b)) {
+        return false;
+    }
+
+    if (sa == sb) {
+        return true;
+    }
+
+    // shortcut: with at most one row per thread of a single-slice tensor, contiguous
+    // and strided splits assign the same row to the same thread
+    const struct ggml_tensor * s0a = a->src[0] ? a->src[0] : a;
+    return nra <= nth && s0a->ne[2] == 1 && s0a->ne[3] == 1 && s0b->ne[2] == 1 && s0b->ne[3] == 1;
 }
 
 // Try to fuse the current node with subsequent nodes for better performance.
@@ -3441,7 +3461,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         // fused ops may use a different split than their nodes suggest, so always barrier after them
         const bool skip_barrier = !fused && node_n + 1 < cgraph->n_nodes &&
-                ggml_pair_same_row_split(node, cgraph->nodes[node_n + 1]);
+                ggml_pair_same_row_split(node, cgraph->nodes[node_n + 1], params.nth);
         if (node_n + 1 < cgraph->n_nodes && !skip_barrier) {
             ggml_barrier(state->threadpool);
         }
