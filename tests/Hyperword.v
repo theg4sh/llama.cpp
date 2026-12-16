@@ -1,0 +1,214 @@
+(* Executable specification of the hyperword drafter on a bounded prompt
+   window. Words are the unfoldings of immutable, interned DAG nodes. *)
+From Coq Require Import List Arith Bool Lia.
+Import ListNotations.
+
+Inductive word :=
+| Atom (id : nat)
+| Join (left right : word).
+
+Fixpoint spell (w : word) : list nat :=
+  match w with
+  | Atom id => [id]
+  | Join a b => spell a ++ spell b
+  end.
+
+(* The iterative expansion stack visits a shared child once per edge.
+   Its decreasing measure counts the nodes in the unfolded forest. *)
+Fixpoint size (w : word) :=
+  match w with
+  | Atom _ => 1
+  | Join a b => 1 + size a + size b
+  end.
+
+Fixpoint work (todo : list word) :=
+  match todo with
+  | [] => 0
+  | w :: rest => size w + work rest
+  end.
+
+Fixpoint emit (fuel budget : nat) (todo : list word) : list nat :=
+  match fuel, budget, todo with
+  | S k, S n, Atom id :: rest => id :: emit k n rest
+  | S k, S _, Join a b :: rest => emit k budget (a :: b :: rest)
+  | _, _, _ => []
+  end.
+
+Theorem emit_exact fuel budget todo :
+  work todo <= fuel ->
+  emit fuel budget todo = firstn budget (flat_map spell todo).
+Proof.
+  revert budget todo. induction fuel as [|k IH]; intros budget todo H.
+  - destruct todo as [|[id|a b] rest]; simpl in *; try lia.
+    rewrite firstn_nil. reflexivity.
+  - destruct budget as [|n]; [reflexivity|].
+    destruct todo as [|[id|a b] rest]; [reflexivity| |].
+    + simpl. f_equal. apply IH. simpl in H. lia.
+    + cbn [emit]. rewrite IH by (simpl in *; lia).
+      cbn [flat_map spell]. rewrite app_assoc. reflexivity.
+Qed.
+
+(* A compositional action has exactly the effect of the primitive steps. *)
+Section Actions.
+  Context {S : Type} (step : S -> nat -> S).
+  Fixpoint act (w : word) (s : S) : S :=
+    match w with
+    | Atom id => step s id
+    | Join a b => act b (act a s)
+    end.
+
+  Theorem act_exact w s : act w s = fold_left step (spell w) s.
+  Proof.
+    revert s. induction w; intros; simpl; auto.
+    rewrite fold_left_app, IHw1, IHw2. reflexivity.
+  Qed.
+End Actions.
+
+Fixpoint unpack (stack : list word) : list nat :=
+  match stack with
+  | [] => []
+  | w :: rest => unpack rest ++ spell w
+  end.
+
+Definition eq_word (x y : word) : {x = y} + {x <> y}.
+Proof. decide equality. apply Nat.eq_dec. Defined.
+
+Section Mining.
+  (* The two context tokens are supplied in reverse order. *)
+  Variable key : list nat.
+  Definition matches (xs : list nat) :=
+    if list_eq_dec Nat.eq_dec (firstn 2 (rev xs)) key then true else false.
+
+  Definition candidate (xs : list nat) (best : option word) :=
+    match best with
+    | None => True
+    | Some w => exists p q, matches p = true /\ xs = (p ++ spell w) ++ q
+    end.
+
+  Definition width (best : option word) :=
+    match best with None => 0 | Some w => length (spell w) end.
+
+  (* The second occurrence of a pair enables a join. Each recursive call
+     consumes one older stack entry. Prefer the latest equally long word. *)
+  Fixpoint push (stack : list word) (w : word) (seen : list word) (best : option word)
+      : list word * list word * option word :=
+    match stack with
+    | [] => ([w], seen, best)
+    | a :: rest =>
+        let pair := Join a w in
+        if in_dec eq_word pair seen then
+          let take := matches (unpack rest) && (width best <=? length (spell pair)) in
+          push rest pair seen (if take then Some pair else best)
+        else (w :: stack, pair :: seen, best)
+    end.
+
+  Lemma push_exact stack w seen best :
+    let xs := unpack stack ++ spell w in
+    candidate xs best ->
+    let '(s, _, b) := push stack w seen best in
+    unpack s = xs /\ candidate xs b.
+  Proof.
+    revert w best. induction stack as [|a rest IH]; intros w best; cbn [push unpack].
+    - auto.
+    - intros H. destruct (in_dec eq_word (Join a w) seen); [|auto].
+      rewrite <- app_assoc in H |- *.
+      apply IH. destruct (matches (unpack rest) && _) eqn:E; [|exact H].
+      apply andb_true_iff in E as [M _].
+      exists (unpack rest), []. rewrite app_nil_r. auto.
+  Qed.
+
+  Fixpoint scan (input : list nat) (stack seen : list word) (best : option word)
+      : list word * option word :=
+    match input with
+    | [] => (stack, best)
+    | id :: tail =>
+        let '(s, d, b) := push stack (Atom id) seen best in
+        scan tail s d b
+    end.
+
+  Lemma scan_exact input stack seen best :
+    candidate (unpack stack) best ->
+    let '(s, b) := scan input stack seen best in
+    unpack s = unpack stack ++ input /\ candidate (unpack stack ++ input) b.
+  Proof.
+    revert stack seen best. induction input as [|id tail IH]; intros stack seen best H.
+    - cbn [scan]. rewrite app_nil_r. auto.
+    - assert (H' : candidate (unpack stack ++ [id]) best).
+      { destruct best; [|exact I]. destruct H as (p & q & M & E).
+        exists p, (q ++ [id]). rewrite E, app_assoc. auto. }
+      pose proof (push_exact stack (Atom id) seen best H') as P.
+      cbn [scan]. destruct (push stack (Atom id) seen best) as [[s d] b].
+      destruct P as [E C]. rewrite <- E in C. specialize (IH s d b C).
+      rewrite E, <- app_assoc in IH. exact IH.
+  Qed.
+
+  Theorem round_trip input :
+    unpack (fst (scan input [] [] None)) = input.
+  Proof.
+    pose proof (scan_exact input [] [] None I) as H.
+    destruct (scan input [] [] None). exact (proj1 H).
+  Qed.
+
+  Definition draft input limit :=
+    match snd (scan input [] [] None) with
+    | Some w => emit (size w) limit [w]
+    | None => []
+    end.
+
+  Theorem draft_safe input limit :
+    length (draft input limit) <= limit /\
+    (draft input limit = [] \/
+     exists p q, matches p = true /\ input = (p ++ draft input limit) ++ q).
+  Proof.
+    pose proof (scan_exact input [] [] None I) as H.
+    unfold draft. destruct (scan input [] [] None) as [s [w|]]; cbn [snd].
+    - rewrite emit_exact by (simpl; lia). cbn [flat_map]. rewrite app_nil_r.
+      split; [apply firstn_le_length|]. right.
+      destruct H as [_ (p & q & M & E)].
+      exists p, (skipn limit (spell w) ++ q). split; [exact M|].
+      rewrite app_assoc, <- (app_assoc p), firstn_skipn. exact E.
+    - split; [apply Nat.le_0_l|auto].
+  Qed.
+End Mining.
+
+(* Target verification. A state can contain the entire accepted history.
+   The target returns its next token and its successor state. *)
+Section Verification.
+  Context {S : Type} (target : S -> nat * S) (eog : nat -> bool).
+
+  Fixpoint serial (n : nat) (s : S) : list nat :=
+    match n with
+    | 0 => []
+    | Datatypes.S k => fst (target s) :: serial k (snd (target s))
+    end.
+
+  Fixpoint verify (proposal : list nat) (s : S) : list nat :=
+    let '(t, next) := target s in
+    match proposal with
+    | [] => [t]
+    | x :: tail =>
+        if (x =? t) && negb (eog t && negb (length tail =? 0))
+        then t :: verify tail next
+        else [t]
+    end.
+
+  Theorem verify_exact proposal s :
+    let out := verify proposal s in
+    out <> [] /\ length out <= Datatypes.S (length proposal) /\
+    out = serial (length out) s.
+  Proof.
+    revert s. induction proposal as [|x tail IH]; intros s; cbn [verify];
+      destruct (target s) as [t next] eqn:E.
+    - simpl. rewrite E. split; [discriminate|]. split; [apply Nat.le_refl|reflexivity].
+    - destruct ((x =? t) && _) eqn:M; simpl; rewrite E; simpl.
+      + destruct (IH next) as [_ [Hlen Heq]]. split; [discriminate|].
+        split; [apply le_n_S; exact Hlen|f_equal; exact Heq].
+      + split; [discriminate|]. split; [apply le_n_S, Nat.le_0_l|reflexivity].
+  Qed.
+End Verification.
+
+Print Assumptions emit_exact.
+Print Assumptions act_exact.
+Print Assumptions round_trip.
+Print Assumptions draft_safe.
+Print Assumptions verify_exact.
