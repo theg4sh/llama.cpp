@@ -177,6 +177,41 @@ See:
 
 - #30506
 
+### Experimental graph words (`hyperword`)
+
+```sh
+llama-server -m model.gguf --spec-type hyperword --spec-draft-n-max 8
+```
+
+This opt-in drafter learns variable-length words from the last 512 committed prompt tokens in each slot. It needs no draft model. Each token starts as a leaf. When the same adjacent pair of stack entries occurs again, the drafter joins them into a reusable word. A word can itself be a child of a later join. Every join consumes a stack entry, so the window bounds the work and storage even for runs of one repeated token.
+
+Given the last prompt token and the newly sampled token, the drafter selects the longest word previously observed just after that two-token context. The latest occurrence wins ties. The drafter expands this one word in order up to the configured and per-request limits. With no match it leaves the draft empty. Rebuilding the graph on each request for a draft keeps rejected history and other slots out of the dictionary.
+
+Only ordinary vocabulary IDs reach the target. It can verify multiple positions in one batch. The graph lives in the drafter and leaves GGUF weights, vocabulary and KV positions unchanged. Low acceptance or graph construction costs can make this slower than serial decoding.
+
+#### Checking the hyperword implementation
+
+Run from the repository root. The [test](../tests/test-hyperword.cpp) uses a locally generated two-layer fixture. Coq is optional for building and running llama.cpp.
+
+```sh
+cmake -S . -B build -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF
+cmake --build build -j 4 --target test-llama-archs test-hyperword llama-server llama-cli
+ctest --test-dir build -R '^test-hyperword$' --output-on-failure
+```
+
+The [executable specification](../tests/Hyperword.v) proves lossless stack compression, ordered bounded expansion, sequential equivalence for compositional actions, and the origin and length of drafts. The verification theorem shows that the tokens returned by one match-based verification step form a nonempty prefix of serial output for any proposed word. This requires identical target decisions for the same accepted prefix in batch and serial execution. Floating-point differences, synthetic acceptance, and the implementation of the backend are outside that theorem.
+
+To compare C++ results against the specification with Coq 8.18, generate equations from the built test and check them in a separate directory.
+
+```sh
+mkdir -p build/proof
+cp tests/Hyperword.v build/proof/
+build/bin/test-hyperword --coq > build/proof/Cases.v
+(cd build/proof && coqc -q Hyperword.v && coqc -q Cases.v && coqchk -silent -o Hyperword Cases)
+```
+
+The equations cover all nonempty binary prompts up to length nine with either next token, plus four clipping cases. This is a finite comparison with the C++ program. The universal proofs apply to the Coq definitions.
+
 ### n-gram Cache (`ngram-cache`)
 
 An n-gram is a sequence of n tokens. The n-gram cache implementation maintains statistics about short n-gram sequences.

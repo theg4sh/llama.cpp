@@ -263,7 +263,7 @@ set_tests_properties(test-generate-models PROPERTIES
     FIXTURES_SETUP generate-models
 )
 
-# Target model for test-speculative-rejection-sampling
+# Target model for speculative decoding tests
 set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
 file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
 llama_test(
@@ -282,6 +282,8 @@ set_tests_properties(
 llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
+llama_build_and_test(test-hyperword.cpp ARGS "${SPEC_TARGET_DIR}/llama-dense.gguf")
+set_tests_properties(test-hyperword PROPERTIES FIXTURES_REQUIRED speculative-model)
 
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(
