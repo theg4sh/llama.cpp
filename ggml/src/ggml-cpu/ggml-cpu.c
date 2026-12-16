@@ -3365,9 +3365,10 @@ static bool ggml_pair_same_row_split(const struct ggml_tensor * a, const struct 
     return nra <= nth && s0a->ne[2] == 1 && s0a->ne[3] == 1 && s0b->ne[2] == 1 && s0b->ne[3] == 1;
 }
 
+static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
+
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
-static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
@@ -3396,6 +3397,28 @@ static int ggml_cpu_try_fuse_ops(
 
                 ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
                 return 1;
+            }
+        }
+    }
+
+    if (node->op == GGML_OP_UNARY) {
+        // UNARY + MUL fusion
+        const enum ggml_op fuse_ops[] = { GGML_OP_UNARY, GGML_OP_MUL };
+        if (ggml_can_fuse(cgraph, node_n, fuse_ops, 2)) {
+            struct ggml_tensor * mul_node = cgraph->nodes[node_n + 1];
+            const struct ggml_tensor * mul_w = (mul_node->src[0] == node)
+                ? mul_node->src[1] : mul_node->src[0];
+            if (node->src[0]->type == GGML_TYPE_F32 &&
+                mul_node->type     == GGML_TYPE_F32 &&
+                mul_w->type        == GGML_TYPE_F32 &&
+                mul_w->ne[0]       == node->ne[0]   &&
+                mul_w->nb[0]       == sizeof(float)) {
+
+                const enum ggml_unary_op uop = ggml_get_unary_op(node);
+                if (uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_SIGMOID || uop == GGML_UNARY_OP_SOFTPLUS) {
+                    ggml_compute_forward_unary_mul_fused(params, node, mul_node);
+                    return 1;
+                }
             }
         }
     }
