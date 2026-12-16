@@ -106,3 +106,8 @@ Per-thread instrumentation (GGML_BENCH_OPS): 35B token = 64ms wall, 50ms op, 13.
 ## cp11: graph-build and sampling phase attribution (2026-12-16T08:41:57Z)
 
 Env-gated (GGML_TIME_PHASES) timers around build_graph/sched_alloc_graph/set_inputs/graph_compute in process_ubatch, 35B tg32 t=32 -r 3: total 60.13 ms/token, compute 59.85, build 0.11, alloc 0.10, inputs 0.05. Graph reuse works (llama-completion: graphs reused 38/39; build 1.5-1.8 ms once, then 0). llama-completion attribution: unaccounted time (incl. all sampler work) = 2.36 ms / 52 tokens = 0.05 ms/token. Conclusion: decode overhead outside compute is negligible on both paths; the only lever is compute (op work + barrier spin). Scaffolding removed.
+
+
+## cp12: UNARY+MUL fusion, op census and time attribution (2026-12-16T09:56:52Z)
+
+Census (GGML_CENSUS) of the 35B decode graph: 515 MUL_MAT + 120 MUL_MAT_ID = 43.9 ms/token at the bandwidth peak (~62 GB/s); all elementwise ops together are only ~5 ms (MUL 0.86, UNARY 0.68, ADD 0.44, RMS_NORM-fused 0.60, GET_ROWS 0.59, DSV4_HC 0.73, rest < 0.4 each). UNARY census: SIGMOID 288/graph, SILU 168, SOFTPLUS 45; 56 UNARY->MUL chains/graph. Implemented UNARY->MUL fusion for SILU/SIGMOID/SOFTPLUS (ggml_compute_forward_unary_mul_fused in unary-ops.cpp, dispatch in ggml_cpu_try_fuse_ops; f32-only like the rms_norm fusion). Gotcha: row stride nb1 can exceed ne00*4 for view/padded dst rows - index by strides, do not assert equality (test-llama-context aborted on the strict assert). A/B under load ~32 (tg128 t=32 -r 5, 3 runs each): 35B no-fusion 15.86/16.98/17.02 vs fused 17.08/17.09/17.01; dense 55.38/55.42/45.79 vs 52.28/55.62/55.59 - flat to +0.4%, never worse. Paris OK, test-llama-context 0/15, ctest 73/78 known env fails.
