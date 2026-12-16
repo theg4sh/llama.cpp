@@ -3459,10 +3459,18 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             tp->ec    = GGML_STATUS_ABORTED;
         }
 
+        // views do not read rows, so the barrier decision belongs to the first real
+        // consumer after them, not to the view itself
+        int next_n = node_n + 1;
+        while (next_n < cgraph->n_nodes && (ggml_op_is_empty(cgraph->nodes[next_n]->op) ||
+               (cgraph->nodes[next_n]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)) {
+            next_n++;
+        }
+
         // fused ops may use a different split than their nodes suggest, so always barrier after them
-        const bool skip_barrier = !fused && node_n + 1 < cgraph->n_nodes &&
-                ggml_pair_same_row_split(node, cgraph->nodes[node_n + 1], params.nth);
-        if (node_n + 1 < cgraph->n_nodes && !skip_barrier) {
+        const bool skip_barrier = !fused && next_n < cgraph->n_nodes &&
+                ggml_pair_same_row_split(node, cgraph->nodes[next_n], params.nth);
+        if (next_n < cgraph->n_nodes && !skip_barrier) {
             ggml_barrier(state->threadpool);
         }
     }
