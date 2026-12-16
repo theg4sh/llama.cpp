@@ -1,4 +1,5 @@
 #include "unary-ops.h"
+#include "vec.h"
 
 static inline float op_abs(float x) {
     return fabsf(x);
@@ -264,6 +265,29 @@ static void apply_unary_mul_op(const ggml_compute_params * params, ggml_tensor *
                 const float * w = (const float *) ((const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11);
 
                 float * y = (float *) ((char *) dst_mul->data + i03*nb3 + i02*nb2 + i01*nb1);
+
+#if defined(__AVX2__) && defined(__FMA__)
+                if constexpr (op == op_silu || op == op_sigmoid) {
+                    int64_t i00 = 0;
+                    for (; i00 + 7 < ne00; i00 += 8) {
+                        const __m256 vx = _mm256_loadu_ps(x + i00);
+                        const __m256 vw = _mm256_loadu_ps(w + i00);
+                        __m256 u;
+                        if constexpr (op == op_silu) {
+                            u = ggml_v_silu(vx);
+                        } else {
+                            u = _mm256_div_ps(_mm256_set1_ps(1.0f),
+                                    _mm256_add_ps(_mm256_set1_ps(1.0f),
+                                        ggml_v_expf(_mm256_sub_ps(_mm256_setzero_ps(), vx))));
+                        }
+                        _mm256_storeu_ps(y + i00, _mm256_mul_ps(u, vw));
+                    }
+                    for (; i00 < ne00; i00++) {
+                        y[i00] = op(x[i00]) * w[i00];
+                    }
+                    continue;
+                }
+#endif
 
                 for (int64_t i00 = 0; i00 < ne00; i00++) {
                     y[i00] = op(x[i00]) * w[i00];
