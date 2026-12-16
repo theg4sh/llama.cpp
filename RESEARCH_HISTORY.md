@@ -116,3 +116,8 @@ Census (GGML_CENSUS) of the 35B decode graph: 515 MUL_MAT + 120 MUL_MAT_ID = 43.
 ## cp12 sweep: final state under load ~32 (2026-12-16T10:11:33Z)
 
 Post-cp12 sweep (load 32): 35B t=32 tg128 16.93 +/- 0.57, pp512 103.69 +/- 20; dense t=32 tg 56.06 +/- 0.05, pp 439.74; dense t=16 tg 57.83 +/- 0.04 (peak confirmed, +3.2% over t=32, pp much worse at t=16: 318 vs 440). Full compute budget 35B/token: matmul 43.9 ms at bandwidth peak, elementwise ~4 ms (now partly fused), custom hybrid ops (DSV4_HC/GATED_DELTA_NET/SSM_CONV) ~1 ms, barrier spin ~13 ms under load. Custom ops split flat element ranges (not rows) so the row-split barrier skip does not apply to them. GATED_DELTA_NET does dynamic chunking + internal barrier. Remaining levers all < 1.5 ms; quiet-host A/B of barrier work still pending (load never dropped below ~30 this session).
+
+
+## cp12b: vectorize the fused UNARY*MUL kernel (AVX2) (2026-12-16T10:31:29Z)
+
+The cp12 fused kernel was scalar expf while the unfused silu path uses AVX2 intrinsics. Added an AVX2 specialization inside apply_unary_mul_op for SILU (ggml_v_silu) and SIGMOID (ggml_v_expf), scalar fallback for the rest and non-AVX2 builds. A/B under load ~32 (tg128 t=32 -r 5, 3 runs): 35B scalar-fused 17.08/17.09/17.01 vs vec-fused 17.13/17.13 (+1 noisy 15.81); dense 55.62/55.59 vs 55.76/55.71/55.41. Small consistent gain ~0.3-0.7%. Paris OK, test-llama-context 0/15.
