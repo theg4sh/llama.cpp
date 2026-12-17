@@ -3368,6 +3368,15 @@ static bool ggml_pair_same_row_split(const struct ggml_tensor * a, const struct 
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 static bool ggml_cpu_disable_barrier_skip = false;
 static bool ggml_cpu_disable_unary_scale_fusion = false;
+static bool ggml_cpu_disable_add_fusion = false;
+static bool ggml_cpu_bench_spin = false;      // GGML_BENCH_SPIN=1: print per-thread op/barrier time per graph
+static bool ggml_cpu_census_pairs = false;    // GGML_CENSUS_PAIRS=1: print the compute-node pair sequence of each graph once
+
+static int64_t ggml_cpu_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t) ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
 
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
@@ -3441,6 +3450,36 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
+    if (node->op == GGML_OP_ADD && !ggml_cpu_disable_add_fusion) {
+        // ADD chain fusion: y = a + b + c ... in one pass, skipping the temp rows of the chain
+        const struct ggml_tensor * chain[GGML_ADD_CHAIN_MAX];
+        chain[0] = node;
+        int n_chain = 1;
+        if (node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
+            ggml_are_same_shape(node->src[0], node)) {
+            for (int k = 1; k < GGML_ADD_CHAIN_MAX && node_n + k < (int) cgraph->n_nodes; k++) {
+                const struct ggml_tensor * next = cgraph->nodes[node_n + k];
+                const struct ggml_tensor * prev = chain[k - 1];
+                if (next->op != GGML_OP_ADD || next->type != GGML_TYPE_F32 ||
+                    (next->src[0] != prev && next->src[1] != prev)) {
+                    break;
+                }
+                // the added operand must be f32 and same-shape, not a broadcast
+                const struct ggml_tensor * free_op = (next->src[0] == prev) ? next->src[1] : next->src[0];
+                if (free_op->type != GGML_TYPE_F32 || !ggml_are_same_shape(free_op, node->src[0])) {
+                    break;
+                }
+                chain[k] = next;
+                n_chain = k + 1;
+            }
+        }
+        // chains of 2 keep their barrier skip, which is cheaper than one fused pass
+        if (n_chain >= 3) {
+            ggml_compute_forward_add_chain_fused(params, chain, n_chain);
+            return n_chain - 1;
+        }
+    }
+
     return 0;
 }
 
@@ -3472,6 +3511,30 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
+    int64_t t0 = 0;
+    int64_t op_ns_total = 0;
+    int64_t bar_ns = 0;
+    int bar_cnt = 0;
+
+    if (ggml_cpu_census_pairs && state->ith == 0) {
+        static const struct ggml_cgraph * last_census = NULL;
+        if (last_census != cgraph) {
+            last_census = cgraph;
+            for (int i = 0; i + 1 < cgraph->n_nodes; i++) {
+                const struct ggml_tensor * a = cgraph->nodes[i];
+                const struct ggml_tensor * b = cgraph->nodes[i + 1];
+                if ((a->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (b->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    continue;
+                }
+                if (a->op == GGML_OP_UNARY) {
+                    fprintf(stderr, "pair UNARY(%s)->%s\n", ggml_unary_op_name(ggml_get_unary_op(a)), ggml_op_name(b->op));
+                } else {
+                    fprintf(stderr, "pair %s->%s\n", ggml_op_name(a->op), ggml_op_name(b->op));
+                }
+            }
+        }
+    }
+
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
@@ -3484,6 +3547,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             continue;
         }
 
+        t0 = ggml_cpu_bench_spin ? ggml_cpu_now_ns() : 0;
+
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
@@ -3492,6 +3557,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             node_n += n_fused;
         } else {
             ggml_compute_forward(&params, node);
+        }
+
+        if (ggml_cpu_bench_spin) {
+            op_ns_total += ggml_cpu_now_ns() - t0;
         }
 
         if (state->ith == 0 && cplan->abort_callback &&
@@ -3512,7 +3581,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         const bool skip_barrier = !fused && !ggml_cpu_disable_barrier_skip && next_n < cgraph->n_nodes &&
                 ggml_pair_same_row_split(node, cgraph->nodes[next_n], params.nth);
         if (next_n < cgraph->n_nodes && !skip_barrier) {
+            t0 = ggml_cpu_bench_spin ? ggml_cpu_now_ns() : 0;
             ggml_barrier(state->threadpool);
+            if (ggml_cpu_bench_spin) {
+                bar_ns += ggml_cpu_now_ns() - t0;
+                bar_cnt++;
+            }
         }
     }
 
@@ -3523,6 +3597,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #endif
 
     ggml_barrier(state->threadpool);
+
+    if (ggml_cpu_bench_spin) {
+        fprintf(stderr, "spin #%d: op %.2f ms bar %.2f ms (%d barriers)\n",
+                state->ith, op_ns_total / 1e6, bar_ns / 1e6, bar_cnt);
+    }
 
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
@@ -4302,6 +4381,21 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_DISABLE_UNARY_SCALE_FUSION");
             ggml_cpu_disable_unary_scale_fusion = (env != NULL && atoi(env) == 1);
+        }
+
+        {
+            const char * env = getenv("GGML_CPU_DISABLE_ADD_FUSION");
+            ggml_cpu_disable_add_fusion = (env != NULL && atoi(env) == 1);
+        }
+
+        {
+            const char * env = getenv("GGML_BENCH_SPIN");
+            ggml_cpu_bench_spin = (env != NULL && atoi(env) == 1);
+        }
+
+        {
+            const char * env = getenv("GGML_CENSUS_PAIRS");
+            ggml_cpu_census_pairs = (env != NULL && atoi(env) == 1);
         }
 
         is_first_call = false;
