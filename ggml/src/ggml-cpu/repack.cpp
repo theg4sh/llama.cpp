@@ -4871,6 +4871,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             }
         }
 
+        // the src1 conversion above writes shared wdata rows split across threads and
+        // the gemv loop below reads all of them, so the conversion must be visible
+        ggml_barrier(params->threadpool);
+
         // compute each matrix multiplication in sequence
         for (int cur_a = 0; cur_a < n_as; ++cur_a) {
             const int64_t cne1 = matrix_row_counts[cur_a];
