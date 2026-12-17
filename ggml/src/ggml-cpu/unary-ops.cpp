@@ -318,7 +318,6 @@ static void apply_unary_scale_op(const ggml_compute_params * params, ggml_tensor
     const int64_t ne00 = src0->ne[0];
     const int64_t ne01 = src0->ne[1];
     const int64_t ne02 = src0->ne[2];
-    const int64_t ne03 = src0->ne[3];
     const size_t  nb01 = src0->nb[1];
     const size_t  nb02 = src0->nb[2];
     const size_t  nb03 = src0->nb[3];
