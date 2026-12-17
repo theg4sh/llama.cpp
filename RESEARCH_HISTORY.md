@@ -121,3 +121,13 @@ Post-cp12 sweep (load 32): 35B t=32 tg128 16.93 +/- 0.57, pp512 103.69 +/- 20; d
 ## cp12b: vectorize the fused UNARY*MUL kernel (AVX2) (2026-12-16T10:31:29Z)
 
 The cp12 fused kernel was scalar expf while the unfused silu path uses AVX2 intrinsics. Added an AVX2 specialization inside apply_unary_mul_op for SILU (ggml_v_silu) and SIGMOID (ggml_v_expf), scalar fallback for the rest and non-AVX2 builds. A/B under load ~32 (tg128 t=32 -r 5, 3 runs): 35B scalar-fused 17.08/17.09/17.01 vs vec-fused 17.13/17.13 (+1 noisy 15.81); dense 55.62/55.59 vs 55.76/55.71/55.41. Small consistent gain ~0.3-0.7%. Paris OK, test-llama-context 0/15.
+
+
+## Pending / incomplete tasks (as of 2026-12-17)
+
+1. Quiet-host A/B of barrier work (cp8 skip + cp10 lookahead): all measurements so far were under host load 30-70, spin is load-dominated. Retry when load < ~15; expected small win if any.
+2. UNARY->SCALE fusion (80 chains/graph in the 35B decode): estimated ~0.05 ms/token, below noise. Not implemented; only worth it if fused UNARY*MUL infrastructure gets reused anyway.
+3. ctest 73/78: 5 known env fails (test-jinja-py needs jinja2, test-conversion-fp8, test-kv-cache-scales, test-arg-parser, test-model-resolution need network/loopback). Not a code issue.
+4. MoE 35B bandwidth gap (~28.5 GB/s vs dense ~52): attributed to per-op thread sync (2900 nodes/token) and small per-thread slices in forward_mul_mat_id; barrier spin is load-dominated so kernel-side fixes did not help. Open.
+5. q4_K GEMM 2x unroll: tried (cp4), reverted - I-cache pressure. Leave as-is unless a future shape makes the sb body dominant.
+6. llama-cli broken in this sandbox (free port): use llama-completion/llama-bench.
