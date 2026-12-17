@@ -3331,8 +3331,7 @@ static bool ggml_pair_no_row_broadcast(const struct ggml_tensor * a) {
 // Two consecutive ops can run back to back without a barrier when every thread reads
 // back only rows it wrote itself: b reads a's output directly, both split rows the same
 // way, and neither has a row-broadcast second input.
-static bool ggml_pair_same_row_split(const struct ggml_tensor * a, const struct ggml_tensor * b, int nth) {
-    const enum ggml_row_split sa = ggml_row_split_of(a->op);
+static bool ggml_pair_same_row_split_sa(const enum ggml_row_split sa, const struct ggml_tensor * a, const struct ggml_tensor * b, const int nth) {
     const enum ggml_row_split sb = ggml_row_split_of(b->op);
 
     if (sa == GGML_ROW_SPLIT_NONE || sb == GGML_ROW_SPLIT_NONE) {
@@ -3365,6 +3364,10 @@ static bool ggml_pair_same_row_split(const struct ggml_tensor * a, const struct 
     return nra <= nth && s0a->ne[2] == 1 && s0a->ne[3] == 1 && s0b->ne[2] == 1 && s0b->ne[3] == 1;
 }
 
+static bool ggml_pair_same_row_split(const struct ggml_tensor * a, const struct ggml_tensor * b, const int nth) {
+    return ggml_pair_same_row_split_sa(ggml_row_split_of(a->op), a, b, nth);
+}
+
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 static bool ggml_cpu_disable_barrier_skip = false;
 static bool ggml_cpu_disable_unary_scale_fusion = false;
@@ -3385,7 +3388,9 @@ static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
         const struct ggml_compute_params * params,
-        const struct ggml_cplan * cplan) {
+        const struct ggml_cplan * cplan,
+        const struct ggml_tensor ** fused_dst,
+        enum ggml_row_split * fused_split) {
 
     if (ggml_cpu_disable_fusion || cplan->use_ref) {
         return 0;
@@ -3407,6 +3412,8 @@ static int ggml_cpu_try_fuse_ops(
                 mul_w->nb[0]        == sizeof(float)) {
 
                 ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
+                *fused_dst   = mul_node;
+                *fused_split = GGML_ROW_SPLIT_CONTIG;
                 return 1;
             }
         }
@@ -3428,6 +3435,8 @@ static int ggml_cpu_try_fuse_ops(
                 const enum ggml_unary_op uop = ggml_get_unary_op(node);
                 if (uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_SIGMOID || uop == GGML_UNARY_OP_SOFTPLUS) {
                     ggml_compute_forward_unary_mul_fused(params, node, mul_node);
+                    *fused_dst   = mul_node;
+                    *fused_split = GGML_ROW_SPLIT_CONTIG;
                     return 1;
                 }
             }
@@ -3444,6 +3453,8 @@ static int ggml_cpu_try_fuse_ops(
                 const enum ggml_unary_op uop = ggml_get_unary_op(node);
                 if (uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_SIGMOID || uop == GGML_UNARY_OP_SOFTPLUS) {
                     ggml_compute_forward_unary_scale_fused(params, node, scale_node);
+                    *fused_dst   = scale_node;
+                    *fused_split = GGML_ROW_SPLIT_CONTIG;
                     return 1;
                 }
             }
@@ -3476,6 +3487,8 @@ static int ggml_cpu_try_fuse_ops(
         // chains of 2 keep their barrier skip, which is cheaper than one fused pass
         if (n_chain >= 3) {
             ggml_compute_forward_add_chain_fused(params, chain, n_chain);
+            *fused_dst   = chain[n_chain - 1];
+            *fused_split = GGML_ROW_SPLIT_CONTIG;
             return n_chain - 1;
         }
     }
@@ -3549,11 +3562,19 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         t0 = ggml_cpu_bench_spin ? ggml_cpu_now_ns() : 0;
 
+        // the tensor this iteration produces and how its rows are split; the fused
+        // kernels all write contiguous rows, so the barrier after them can be skipped
+        const struct ggml_tensor * produced = node;
+        enum ggml_row_split produced_split = ggml_row_split_of(node->op);
+
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
-        const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
-        bool fused = n_fused > 0;
+        const struct ggml_tensor * fused_dst = NULL;
+        enum ggml_row_split fused_split = GGML_ROW_SPLIT_NONE;
+        const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan, &fused_dst, &fused_split);
         if (n_fused > 0) {
+            produced       = fused_dst;
+            produced_split = fused_split;
             node_n += n_fused;
         } else {
             ggml_compute_forward(&params, node);
@@ -3577,9 +3598,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             next_n++;
         }
 
-        // fused ops may use a different split than their nodes suggest, so always barrier after them
-        const bool skip_barrier = !fused && !ggml_cpu_disable_barrier_skip && next_n < cgraph->n_nodes &&
-                ggml_pair_same_row_split(node, cgraph->nodes[next_n], params.nth);
+        const bool skip_barrier = !ggml_cpu_disable_barrier_skip && next_n < cgraph->n_nodes &&
+                ggml_pair_same_row_split_sa(produced_split, produced, cgraph->nodes[next_n], params.nth);
         if (next_n < cgraph->n_nodes && !skip_barrier) {
             t0 = ggml_cpu_bench_spin ? ggml_cpu_now_ns() : 0;
             ggml_barrier(state->threadpool);
