@@ -3366,6 +3366,7 @@ static bool ggml_pair_same_row_split(const struct ggml_tensor * a, const struct 
 }
 
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
+static bool ggml_cpu_disable_barrier_skip = false;
 
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
@@ -3491,7 +3492,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
 
         // fused ops may use a different split than their nodes suggest, so always barrier after them
-        const bool skip_barrier = !fused && next_n < cgraph->n_nodes &&
+        const bool skip_barrier = !fused && !ggml_cpu_disable_barrier_skip && next_n < cgraph->n_nodes &&
                 ggml_pair_same_row_split(node, cgraph->nodes[next_n], params.nth);
         if (next_n < cgraph->n_nodes && !skip_barrier) {
             ggml_barrier(state->threadpool);
@@ -4274,6 +4275,11 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
+        }
+
+        {
+            const char * env = getenv("GGML_CPU_DISABLE_BARRIER_SKIP");
+            ggml_cpu_disable_barrier_skip = (env != NULL && atoi(env) == 1);
         }
 
         is_first_call = false;
