@@ -313,6 +313,62 @@ void ggml_compute_forward_unary_mul_fused(const ggml_compute_params * params, gg
     }
 }
 
+// fused UNARY -> SCALE: compute op(x) * s + b in one pass, skipping the temp row of UNARY
+template <float (*op)(float)>
+static void apply_unary_scale_op(const ggml_compute_params * params, ggml_tensor * dst_unary, ggml_tensor * dst_scale) {
+    const ggml_tensor * src0 = dst_unary->src[0];
+
+    GGML_ASSERT(ggml_is_contiguous_rows(src0) && ggml_is_contiguous_rows(dst_scale) && ggml_are_same_shape(src0, dst_scale));
+
+    float s;
+    float b;
+    memcpy(&s, dst_scale->op_params + 0, sizeof(float));
+    memcpy(&b, dst_scale->op_params + 1, sizeof(float));
+
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+    const int64_t ne02 = src0->ne[2];
+    const int64_t ne03 = src0->ne[3];
+    const size_t  nb01 = src0->nb[1];
+    const size_t  nb02 = src0->nb[2];
+    const size_t  nb03 = src0->nb[3];
+    // row stride of dst can exceed ne00*4 for view/padded rows - always index by strides
+    const size_t  nb1  = dst_scale->nb[1];
+    const size_t  nb2  = dst_scale->nb[2];
+    const size_t  nb3  = dst_scale->nb[3];
+
+    const auto [ir0, ir1] = get_thread_range(params, src0);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i03 = ir/(ne02*ne01);
+        const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
+        const int64_t i01 = (ir - i03*ne02*ne01 - i02*ne01);
+
+        float * y = (float *)       ((char *)       dst_scale->data + i03*nb3  + i02*nb2  + i01*nb1 );
+        const float * x = (const float *) ((const char *) src0->data + i03*nb03 + i02*nb02 + i01*nb01);
+
+        for (int64_t i00 = 0; i00 < ne00; i00++) {
+            y[i00] = op(x[i00]) * s + b;
+        }
+    }
+}
+
+void ggml_compute_forward_unary_scale_fused(const ggml_compute_params * params, ggml_tensor * dst_unary, ggml_tensor * dst_scale) {
+    switch (ggml_get_unary_op(dst_unary)) {
+        case GGML_UNARY_OP_SILU:
+            apply_unary_scale_op<op_silu>(params, dst_unary, dst_scale);
+            break;
+        case GGML_UNARY_OP_SIGMOID:
+            apply_unary_scale_op<op_sigmoid>(params, dst_unary, dst_scale);
+            break;
+        case GGML_UNARY_OP_SOFTPLUS:
+            apply_unary_scale_op<op_softplus>(params, dst_unary, dst_scale);
+            break;
+        default:
+            GGML_ABORT("fatal error");
+    }
+}
+
 void ggml_compute_forward_abs(const ggml_compute_params * params, ggml_tensor * dst) {
     unary_op<op_abs>(params, dst);
 }

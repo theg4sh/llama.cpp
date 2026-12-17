@@ -126,7 +126,7 @@ The cp12 fused kernel was scalar expf while the unfused silu path uses AVX2 intr
 ## Pending / incomplete tasks (as of 2026-12-17)
 
 1. ~~Quiet-host A/B of barrier work~~ DONE in cp14: skip confirmed +0.9% on 35B on a quiet host; toggle GGML_CPU_DISABLE_BARRIER_SKIP added.
-2. UNARY->SCALE fusion (80 chains/graph in the 35B decode): estimated ~0.05 ms/token, below noise. Not implemented; only worth it if fused UNARY*MUL infrastructure gets reused anyway.
+2. ~~UNARY->SCALE fusion~~ DONE in cp15: implemented + A/B flat within noise as estimated; kept as structural improvement, toggle GGML_CPU_DISABLE_UNARY_SCALE_FUSION.
 3. ctest 73/78: 5 known env fails (test-jinja-py needs jinja2, test-conversion-fp8, test-kv-cache-scales, test-arg-parser, test-model-resolution need network/loopback). Not a code issue.
 4. MoE 35B bandwidth gap (~28.5 GB/s vs dense ~52): attributed to per-op thread sync (2900 nodes/token) and small per-thread slices in forward_mul_mat_id; barrier spin is load-dominated so kernel-side fixes did not help. Open.
 5. q4_K GEMM 2x unroll: tried (cp4), reverted - I-cache pressure. Leave as-is unless a future shape makes the sb body dominant.
@@ -140,3 +140,8 @@ Created branch research/graph-hyperwords above master and applied the 28 patches
 ## cp14: quiet-host A/B of barrier skip + GGML_CPU_DISABLE_BARRIER_SKIP toggle (2026-12-17T08:22:41Z)
 
 Quiet window (load 0.2-3) A/B: added env toggle GGML_CPU_DISABLE_BARRIER_SKIP (same pattern as GGML_CPU_DISABLE_FUSION) in ggml-cpu.c so the cp8/cp10 barrier-skip can be A/B'd at runtime. 3 rounds alternating skip/noskip. 35B tg128 t=32 -r 5: skip 17.10/17.11 vs noskip 16.93/16.95/16.97 = consistent +0.9% for the skip on MoE. Dense t=32: 55.55-55.65 both ways = flat. Dense t=16: 57.88 vs 57.61 (+0.5%, round 1), 57.79 vs 57.73 (flat, round 3); round 2 noisy both (load spike to 31). Conclusion: barrier skip confirmed a real +0.9% on 35B even on a quiet host (not just under load), flat on dense; kept. Correctness: Paris OK, test-llama-context 156/156.
+
+
+## cp15: UNARY->SCALE fusion for silu/sigmoid/softplus (2026-12-17T08:56:57Z)
+
+Implemented the last micro-lever: ggml_compute_forward_unary_scale_fused (unary-ops.cpp) computes op(x)*s+b in one pass from op_params, dispatch in ggml_cpu_try_fuse_ops for the 80 UNARY->SCALE chains per 35B graph, gated by GGML_CPU_DISABLE_UNARY_SCALE_FUSION. A/B under load ~30 (tg128 t=32 -r 5, 3 rounds): 35B fused 17.18/17.09 vs unfused 17.12/17.17 (round 1 noisy both) = flat within noise, matching the ~0.05 ms/token estimate; dense t=32 55.92/55.71 vs 55.37/55.78 = flat. Kept as structural improvement (one less temp row per chain, never worse). Correctness: Paris OK, test-llama-context 156/156. Note: user reported n_gen 11 -> 13 t/s on the server after the rebase build - consistent with barrier skip + fusions now default-on in this tree.
