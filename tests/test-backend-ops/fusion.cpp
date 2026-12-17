@@ -933,6 +933,8 @@ struct test_unary_mul : public test_case {
             // fusion still applies; catches a dispatcher that skips one node too many
             ggml_set_name(out, "mul");
             out = ggml_add(ctx, out, b);
+        } else if (tail == "scale") {
+            out = ggml_scale(ctx, out, 2.0f);
         } else if (!tail.empty()) {
             GGML_ABORT("unknown tail %s", tail.c_str());
         }
@@ -4161,6 +4163,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_unary_mul(op, type, { 128, 2, 2, 2 }, false, "strided_dim1"));
             test_cases.emplace_back(new test_unary_mul(op, type, { 128, 2, 2, 2 }, false, "packed", "reuse"));
         }
+    }
+
+    for (ggml_unary_op op : {GGML_UNARY_OP_SILU, GGML_UNARY_OP_SIGMOID, GGML_UNARY_OP_SOFTPLUS}) {
+        test_cases.emplace_back(new test_unary_mul(op, GGML_TYPE_F32, {8, 131072, 1, 1}, false, "packed", "scale"));
+        test_cases.emplace_back(new test_unary_mul(op, GGML_TYPE_F32, {8, 3, 4096, 1}, false, "packed", "consumer"));
     }
 
     // fused add + unary + mul: the delta-net alpha gate, bias and scale broadcast over dim 0

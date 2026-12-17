@@ -250,49 +250,39 @@ static void apply_unary_mul_op(const ggml_compute_params * params, ggml_tensor *
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
-    const int64_t ith = params->ith;
-    const int64_t nth = params->nth;
+    const auto [ir0, ir1] = get_thread_range(params, src0);
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i03 = ir/(ne02*ne01);
+        const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
+        const int64_t i01 = ir - i03*ne02*ne01 - i02*ne01;
+        const float * x = (const float *) ((const char *) src0->data + i03*nb03 + i02*nb02 + i01*nb01);
 
-    for (int64_t i03 = 0; i03 < ne03; i03++) {
-        for (int64_t i02 = 0; i02 < ne02; i02++) {
-            for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
-                const float * x = (const float *) ((const char *) src0->data + i03*nb03 + i02*nb02 + i01*nb01);
+        // src1 rows may broadcast over the row dimensions
+        const int64_t i11 = i01 % ne11;
+        const int64_t i12 = i02 % ne12;
+        const int64_t i13 = i03 % ne13;
+        const float * w = (const float *) ((const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11);
 
-                // src1 rows may broadcast over the row dimensions
-                const int64_t i11 = i01 % ne11;
-                const int64_t i12 = i02 % ne12;
-                const int64_t i13 = i03 % ne13;
-                const float * w = (const float *) ((const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11);
-
-                float * y = (float *) ((char *) dst_mul->data + i03*nb3 + i02*nb2 + i01*nb1);
+        float * y = (float *) ((char *) dst_mul->data + i03*nb3 + i02*nb2 + i01*nb1);
 
 #if defined(__AVX2__) && defined(__FMA__)
-                if constexpr (op == op_silu || op == op_sigmoid) {
-                    int64_t i00 = 0;
-                    for (; i00 + 7 < ne00; i00 += 8) {
-                        const __m256 vx = _mm256_loadu_ps(x + i00);
-                        const __m256 vw = _mm256_loadu_ps(w + i00);
-                        __m256 u;
-                        if constexpr (op == op_silu) {
-                            u = ggml_v_silu(vx);
-                        } else {
-                            u = _mm256_div_ps(_mm256_set1_ps(1.0f),
-                                    _mm256_add_ps(_mm256_set1_ps(1.0f),
-                                        ggml_v_expf(_mm256_sub_ps(_mm256_setzero_ps(), vx))));
-                        }
-                        _mm256_storeu_ps(y + i00, _mm256_mul_ps(u, vw));
-                    }
-                    for (; i00 < ne00; i00++) {
-                        y[i00] = op(x[i00]) * w[i00];
-                    }
-                    continue;
-                }
+        if constexpr (op == op_silu) {
+            int64_t i00 = 0;
+            for (; i00 + 7 < ne00; i00 += 8) {
+                const __m256 vx = _mm256_loadu_ps(x + i00);
+                const __m256 vw = _mm256_loadu_ps(w + i00);
+                const __m256 u = ggml_v_silu(vx);
+                _mm256_storeu_ps(y + i00, _mm256_mul_ps(u, vw));
+            }
+            for (; i00 < ne00; i00++) {
+                y[i00] = op(x[i00]) * w[i00];
+            }
+            continue;
+        }
 #endif
 
-                for (int64_t i00 = 0; i00 < ne00; i00++) {
-                    y[i00] = op(x[i00]) * w[i00];
-                }
-            }
+        for (int64_t i00 = 0; i00 < ne00; i00++) {
+            y[i00] = op(x[i00]) * w[i00];
         }
     }
 }

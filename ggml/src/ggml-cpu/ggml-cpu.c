@@ -3278,21 +3278,17 @@ enum ggml_row_split {
 static enum ggml_row_split ggml_row_split_of(enum ggml_op op) {
     switch (op) {
         case GGML_OP_ADD:
-        case GGML_OP_ADD_ID:
-        case GGML_OP_ACC:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
         case GGML_OP_DIV:
         case GGML_OP_SCALE:
         case GGML_OP_FILL:
-        case GGML_OP_OUT_PROD:
         case GGML_OP_SILU_BACK:
         case GGML_OP_SIGMOID_BACK:
         case GGML_OP_UNARY:
-        case GGML_OP_ROPE:
+        case GGML_OP_RMS_NORM:
             return GGML_ROW_SPLIT_CONTIG;
         case GGML_OP_NORM:
-        case GGML_OP_RMS_NORM:
         case GGML_OP_RMS_NORM_BACK:
         case GGML_OP_L2_NORM:
         case GGML_OP_SOFT_MAX:
@@ -3305,15 +3301,6 @@ static enum ggml_row_split ggml_row_split_of(enum ggml_op op) {
         default:
             return GGML_ROW_SPLIT_NONE;
     }
-}
-
-// Number of rows the op splits over. Most ops split rows of src0 (same shape as dst);
-// top_k_mask splits rows of dst instead.
-static int64_t ggml_split_nrows(const struct ggml_tensor * node) {
-    if (node->op == GGML_OP_TOP_K_MASK) {
-        return ggml_nrows(node);
-    }
-    return node->src[0] ? ggml_nrows(node->src[0]) : ggml_nrows(node);
 }
 
 // True when the op has no second input that could be row-broadcast: a broadcast input
@@ -3345,13 +3332,21 @@ static bool ggml_pair_same_row_split_sa(const enum ggml_row_split sa, const stru
     // b must consume a's output directly: an offset view would read rows owned
     // by other threads when the barrier is skipped
     const struct ggml_tensor * s0b = b->src[0] ? b->src[0] : b;
-    if (s0b->data != a->data) {
+    if (s0b->data != a->data || s0b->type != a->type || s0b->ne[0] != a->ne[0] || s0b->nb[0] != a->nb[0]) {
         return false;
     }
 
-    const int64_t nra = ggml_split_nrows(a);
-    if (nra != ggml_split_nrows(b)) {
+    const int64_t nra = ggml_nrows(a);
+    if (nra != ggml_nrows(s0b)) {
         return false;
+    }
+
+    // Reshapes can change cyclic row ownership; permutes can change physical row order.
+    if (!ggml_are_same_shape(a, s0b) || a->nb[1] != s0b->nb[1] || a->nb[2] != s0b->nb[2] || a->nb[3] != s0b->nb[3]) {
+        if (sa == GGML_ROW_SPLIT_STRIDED_ROW || sb == GGML_ROW_SPLIT_STRIDED_ROW ||
+            !ggml_is_contiguous(a) || !ggml_is_contiguous(s0b)) {
+            return false;
+        }
     }
 
     if (sa == sb) {
@@ -3360,12 +3355,7 @@ static bool ggml_pair_same_row_split_sa(const enum ggml_row_split sa, const stru
 
     // shortcut: with at most one row per thread of a single-slice tensor, contiguous
     // and strided splits assign the same row to the same thread
-    const struct ggml_tensor * s0a = a->src[0] ? a->src[0] : a;
-    return nra <= nth && s0a->ne[2] == 1 && s0a->ne[3] == 1 && s0b->ne[2] == 1 && s0b->ne[3] == 1;
-}
-
-static bool ggml_pair_same_row_split(const struct ggml_tensor * a, const struct ggml_tensor * b, const int nth) {
-    return ggml_pair_same_row_split_sa(ggml_row_split_of(a->op), a, b, nth);
+    return nra <= nth && a->ne[2] == 1 && a->ne[3] == 1 && s0b->ne[2] == 1 && s0b->ne[3] == 1;
 }
 
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
@@ -3603,7 +3593,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             next_n++;
         }
 
-        const bool skip_barrier = !ggml_cpu_disable_barrier_skip && next_n < cgraph->n_nodes &&
+        const bool skip_barrier = !ggml_cpu_disable_barrier_skip && !cplan->use_ref && !cplan->abort_callback && next_n < cgraph->n_nodes &&
                 ggml_pair_same_row_split_sa(produced_split, produced, cgraph->nodes[next_n], params.nth);
         if (next_n < cgraph->n_nodes && !skip_barrier) {
             t0 = ggml_cpu_bench_spin ? ggml_cpu_now_ns() : 0;
