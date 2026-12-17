@@ -3365,12 +3365,6 @@ static bool ggml_cpu_disable_add_fusion = false;
 static bool ggml_cpu_bench_spin = false;      // GGML_BENCH_SPIN=1: print per-thread op/barrier time per graph
 static bool ggml_cpu_census_pairs = false;    // GGML_CENSUS_PAIRS=1: print the compute-node pair sequence of each graph once
 
-static int64_t ggml_cpu_now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t) ts.tv_sec * 1000000000 + ts.tv_nsec;
-}
-
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 
@@ -3520,8 +3514,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #endif
 
     int64_t t0 = 0;
-    int64_t op_ns_total = 0;
-    int64_t bar_ns = 0;
+    int64_t op_us_total = 0;
+    int64_t bar_us = 0;
     int bar_cnt = 0;
 
     if (ggml_cpu_census_pairs && state->ith == 0) {
@@ -3555,7 +3549,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             continue;
         }
 
-        t0 = ggml_cpu_bench_spin ? ggml_cpu_now_ns() : 0;
+        t0 = ggml_cpu_bench_spin ? ggml_time_us() : 0;
 
         // the tensor this iteration produces and how its rows are split; the fused
         // kernels all write contiguous rows, so the barrier after them can be skipped
@@ -3576,7 +3570,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
 
         if (ggml_cpu_bench_spin) {
-            op_ns_total += ggml_cpu_now_ns() - t0;
+            op_us_total += ggml_time_us() - t0;
         }
 
         if (state->ith == 0 && cplan->abort_callback &&
@@ -3596,10 +3590,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         const bool skip_barrier = !ggml_cpu_disable_barrier_skip && !cplan->use_ref && !cplan->abort_callback && next_n < cgraph->n_nodes &&
                 ggml_pair_same_row_split_sa(produced_split, produced, cgraph->nodes[next_n], params.nth);
         if (next_n < cgraph->n_nodes && !skip_barrier) {
-            t0 = ggml_cpu_bench_spin ? ggml_cpu_now_ns() : 0;
+            t0 = ggml_cpu_bench_spin ? ggml_time_us() : 0;
             ggml_barrier(state->threadpool);
             if (ggml_cpu_bench_spin) {
-                bar_ns += ggml_cpu_now_ns() - t0;
+                bar_us += ggml_time_us() - t0;
                 bar_cnt++;
             }
         }
@@ -3615,7 +3609,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
     if (ggml_cpu_bench_spin) {
         fprintf(stderr, "spin #%d: op %.2f ms bar %.2f ms (%d barriers)\n",
-                state->ith, op_ns_total / 1e6, bar_ns / 1e6, bar_cnt);
+                state->ith, op_us_total / 1e3, bar_us / 1e3, bar_cnt);
     }
 
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
