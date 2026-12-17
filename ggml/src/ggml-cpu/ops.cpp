@@ -710,6 +710,80 @@ void ggml_compute_forward_add(
     }
 }
 
+// fused ADD chain: y = a + b + c + ... in one pass, skipping the temp rows of the chain
+void ggml_compute_forward_add_chain_fused(
+        const ggml_compute_params * params,
+        const struct ggml_tensor * const * chain,
+        const int n_chain) {
+
+    const ggml_tensor * dst  = chain[n_chain - 1];
+    // the first link's free operand: the src that the second link does not consume
+    const ggml_tensor * src0 = (chain[0]->src[0] == chain[1]) ? chain[0]->src[1] : chain[0]->src[0];
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_rows(src0) && ggml_is_contiguous_rows(dst));
+
+    const ggml_tensor * ops[GGML_ADD_CHAIN_MAX];
+    int n_ops = 0;
+    ops[n_ops++] = src0;
+    for (int k = 1; k < n_chain; k++) {
+        ops[n_ops++] = (chain[k]->src[0] == chain[k - 1]) ? chain[k]->src[1] : chain[k]->src[0];
+    }
+    for (int k = 0; k < n_ops; k++) {
+        GGML_ASSERT(ops[k]->type == GGML_TYPE_F32 && ggml_are_same_shape(ops[k], src0));
+    }
+
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+    const int64_t ne02 = src0->ne[2];
+    const int64_t nr   = ggml_nrows(src0);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int dr  = (nr + nth - 1)/nth;
+    const int ir0 = dr*ith;
+    const int ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i03 = ir/(ne02*ne01);
+        const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
+        const int64_t i01 = (ir - i03*ne02*ne01 - i02*ne01);
+
+        const float * xp[GGML_ADD_CHAIN_MAX];
+        for (int k = 0; k < n_ops; k++) {
+            xp[k] = (const float *) ((const char *) ops[k]->data +
+                                     i01*ops[k]->nb[1] + i02*ops[k]->nb[2] + i03*ops[k]->nb[3]);
+        }
+        float * y = (float *) ((char *) dst->data + i01*dst->nb[1] + i02*dst->nb[2] + i03*dst->nb[3]);
+
+#if defined(__AVX2__) && defined(__FMA__)
+        int64_t i00 = 0;
+        for (; i00 + 7 < ne00; i00 += 8) {
+            __m256 acc = _mm256_loadu_ps(xp[0] + i00);
+            for (int k = 1; k < n_ops; k++) {
+                acc = _mm256_add_ps(acc, _mm256_loadu_ps(xp[k] + i00));
+            }
+            _mm256_storeu_ps(y + i00, acc);
+        }
+        for (; i00 < ne00; i00++) {
+            float acc = xp[0][i00];
+            for (int k = 1; k < n_ops; k++) {
+                acc += xp[k][i00];
+            }
+            y[i00] = acc;
+        }
+#else
+        for (int64_t i00 = 0; i00 < ne00; i00++) {
+            float acc = xp[0][i00];
+            for (int k = 1; k < n_ops; k++) {
+                acc += xp[k][i00];
+            }
+            y[i00] = acc;
+        }
+#endif
+    }
+}
+
 // ggml_compute_forward_add_id
 
 static void ggml_compute_forward_add_id_f32(

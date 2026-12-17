@@ -28,6 +28,13 @@ extern "C" {
 
 void ggml_compute_forward_dup(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_add(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+
+#define GGML_ADD_CHAIN_MAX 8
+
+void ggml_compute_forward_add_chain_fused(
+        const struct ggml_compute_params * params,
+        const struct ggml_tensor * const * chain,
+        const int n_chain);
 void ggml_compute_forward_add_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_add1(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_acc(const struct ggml_compute_params * params, struct ggml_tensor * dst);
