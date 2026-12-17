@@ -4829,8 +4829,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         auto * wdata          = (char *)params->wdata;
         auto * wdata_src1_end = (char *)wdata + GGML_PAD(nbw3, sizeof(int64_t));
 
+        // per-thread copies of the row mapping: no shared writes, no barrier needed
+        const size_t counts_size = n_as*sizeof(int64_t) + sizeof(int64_t);
+        const size_t rows_size   = n_as*ne12*sizeof(struct mmid_row_mapping) + sizeof(int64_t);
+        auto * thread_wdata      = wdata_src1_end + (size_t) ith*(counts_size + rows_size);
+
         // total of [n_as][ne12 + 1] elements of type mmid_row_mapping (2*int32_t = int64_t)
-        auto * matrix_row_counts = (int64_t *) (wdata_src1_end);                                        // [n_as]
+        auto * matrix_row_counts = (int64_t *) thread_wdata;                                        // [n_as]
         struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][ne12]
 
         // src1: float32 => param type
@@ -4844,30 +4849,27 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * ne12 + (i1)]
 
-        if (ith == 0) {
-            // initialize matrix_row_counts
-            memset(matrix_row_counts, 0, n_as * sizeof(int64_t));
+        // every thread builds the row mapping redundantly: the scan is tiny and this
+        // avoids a barrier plus the ith==0 straggler at it
+        memset(matrix_row_counts, 0, n_as * sizeof(int64_t));
 
-            // group rows by src0 matrix
-            for (int32_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
-                for (int32_t id = 0; id < n_ids; ++id) {
-                    const int32_t i02 =
-                        *(const int32_t *) ((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
+        // group rows by src0 matrix
+        for (int32_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
+            for (int32_t id = 0; id < n_ids; ++id) {
+                const int32_t i02 =
+                    *(const int32_t *) ((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
 
-                    GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
+                GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
 
-                    if (i02 == -1) {
-                        memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
-                        continue;
-                    }
-
-                    MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = { id, iid1 };
-                    matrix_row_counts[i02] += 1;
+                if (i02 == -1) {
+                    memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
+                    continue;
                 }
+
+                MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = { id, iid1 };
+                matrix_row_counts[i02] += 1;
             }
         }
-
-        ggml_barrier(params->threadpool);
 
         // compute each matrix multiplication in sequence
         for (int cur_a = 0; cur_a < n_as; ++cur_a) {
