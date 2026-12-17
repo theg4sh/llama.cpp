@@ -376,8 +376,12 @@ static ggml_backend_buffer_type_t get_cpu_repack_buft(void) {
         return NULL;
     }
     ggml_backend_buffer_type_t * bufts = get_extra(cpu_dev);
-    // the only extra buffer type the CPU backend exposes is CPU_REPACK
-    return (bufts && *bufts) ? *bufts : NULL;
+    for (int i = 0; bufts && bufts[i]; ++i) {
+        if (strcmp(ggml_backend_buft_name(bufts[i]), "CPU_REPACK") == 0) {
+            return bufts[i];
+        }
+    }
+    return NULL;
 }
 
 struct bench_row {
@@ -522,7 +526,8 @@ struct bench_row_mmid {
 // cne1 = k * batch / n_experts rows per expert on average. repack is n/a where no repack
 // kernel exists. Errors are vs the vec-only reference (use_ref).
 static bench_row_mmid bench_mul_mat_id(ggml_backend_t backend, int64_t K, int64_t R, int64_t n_experts,
-                                       int64_t k, int64_t b_slots, int64_t batch, ggml_type quant_type) {
+                                       int64_t k, int64_t b_slots, int64_t batch, ggml_type quant_type,
+                                       int routing = 0, bool benchmark = true) {
     bench_row_mmid row;
     row.name = ggml_type_name(quant_type);
     row.time_std = row.time_repack = row.time_tiled = 0.0;
@@ -565,6 +570,11 @@ static bench_row_mmid bench_mul_mat_id(ggml_backend_t backend, int64_t K, int64_
     for (int64_t t = 0; t < batch; t++) {
         for (int64_t e = 0; e < k; e++) {
             ids[t * k + e] = (int32_t) ((t * k + e) % n_experts);
+            if (routing == 1) {
+                ids[t * k + e] = 0;
+            } else if (routing == 3 || (routing == 2 && (t * k + e) % 3 == 0)) {
+                ids[t * k + e] = -1;
+            }
         }
     }
     srand(0xBEEF);
@@ -578,9 +588,9 @@ static bench_row_mmid bench_mul_mat_id(ggml_backend_t backend, int64_t K, int64_
     ggml_backend_tensor_set(ids_t, ids, 0, ggml_nbytes(ids_t));
     free(b_data); free(as_data);
 
-    const size_t flush_size = 256 * 1024 * 1024;
-    void * flush_buf = malloc(flush_size);
-    const int n_reps = 5;
+    const size_t flush_size = benchmark ? 256 * 1024 * 1024 : 0;
+    void * flush_buf = flush_size ? malloc(flush_size) : NULL;
+    const int n_reps = benchmark ? 5 : 1;
 
     // std in-process (use_ref bypasses the tiled gate; the vec_dot is the same optimized one)
     cpu_set_use_ref(backend, true);
@@ -680,6 +690,21 @@ int main(int argc, char ** argv) {
         return 1;
     }
     cpu_set_n_threads(backend, 8);
+    const ggml_type repack_types[] = {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K};
+    const int64_t repack_batches[] = {1, 9, 64};
+    for (ggml_type type : repack_types) {
+        for (int64_t batch : repack_batches) {
+            for (int routing = 0; routing < 4; ++routing) {
+                bench_row_mmid row = bench_mul_mat_id(backend, 256, 64, 8, 4, 4, batch, type, routing, false);
+                if (row.have_repack) {
+                    printf("repack %s batch=%lld routing=%d max_err=%g\n", row.name, (long long) batch, routing, row.max_err_repack);
+                    if (!isfinite(row.rmse_repack) || row.max_err_repack > 1e-3f) {
+                        n_failed++;
+                    }
+                }
+            }
+        }
+    }
     // base case, smoke each quant type
     test_matmul(backend, 256, 512, 256, GGML_TYPE_Q6_K);
     test_matmul(backend, 256, 512, 256, GGML_TYPE_Q5_K);
