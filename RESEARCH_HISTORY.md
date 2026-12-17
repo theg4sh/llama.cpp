@@ -131,3 +131,7 @@ The cp12 fused kernel was scalar expf while the unfused silu path uses AVX2 intr
 4. MoE 35B bandwidth gap (~28.5 GB/s vs dense ~52): attributed to per-op thread sync (2900 nodes/token) and small per-thread slices in forward_mul_mat_id; barrier spin is load-dominated so kernel-side fixes did not help. Open.
 5. q4_K GEMM 2x unroll: tried (cp4), reverted - I-cache pressure. Leave as-is unless a future shape makes the sb body dominant.
 6. llama-cli broken in this sandbox (free port): use llama-completion/llama-bench.
+
+## cp13: rebase mz32-devel onto the graph-hyperwords PoC series (2026-12-17T00:40:09Z)
+
+Created branch research/graph-hyperwords above master and applied the 28 patches from llama-patches/patches with git am: all applied clean, no conflicts (patch base db1abdd is not in this history, so the resulting tree hash 553b312 differs from the README expectation - expected). Rebased the 16 mz32-devel commits onto it: also fully clean, no conflicts - the file sets are disjoint (patches touch pocs/hyperwords/*, common/speculative.cpp, CMakeLists, tests, docs; mz32 touches ggml-cpu repack/ggml-cpu.c/unary-ops and src/llama-vocab). Post-rebase validation: build 0 errors (test-hyperword target builds), greedy Paris OK, test-llama-context 15/15 runs x 156/156 models passed, ctest 73/78 (5 known env fails), ctest -R hyperword 2/2 passed. Benches under load ~26: dense tg128 t=32 55.62 +/- 0.02, 35B tg128 t=32 17.07 +/- 0.05 - identical to pre-rebase. Branch layout: master -> 28 PoC patches -> 16 mz32-devel commits (mz32-devel now contains everything).
