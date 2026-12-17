@@ -3467,17 +3467,22 @@ static int ggml_cpu_try_fuse_ops(
         chain[0] = node;
         int n_chain = 1;
         if (node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
-            ggml_are_same_shape(node->src[0], node)) {
+            node->src[1]->type == GGML_TYPE_F32 &&
+            ggml_are_same_shape(node->src[0], node) && ggml_are_same_shape(node->src[1], node) &&
+            ggml_is_contiguous_rows(node->src[0]) && ggml_is_contiguous_rows(node->src[1])) {
             for (int k = 1; k < GGML_ADD_CHAIN_MAX && node_n + k < (int) cgraph->n_nodes; k++) {
                 const struct ggml_tensor * next = cgraph->nodes[node_n + k];
                 const struct ggml_tensor * prev = chain[k - 1];
-                if (next->op != GGML_OP_ADD || next->type != GGML_TYPE_F32 ||
+                if (!ggml_node_has_n_uses(cgraph, node_n + k - 1, 1) ||
+                    next->op != GGML_OP_ADD || next->type != GGML_TYPE_F32 ||
+                    (next->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_is_contiguous_rows(next) ||
                     (next->src[0] != prev && next->src[1] != prev)) {
                     break;
                 }
                 // the added operand must be f32 and same-shape, not a broadcast
                 const struct ggml_tensor * free_op = (next->src[0] == prev) ? next->src[1] : next->src[0];
-                if (free_op->type != GGML_TYPE_F32 || !ggml_are_same_shape(free_op, node->src[0])) {
+                if (free_op->type != GGML_TYPE_F32 || !ggml_are_same_shape(free_op, node->src[0]) ||
+                    !ggml_is_contiguous_rows(free_op)) {
                     break;
                 }
                 chain[k] = next;

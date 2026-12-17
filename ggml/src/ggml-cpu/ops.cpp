@@ -717,20 +717,21 @@ void ggml_compute_forward_add_chain_fused(
         const int n_chain) {
 
     const ggml_tensor * dst  = chain[n_chain - 1];
-    // the first link's free operand: the src that the second link does not consume
-    const ggml_tensor * src0 = (chain[0]->src[0] == chain[1]) ? chain[0]->src[1] : chain[0]->src[0];
+    const ggml_tensor * src0 = chain[0]->src[0];
 
     GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_contiguous_rows(src0) && ggml_is_contiguous_rows(dst));
 
-    const ggml_tensor * ops[GGML_ADD_CHAIN_MAX];
+    const ggml_tensor * ops[GGML_ADD_CHAIN_MAX + 1];
     int n_ops = 0;
     ops[n_ops++] = src0;
+    ops[n_ops++] = chain[0]->src[1];
     for (int k = 1; k < n_chain; k++) {
         ops[n_ops++] = (chain[k]->src[0] == chain[k - 1]) ? chain[k]->src[1] : chain[k]->src[0];
     }
     for (int k = 0; k < n_ops; k++) {
         GGML_ASSERT(ops[k]->type == GGML_TYPE_F32 && ggml_are_same_shape(ops[k], src0));
+        GGML_ASSERT(ggml_is_contiguous_rows(ops[k]));
     }
 
     const int64_t ne00 = src0->ne[0];
@@ -749,7 +750,7 @@ void ggml_compute_forward_add_chain_fused(
         const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
         const int64_t i01 = (ir - i03*ne02*ne01 - i02*ne01);
 
-        const float * xp[GGML_ADD_CHAIN_MAX];
+        const float * xp[GGML_ADD_CHAIN_MAX + 1];
         for (int k = 0; k < n_ops; k++) {
             xp[k] = (const float *) ((const char *) ops[k]->data +
                                      i01*ops[k]->nb[1] + i02*ops[k]->nb[2] + i03*ops[k]->nb[3]);
