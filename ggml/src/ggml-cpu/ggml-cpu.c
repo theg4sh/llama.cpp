@@ -3367,6 +3367,7 @@ static bool ggml_pair_same_row_split(const struct ggml_tensor * a, const struct 
 
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 static bool ggml_cpu_disable_barrier_skip = false;
+static bool ggml_cpu_disable_unary_scale_fusion = false;
 
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
@@ -3418,6 +3419,22 @@ static int ggml_cpu_try_fuse_ops(
                 const enum ggml_unary_op uop = ggml_get_unary_op(node);
                 if (uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_SIGMOID || uop == GGML_UNARY_OP_SOFTPLUS) {
                     ggml_compute_forward_unary_mul_fused(params, node, mul_node);
+                    return 1;
+                }
+            }
+        }
+
+        // UNARY + SCALE fusion
+        const enum ggml_op fuse_ops_scale[] = { GGML_OP_UNARY, GGML_OP_SCALE };
+        if (!ggml_cpu_disable_unary_scale_fusion && ggml_can_fuse(cgraph, node_n, fuse_ops_scale, 2)) {
+            struct ggml_tensor * scale_node = cgraph->nodes[node_n + 1];
+            if (scale_node->src[0] == node &&
+                node->src[0]->type == GGML_TYPE_F32 &&
+                scale_node->type   == GGML_TYPE_F32) {
+
+                const enum ggml_unary_op uop = ggml_get_unary_op(node);
+                if (uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_SIGMOID || uop == GGML_UNARY_OP_SOFTPLUS) {
+                    ggml_compute_forward_unary_scale_fused(params, node, scale_node);
                     return 1;
                 }
             }
@@ -4280,6 +4297,11 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_DISABLE_BARRIER_SKIP");
             ggml_cpu_disable_barrier_skip = (env != NULL && atoi(env) == 1);
+        }
+
+        {
+            const char * env = getenv("GGML_CPU_DISABLE_UNARY_SCALE_FUSION");
+            ggml_cpu_disable_unary_scale_fusion = (env != NULL && atoi(env) == 1);
         }
 
         is_first_call = false;

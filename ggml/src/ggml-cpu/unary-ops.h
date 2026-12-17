@@ -30,6 +30,7 @@ void ggml_compute_forward_round(const struct ggml_compute_params * params, struc
 void ggml_compute_forward_trunc(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_xielu(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_unary_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_unary, struct ggml_tensor * dst_mul);
+void ggml_compute_forward_unary_scale_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_unary, struct ggml_tensor * dst_scale);
 
 #ifdef __cplusplus
 }
