@@ -125,7 +125,7 @@ The cp12 fused kernel was scalar expf while the unfused silu path uses AVX2 intr
 
 ## Pending / incomplete tasks (as of 2026-12-17)
 
-1. Quiet-host A/B of barrier work (cp8 skip + cp10 lookahead): all measurements so far were under host load 30-70, spin is load-dominated. Retry when load < ~15; expected small win if any.
+1. ~~Quiet-host A/B of barrier work~~ DONE in cp14: skip confirmed +0.9% on 35B on a quiet host; toggle GGML_CPU_DISABLE_BARRIER_SKIP added.
 2. UNARY->SCALE fusion (80 chains/graph in the 35B decode): estimated ~0.05 ms/token, below noise. Not implemented; only worth it if fused UNARY*MUL infrastructure gets reused anyway.
 3. ctest 73/78: 5 known env fails (test-jinja-py needs jinja2, test-conversion-fp8, test-kv-cache-scales, test-arg-parser, test-model-resolution need network/loopback). Not a code issue.
 4. MoE 35B bandwidth gap (~28.5 GB/s vs dense ~52): attributed to per-op thread sync (2900 nodes/token) and small per-thread slices in forward_mul_mat_id; barrier spin is load-dominated so kernel-side fixes did not help. Open.
