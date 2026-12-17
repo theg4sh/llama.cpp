@@ -583,6 +583,9 @@ struct test_add_add : public test_case {
     const std::array<int64_t, 4> ne;
     const bool broadcast;
     const bool view; // non-contiguous a via view_4d
+    const int n_adds;
+    const bool swap;
+    const std::string layout;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -592,15 +595,19 @@ struct test_add_add : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR5(type, type_addend, ne, broadcast, view);
+        return VARS_TO_STR8(type, type_addend, ne, broadcast, view, n_adds, swap, layout);
     }
 
     test_add_add(ggml_type type = GGML_TYPE_F32,
             ggml_type type_addend = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {64, 5, 4, 3},
             bool broadcast = false,
-            bool view = false)
-        : type(type), type_addend(type_addend), ne(ne), broadcast(broadcast), view(view) {}
+            bool view = false,
+            int n_adds = 2,
+            bool swap = false,
+            std::string layout = "plain")
+        : type(type), type_addend(type_addend), ne(ne), broadcast(broadcast), view(view),
+          n_adds(n_adds), swap(swap), layout(std::move(layout)) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         std::array<int64_t, 4> broadcast_dims = {ne[0], 1, 1, 1};
@@ -617,13 +624,28 @@ struct test_add_add : public test_case {
             ggml_set_name(a, "a");
         }
 
-        ggml_tensor * b = ggml_new_tensor(ctx, type_addend, 4, ne.data());
+        ggml_tensor * b = ggml_new_tensor(ctx, type_addend, 4, layout == "broadcast_first" ? broadcast_dims.data() : ne.data());
         ggml_tensor * c = ggml_new_tensor(ctx, type_addend, 4, broadcast ? broadcast_dims.data() : ne.data());
+        if (layout == "transpose") {
+            const std::array<int64_t, 4> transposed_dims = {ne[1], ne[0], ne[2], ne[3]};
+            c = ggml_transpose(ctx, ggml_new_tensor(ctx, type_addend, 4, transposed_dims.data()));
+        }
 
         ggml_set_name(b, "b");
         ggml_set_name(c, "c");
 
-        ggml_tensor * out = ggml_add(ctx, ggml_add(ctx, a, b), c);
+        ggml_tensor * first = ggml_add(ctx, a, b);
+        if (layout == "output") {
+            ggml_set_output(first);
+        }
+        ggml_tensor * out = first;
+        for (int i = 1; i < n_adds; i++) {
+            ggml_tensor * addend = layout == "double" ? out : c;
+            out = swap ? ggml_add(ctx, addend, out) : ggml_add(ctx, out, addend);
+        }
+        if (layout == "reuse") {
+            out = ggml_add(ctx, out, ggml_scale(ctx, first, 2.0f));
+        }
         ggml_set_name(out, "out");
 
         return out;
@@ -4446,6 +4468,16 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_add_add(GGML_TYPE_F16, GGML_TYPE_F32, { n, 5, 4, 3 }, false, false));
         test_cases.emplace_back(new test_add_add(GGML_TYPE_F16, GGML_TYPE_F32, { n, 5, 4, 3 }, true, false));
     }
+    for (int n_adds : {3, 7, 8, 9}) {
+        for (bool swap : {false, true}) {
+            test_cases.emplace_back(new test_add_add(GGML_TYPE_F32, GGML_TYPE_F32, {65, 5, 2, 1}, false, false, n_adds, swap));
+        }
+    }
+    for (const char * layout : {"transpose", "output", "reuse", "double", "broadcast_first"}) {
+        test_cases.emplace_back(new test_add_add(GGML_TYPE_F32, GGML_TYPE_F32, {8, 8, 2, 1}, false, false, 7, false, layout));
+    }
+    test_cases.emplace_back(new test_add_add(GGML_TYPE_F32, GGML_TYPE_F32, {65, 5, 2, 1}, true, false, 7));
+    test_cases.emplace_back(new test_add_add(GGML_TYPE_F32, GGML_TYPE_F32, {65, 5, 2, 1}, false, true, 7));
 
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 1536, 1, 1, 1 }, 1e-6f, false, false, true));
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 256, 4, 1, 1 }, 1e-6f, false, false, true));
