@@ -190,6 +190,12 @@ static void test(void) {
 
     printf("test-arg-parser: test invalid usage\n\n");
 
+    for (const char * flag : {"--spec-ngram-map-k-min-hits", "--spec-ngram-map-k4v-min-hits"}) {
+        common_params spec_params;
+        argv = {"binary_name", flag, "65536"};
+        assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), spec_params, LLAMA_EXAMPLE_SERVER));
+    }
+
     // missing value
     argv = {"binary_name", "-m"};
     assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
