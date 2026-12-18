@@ -13,7 +13,9 @@ Usage: ./run-fastest.sh [--dry-run] MODEL [serve|cli] [llama arguments...]
 
   qwen4     Qwen4 35B-A3B Q4_K_M        port 18280
   qwen2.5   Qwen2.5 1.5B Q4_K_M         port 18282
-  deepseek  V4.1-Flash-1214 Q2_K_S      port 18283 (requires complete cache)
+  deepseek  V4.1-Flash-1214 Q2_K_S      port 18283
+  gemma     Gemma 4 12B IT QAT Q4_0     port 18284
+  glm       GLM-5.3-Flash Q4_K          port 18285
 
 Defaults to a single local text-only server. Use --spec-type none to disable
 prompt lookup for non-repetitive work, or -c N to change the context size.
@@ -38,7 +40,7 @@ if [[ ${1:-} == --dry-run ]]; then
     shift
 fi
 
-repo=
+shards=1
 threads=32
 batch_threads=32
 lookup=true
@@ -55,9 +57,20 @@ case ${1:-} in
         ;;
     deepseek)
         # Provisional. The full model exceeds RAM on this host.
-        repo=ggml-org/DeepSeek-V4.1-Flash-1214-GGUF
+        model=$(snapshot "$hub/models--ggml-org--DeepSeek-V4.1-Flash-1214-GGUF" DeepSeek-V4.1-Flash-1214-Q2_K_S-00001-of-00006.gguf)
+        shards=6
         lookup=false
         port=18283
+        ;;
+    gemma)
+        model=$(snapshot "$hub/models--google--gemma-4-12B-it-qat-q4_0-gguf" gemma-4-12b-it-qat-q4_0.gguf)
+        port=18284
+        ;;
+    glm)
+        model=$(snapshot "$hub/models--ggml-org--GLM-5.3-Flash-GGUF" GLM-5.3-Flash-Q4_K-00001-of-00002.gguf)
+        shards=2
+        lookup=false
+        port=18285
         ;;
     ''|-h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
@@ -69,18 +82,19 @@ case ${1:-} in
 esac
 
 args=("$mode" --offline --no-mmproj -ngl 0 -t "$threads" -tb "$batch_threads" -c 2048)
-if [[ -n $repo ]]; then
-    args+=(-hf "$repo:Q2_K_S" --no-warmup)
-    if ! "$dry_run" && [[ ! -d "$hub/models--${repo//\//--}/snapshots" ]]; then
-        echo "DeepSeek download incomplete. Wait for the Q2_K_S shards in $hub." >&2
-        exit 1
-    fi
-else
-    if [[ ! -r "$model" || ! -s "$model" ]]; then
-        echo "Missing local weights: $model" >&2
-        exit 1
-    fi
-    args+=(-m "$model")
+if ! "$dry_run"; then
+    for ((i = 1; i <= shards; ++i)); do
+        printf -v index '%05d' "$i"
+        file=${model/-00001-of-/-$index-of-}
+        if [[ ! -r "$file" || ! -s "$file" ]]; then
+            echo "Download incomplete or missing local weights: $file" >&2
+            exit 1
+        fi
+    done
+fi
+args+=(-m "$model")
+if ((shards > 1)); then
+    args+=(--no-warmup)
 fi
 
 if [[ $mode == serve ]]; then
