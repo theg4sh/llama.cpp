@@ -36,6 +36,41 @@ int main() {
     history.insert(history.end(), {2, 7, 8, 1});
     GGML_ASSERT(draft(values, history).empty());
 
+    for (bool key_only : {true, false}) {
+        common_ngram_map adaptive(1, 4, key_only, 1);
+        history = {10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 40, 41, 42, 43, 44};
+        common_ngram_map_begin(adaptive, history);
+        llama_tokens clipped;
+        common_ngram_map_draft(adaptive, history, 40, clipped, 1);
+        GGML_ASSERT(clipped == llama_tokens{41});
+        common_ngram_map_accept(adaptive, 1);
+        GGML_ASSERT(draft(adaptive, history, 40).size() == 4);
+        common_ngram_map_accept(adaptive, 4);
+
+        GGML_ASSERT(draft(adaptive, history, 10).size() == 4);
+        common_ngram_map_accept(adaptive, 0);
+        GGML_ASSERT(draft(adaptive, history, 20).size() == 4);
+        common_ngram_map_accept(adaptive, 0);
+        GGML_ASSERT(draft(adaptive, history, 30).size() == 4);
+        common_ngram_map_accept(adaptive, 0);
+        GGML_ASSERT(draft(adaptive, history, 40).size() == 2);
+        common_ngram_map_accept(adaptive, 2);
+
+        // Growing the index must preserve the rejected key's limit.
+        history.resize(300, 30);
+        GGML_ASSERT(draft(adaptive, history, 10) == llama_tokens{11});
+        common_ngram_map_accept(adaptive, 1);
+        GGML_ASSERT(draft(adaptive, history, 10).size() == 2);
+        common_ngram_map_accept(adaptive, 2);
+        GGML_ASSERT(draft(adaptive, history, 10).size() == 4);
+        common_ngram_map_accept(adaptive, 1);
+        GGML_ASSERT(draft(adaptive, history, 10).size() == 1);
+
+        common_ngram_map_begin(adaptive, history);
+        common_ngram_map_accept(adaptive, 0);
+        GGML_ASSERT(draft(adaptive, history, 10).size() == 4);
+    }
+
     // Keys with identical low hash bits must not share drafts.
     common_ngram_map keys(1, 1, true, 1);
     history = {1, 21, 65536, 22, 131075, 23, 196610, 24};

@@ -55,7 +55,7 @@ struct common_ngram_map {
     uint16_t min_hits;
 
     common_ngram_map(uint16_t sz_key, uint16_t sz_value, bool only_keys, uint16_t min_hits)
-        : size_key(sz_key), size_value(sz_value), key_only(only_keys), min_hits(min_hits) {}
+        : size_key(sz_key), size_value(sz_value), key_only(only_keys), min_hits(min_hits), draft_limit(sz_value) {}
 
     std::vector<common_ngram_map_bucket> keys;
     std::vector<std::array<common_ngram_map_slot, 4>> values; // empty in key-only mode
@@ -64,6 +64,9 @@ struct common_ngram_map {
     size_t history_size = 0;
     size_t next_key = 0; // first position without a complete continuation at the last lookup
 
+    uint16_t draft_limit; // shared by keys in this sequence
+    uint16_t last_size = 0;
+    uint16_t poor_drafts = 0;
     size_t last_key = SIZE_MAX;
     size_t last_value = 0;
 };
@@ -80,10 +83,11 @@ void common_ngram_map_begin(
 // inp:                the tokens generated so far.
 // sampled:            the token that was just sampled.
 // draft:              vector to store the draft tokens, initially empty.
+// n_max:              verification budget for this step (nonpositive for no extra limit).
 void common_ngram_map_draft(
     common_ngram_map & map,
     const llama_tokens & inp, llama_token sampled,
-    llama_tokens & draft);
+    llama_tokens & draft, int32_t n_max = -1);
 
 // Update the statistics of a value after a draft was processed.
 void common_ngram_map_accept(common_ngram_map & map, uint16_t n_accepted);

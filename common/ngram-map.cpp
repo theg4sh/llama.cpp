@@ -188,10 +188,12 @@ void common_ngram_map_begin(common_ngram_map & map, const llama_tokens & tokens)
     map.values.clear();
     map.prompt_size = map.history_size = tokens.size();
     map.next_key = 0;
+    map.draft_limit = map.size_value;
+    map.poor_drafts = 0;
     map.last_key = SIZE_MAX;
 }
 
-void common_ngram_map_draft(common_ngram_map & map, const llama_tokens & inp, llama_token sampled, llama_tokens & draft) {
+void common_ngram_map_draft(common_ngram_map & map, const llama_tokens & inp, llama_token sampled, llama_tokens & draft, int32_t n_max) {
     map.last_key = SIZE_MAX;
     if (inp.size() < map.history_size) {
         common_ngram_map_begin(map, inp);
@@ -225,7 +227,7 @@ void common_ngram_map_draft(common_ngram_map & map, const llama_tokens & inp, ll
         }
 
         size_t pos = key.pos + n;
-        size_t limit = key.limit;
+        uint16_t limit = key.limit;
         if (!map.key_only) {
             const auto & values = map.values[bucket*ngram_ways + i];
             const auto best = std::max_element(values.begin(), values.end(), [](const auto & a, const auto & b) {
@@ -239,7 +241,12 @@ void common_ngram_map_draft(common_ngram_map & map, const llama_tokens & inp, ll
             map.last_value = best - values.begin();
         }
         map.last_key = bucket*ngram_ways + i;
-        draft.insert(draft.end(), inp.begin() + pos, inp.begin() + pos + limit);
+        map.last_size = std::min(limit, map.draft_limit);
+        // Measure acceptance against the number of tokens the caller can verify.
+        if (n_max > 0) {
+            map.last_size = std::min<int32_t>(map.last_size, n_max);
+        }
+        draft.insert(draft.end(), inp.begin() + pos, inp.begin() + pos + map.last_size);
         return;
     }
 }
@@ -250,6 +257,23 @@ void common_ngram_map_accept(common_ngram_map & map, uint16_t n_accepted) {
     }
     auto & slot = map.key_only ? map.keys[map.last_key/ngram_ways].slots[map.last_key%ngram_ways]
                                : map.values[map.last_key][map.last_value];
-    slot.limit = std::min(map.size_value, n_accepted);
+    // A single bad match should not shorten drafts for unrelated keys.
+    if (2*n_accepted >= map.last_size) {
+        map.poor_drafts = 0;
+    } else {
+        map.poor_drafts = std::min<int>(3, map.poor_drafts + 1);
+        if (map.poor_drafts == 3) {
+            map.draft_limit = std::max<int>(1, map.draft_limit/2);
+        }
+    }
+
+    // Keep a one-token probe after rejection. A successful probe can grow again.
+    if (n_accepted >= map.last_size) {
+        const uint16_t next = std::min<int>(map.size_value, 2*map.last_size);
+        slot.limit = std::max(slot.limit, next);
+        map.draft_limit = std::min<int>(map.size_value, 2*map.draft_limit);
+    } else {
+        slot.limit = std::max<uint16_t>(1, n_accepted);
+    }
     map.last_key = SIZE_MAX;
 }
