@@ -70,13 +70,13 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
 
     std::unordered_map<llama_token, int> token_counts;
 
-    std::vector<llama_token_data> q(n_vocab);
-    for (int i = 0; i < n_vocab; ++i) {
-        q[i].id = i;
-        q[i].logit = 0.0f;
-    }
-
+    std::vector<llama_token_data> q;
     for (int trial = 0; trial < n_trials; ++trial) {
+        // Alternate dense and sparse drafts. Candidate positions need not be token IDs.
+        q.resize(trial % 2 == 0 ? n_vocab : 1);
+        for (size_t i = 0; i < q.size(); ++i) {
+            q[i].id = n_vocab - 1 - i;
+        }
         float q_sum = 0.0f;
 
         for (auto & td : q) {
