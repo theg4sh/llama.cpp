@@ -175,3 +175,85 @@ User report: server output garbage / stuck after cp18. Reproduced: 35B llama-ser
 ## cp18d: per-thread src1 conversion variant - flat, reverted (2026-12-17T16:12:16Z)
 
 Tried dropping the mul_mat_id barrier legally: every thread converts ALL of src1 into its own wdata slice (no shared writes, no barrier). Build clean, outputs coherent, test-llama-context 156/156 x3. Result: 35B tg 17.13/17.05/17.14, pp512 109.84, dense 55.41 - all flat vs the barrier-restored baseline (17.08-17.11). So cp18's +0.5% (17.20-17.27) was a load window, not the missing barrier. The variant does 32x conversion work and nth x memory for nothing measurable - reverted to the simpler committed barrier version (5d770ad). Lesson: the mul_mat_id internal barrier costs ~nothing on this machine; the per-thread-spread straggler theory did not translate into wall time.
+
+## cp19-cp23: verified CPU fixes and speed measurements (2026-12-18)
+
+The review found that ADD fusion omitted an operand and ignored observable intermediates and element strides. Fused row ownership and reshape checks could skip required barriers. These paths made the earlier benchmark results insufficient evidence of correct execution.
+
+- cp19 (`8a8d972`): include both initial ADD operands, preserve intermediate outputs and external uses, and require supported input strides. Expanded ADD coverage passes 27/27; 14 cases failed before the fix.
+- cp20 (`efca648`): split RMS normalization and fused activations into contiguous flat row ranges. Check shape, strides and row ownership before skipping barriers; preserve abort synchronization and the reference path. Keep sigmoid's scalar expf calculation inside fusion: the vector approximation changed Qwen logits despite matching greedy text.
+- cp21 (`7696df6`): build one compact expert mapping and publish it with the existing conversion barrier. Zero skipped rows once. The repack workspace now agrees with its indexing and supports repeated expert IDs. Mapping storage is 2*experts + selected_routes int64-sized entries (36 KiB for 256 experts, eight routes and 512 tokens). The generic planner also stops multiplying its sparse mapping reservation by thread count.
+- cp22 (`401463d`): use portable ggml_time_us() for optional instrumentation and report its units correctly. Removed an unused fused-scale dimension. Native MSVC was not available for a Windows build.
+- cp23 (`aca563e`): protect input storage reused by later outputs across all pending operations, including upcoming fused destinations. Cache the upcoming fusion decision and bound alias checks on long chains. New allocator-reuse regressions fail against the previous library and pass after the fix; all 156 generated-model context tests pass, including SmallThinker-MoE fragmented state restoration.
+
+Hardware: AMD EPYC 7D12 32-Core Processor, one socket, 64 logical CPUs, Linux x86_64, native AVX2 CPU backend, Release build, 32 inference threads. Model: QWEN_MODEL="OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M", local snapshot 81a0b3d826fcfb27cdc3a04ee91df94218a451d7. The GGUF blob is 15de1f950864ffa55ab2dcfe1da06addb69cff87e83538afed2165024d329e05.
+
+A/B/B/A, three repetitions per invocation: pp512 averages 110.77 -> 116.96 tokens/s (+5.6%); tg128 averages 16.72 -> 16.94 tokens/s (+1.3%). These are averages of the two reported means per variant on this host. The reference CPU library was saved after cp19 with fusion and barrier skipping disabled; the optimized library includes cp20-cp23. The benchmark executable's shared build-info label remained 7696df6 during measurement; its CPU library contained the cp23 changes. A focused RMS_NORM [256,4,33] test at 32 threads measured 26.36 -> 12.19 us per graph. These measurements do not establish gains on other hardware or models.
+
+Validation: 514/514 focused backend cases, 24 repacked Q4_0/Q4_K routing cases, and 9/9 selected CTest tests pass. Qwen's complete logits and greedy output match the reference byte for byte for 48 steps with F16 KV and Q8_0 KV; a 512-token prefix plus eight steps also matches exactly. Qwen2.5-1.5B-Instruct Q4_K_M matches byte for byte over 48 steps. llama-server, llama-bench and llama-completion build on the current branch. Backend comparisons here use CPU reference/optimized paths and packed/unpacked weights; no second hardware backend was available.
+
+Q4_0's 144-byte repacked blocks still use unaligned loads. This is a performance candidate, not an incorrect access; padding would increase streamed weight bytes. Qwen Q4_K_M uses the Q4_K packing, whose 1152-byte blocks and 128-byte quant-data offset preserve cache-line alignment. No speculative packing change was included without measurements.
+
+<details>
+<summary>Reproduction commands and complete A/B/B/A benchmark output</summary>
+
+Build the reference CPU library from 8a8d972 in build-reference and the optimized tree in build, using Release and GGML_NATIVE=ON. Set QWEN_MODEL_PATH to the downloaded GGUF from the snapshot above. The reference command uses the reference shared CPU library; both commands use the same benchmark executable and model.
+
+```sh
+export QWEN_MODEL="OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M"
+GGML_CPU_DISABLE_FUSION=1 GGML_CPU_DISABLE_BARRIER_SKIP=1 LD_LIBRARY_PATH=build-reference/bin build/bin/llama-bench -m "$QWEN_MODEL_PATH" -ngl 0 -p 512 -n 128 -t 32 -r 3
+build/bin/llama-bench -m "$QWEN_MODEL_PATH" -ngl 0 -p 512 -n 128 -t 32 -r 3
+build/bin/llama-bench -m "$QWEN_MODEL_PATH" -ngl 0 -p 512 -n 128 -t 32 -r 3
+GGML_CPU_DISABLE_FUSION=1 GGML_CPU_DISABLE_BARRIER_SKIP=1 LD_LIBRARY_PATH=build-reference/bin build/bin/llama-bench -m "$QWEN_MODEL_PATH" -ngl 0 -p 512 -n 128 -t 32 -r 3
+
+TEST_ARG_HARDWARE_CONCURRENCY=8 build/bin/test-backend-ops test -b CPU -o 'RMS_NORM,RMS_NORM_MUL_ADD,NORM,UNARY_SCALE_FUSION,SILU_MUL,SIGMOID_MUL,SOFTPLUS_MUL,ADD_ADD'
+build/bin/test-tiled-mulmat
+build/bin/test-barrier 4 1
+ctest --test-dir build --output-on-failure -j 4 -R '^test-(tiled-mulmat|llama-context|hyperword|barrier|backend-sched|backend-tensor|quantize-fns)$'
+```
+
+control-1
+
+```text
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.52 GiB |    55.52 B | CPU        |      32 |           pp512 |        110.66 +/- 0.15 |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.52 GiB |    55.52 B | CPU        |      32 |           tg128 |         16.71 +/- 0.02 |
+
+build: 7696df6 (58)
+```
+
+final-1
+
+```text
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.52 GiB |    55.52 B | CPU        |      32 |           pp512 |        116.73 +/- 0.50 |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.52 GiB |    55.52 B | CPU        |      32 |           tg128 |         16.90 +/- 0.02 |
+
+build: 7696df6 (58)
+```
+
+final-2
+
+```text
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.52 GiB |    55.52 B | CPU        |      32 |           pp512 |        117.19 +/- 0.47 |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.52 GiB |    55.52 B | CPU        |      32 |           tg128 |         16.97 +/- 0.01 |
+
+build: 7696df6 (58)
+```
+
+control-2
+
+```text
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.52 GiB |    55.52 B | CPU        |      32 |           pp512 |        110.87 +/- 0.20 |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.52 GiB |    55.52 B | CPU        |      32 |           tg128 |         16.73 +/- 0.01 |
+
+build: 7696df6 (58)
+```
+
+</details>
