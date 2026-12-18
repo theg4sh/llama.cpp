@@ -229,7 +229,7 @@ An example to use this approach can be the rewriting of source code by a LLM.
 
 #### n-gram Map (`ngram-simple`)
 
-This implementation looks for the last n-gram in history that matches the current n-gram and creates a draft using the m tokens following the matched n-gram. It is the simplest self-speculative approach with minimal overhead.
+This mode searches backward for the current key. It counts matches with at least the smaller of N and M tokens following the key. Once it finds `--spec-ngram-simple-min-hits` matches, it drafts up to M tokens from the nearest eligible match.
 
 ```
 llama-server [...] --spec-type ngram-simple --spec-draft-n-max 64
