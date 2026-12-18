@@ -117,6 +117,14 @@ static void ngram_grow(common_ngram_map & map, const llama_tokens & tokens, size
         return;
     }
 
+    if (map.keys.empty()) {
+        map.keys.resize(buckets);
+        if (!map.key_only) {
+            map.values.resize(buckets*ngram_ways);
+        }
+        return;
+    }
+
     auto keys = std::move(map.keys);
     auto values = std::move(map.values);
     map.keys.assign(buckets, {});
@@ -207,7 +215,8 @@ void common_ngram_map_draft(common_ngram_map & map, const llama_tokens & inp, ll
     GGML_ASSERT(inp.size() < UINT32_MAX);
 
     const size_t count = inp.size() - n - m + 1;
-    ngram_grow(map, inp, count);
+    // Reserve for the full history and sampled token, including keys still awaiting a continuation.
+    ngram_grow(map, inp, inp.size() + 1);
     for (; map.next_key < count; ++map.next_key) {
         ngram_index(map, inp, map.next_key);
     }
