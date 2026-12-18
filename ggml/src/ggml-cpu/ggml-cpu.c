@@ -3315,9 +3315,18 @@ static bool ggml_pair_no_row_broadcast(const struct ggml_tensor * a) {
            a->src[1]->ne[3] == s0->ne[3];
 }
 
-// Two consecutive ops can run back to back without a barrier when every thread reads
-// back only rows it wrote itself: b reads a's output directly, both split rows the same
-// way, and neither has a row-broadcast second input.
+static bool ggml_cpu_row_storage_safe(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    if (!a || !b || !a->data || !b->data) {
+        return true;
+    }
+    if (a->data == b->data && ggml_are_same_layout(a, b)) {
+        return true;
+    }
+    const uintptr_t pa = (uintptr_t) a->data;
+    const uintptr_t pb = (uintptr_t) b->data;
+    return pa <= pb ? pb - pa >= ggml_nbytes(a) : pa - pb >= ggml_nbytes(b);
+}
+
 static bool ggml_pair_same_row_split_sa(const enum ggml_row_split sa, const struct ggml_tensor * a, const struct ggml_tensor * b, const int nth) {
     const enum ggml_row_split sb = ggml_row_split_of(b->op);
 
@@ -3365,16 +3374,12 @@ static bool ggml_cpu_disable_add_fusion = false;
 static bool ggml_cpu_bench_spin = false;      // GGML_BENCH_SPIN=1: print per-thread op/barrier time per graph
 static bool ggml_cpu_census_pairs = false;    // GGML_CENSUS_PAIRS=1: print the compute-node pair sequence of each graph once
 
-// Try to fuse the current node with subsequent nodes for better performance.
-// Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
+// Return the number of subsequent nodes that can be fused.
 
-static int ggml_cpu_try_fuse_ops(
+static int ggml_cpu_find_fused_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
-        const struct ggml_compute_params * params,
-        const struct ggml_cplan * cplan,
-        const struct ggml_tensor ** fused_dst,
-        enum ggml_row_split * fused_split) {
+        const struct ggml_cplan * cplan) {
 
     if (ggml_cpu_disable_fusion || cplan->use_ref) {
         return 0;
@@ -3395,9 +3400,6 @@ static int ggml_cpu_try_fuse_ops(
                 mul_w->ne[0]        == node->ne[0]   &&
                 mul_w->nb[0]        == sizeof(float)) {
 
-                ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
-                *fused_dst   = mul_node;
-                *fused_split = GGML_ROW_SPLIT_CONTIG;
                 return 1;
             }
         }
@@ -3418,9 +3420,6 @@ static int ggml_cpu_try_fuse_ops(
 
                 const enum ggml_unary_op uop = ggml_get_unary_op(node);
                 if (uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_SIGMOID || uop == GGML_UNARY_OP_SOFTPLUS) {
-                    ggml_compute_forward_unary_mul_fused(params, node, mul_node);
-                    *fused_dst   = mul_node;
-                    *fused_split = GGML_ROW_SPLIT_CONTIG;
                     return 1;
                 }
             }
@@ -3436,9 +3435,6 @@ static int ggml_cpu_try_fuse_ops(
 
                 const enum ggml_unary_op uop = ggml_get_unary_op(node);
                 if (uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_SIGMOID || uop == GGML_UNARY_OP_SOFTPLUS) {
-                    ggml_compute_forward_unary_scale_fused(params, node, scale_node);
-                    *fused_dst   = scale_node;
-                    *fused_split = GGML_ROW_SPLIT_CONTIG;
                     return 1;
                 }
             }
@@ -3475,14 +3471,66 @@ static int ggml_cpu_try_fuse_ops(
         }
         // chains of 2 keep their barrier skip, which is cheaper than one fused pass
         if (n_chain >= 3) {
-            ggml_compute_forward_add_chain_fused(params, chain, n_chain);
-            *fused_dst   = chain[n_chain - 1];
-            *fused_split = GGML_ROW_SPLIT_CONTIG;
             return n_chain - 1;
         }
     }
 
     return 0;
+}
+
+static void ggml_cpu_compute_fused_ops(
+        const struct ggml_cgraph * cgraph, int node_n, int n_fused,
+        const struct ggml_compute_params * params) {
+    struct ggml_tensor * node = cgraph->nodes[node_n];
+    struct ggml_tensor * dst = cgraph->nodes[node_n + n_fused];
+    switch (node->op) {
+        case GGML_OP_RMS_NORM:
+            ggml_compute_forward_rms_norm_mul_fused(params, node, dst);
+            break;
+        case GGML_OP_UNARY:
+            if (dst->op == GGML_OP_MUL) {
+                ggml_compute_forward_unary_mul_fused(params, node, dst);
+            } else {
+                ggml_compute_forward_unary_scale_fused(params, node, dst);
+            }
+            break;
+        case GGML_OP_ADD: {
+            const struct ggml_tensor * chain[GGML_ADD_CHAIN_MAX];
+            for (int i = 0; i <= n_fused; ++i) {
+                chain[i] = cgraph->nodes[node_n + i];
+            }
+            ggml_compute_forward_add_chain_fused(params, chain, n_fused + 1);
+        } break;
+        default:
+            GGML_ABORT("unsupported fusion");
+    }
+}
+
+static bool ggml_cpu_barrier_storage_safe(const struct ggml_cgraph * cgraph, int first_n, int last_n, int next_n, int n_fused) {
+    int n_pending = 0;
+    for (int i = first_n; i <= last_n; ++i) {
+        const struct ggml_tensor * pending = cgraph->nodes[i];
+        if (ggml_op_is_empty(pending->op) || (pending->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        // Bound the alias checks for long chains.
+        if (++n_pending > 32) {
+            return false;
+        }
+        for (int j = next_n; j <= next_n + n_fused; ++j) {
+            const struct ggml_tensor * next = cgraph->nodes[j];
+            if (!ggml_cpu_row_storage_safe(pending, next)) {
+                return false;
+            }
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                if (!ggml_cpu_row_storage_safe(pending->src[k], next) ||
+                    !ggml_cpu_row_storage_safe(pending, next->src[k])) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 static thread_ret_t ggml_graph_compute_thread(void * data) {
@@ -3537,6 +3585,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
     }
 
+    int planned_n = -1;
+    int planned_fused = 0;
+    int pending_n = 0;
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
@@ -3558,12 +3609,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
-        const struct ggml_tensor * fused_dst = NULL;
-        enum ggml_row_split fused_split = GGML_ROW_SPLIT_NONE;
-        const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan, &fused_dst, &fused_split);
+        const int n_fused = planned_n == node_n ? planned_fused : ggml_cpu_find_fused_ops(cgraph, node_n, cplan);
         if (n_fused > 0) {
-            produced       = fused_dst;
-            produced_split = fused_split;
+            ggml_cpu_compute_fused_ops(cgraph, node_n, n_fused, &params);
+            produced       = cgraph->nodes[node_n + n_fused];
+            produced_split = GGML_ROW_SPLIT_CONTIG;
             node_n += n_fused;
         } else {
             ggml_compute_forward(&params, node);
@@ -3587,11 +3637,17 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             next_n++;
         }
 
-        const bool skip_barrier = !ggml_cpu_disable_barrier_skip && !cplan->use_ref && !cplan->abort_callback && next_n < cgraph->n_nodes &&
-                ggml_pair_same_row_split_sa(produced_split, produced, cgraph->nodes[next_n], params.nth);
+        bool skip_barrier = false;
+        if (!ggml_cpu_disable_barrier_skip && !cplan->use_ref && !cplan->abort_callback && next_n < cgraph->n_nodes &&
+            ggml_pair_same_row_split_sa(produced_split, produced, cgraph->nodes[next_n], params.nth)) {
+            planned_n = next_n;
+            planned_fused = ggml_cpu_find_fused_ops(cgraph, next_n, cplan);
+            skip_barrier = ggml_cpu_barrier_storage_safe(cgraph, pending_n, node_n, next_n, planned_fused);
+        }
         if (next_n < cgraph->n_nodes && !skip_barrier) {
             t0 = ggml_cpu_bench_spin ? ggml_time_us() : 0;
             ggml_barrier(state->threadpool);
+            pending_n = next_n;
             if (ggml_cpu_bench_spin) {
                 bar_us += ggml_time_us() - t0;
                 bar_cnt++;

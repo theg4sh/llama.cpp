@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cassert>
+#include <cmath>
 #include <vector>
 #include <thread>
 
@@ -213,6 +214,47 @@ static void test_multi_graph(int n_threads, int n_rounds) {
 }
 
 
+static void test_row_storage_reuse(int n_threads, int mode) {
+    ggml_context * ctx = ggml_init({16*1024*1024, nullptr, false});
+    ggml_tensor * storage = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 4096);
+    ggml_tensor * narrow = ggml_view_2d(ctx, storage, 1, 4096, sizeof(float), 0);
+    ggml_tensor * input = ggml_dup_tensor(ctx, storage);
+    ggml_tensor * weight = ggml_dup_tensor(ctx, storage);
+    ggml_set_f32(input, 1.0f);
+    ggml_set_f32(weight, 1.0f);
+    ggml_tensor * sum = ggml_add(ctx, input, narrow);
+    ggml_tensor * out;
+    float expected;
+    if (mode == 0) {
+        out = ggml_scale(ctx, sum, 2.0f);
+        expected = 6.0f;
+    } else if (mode == 1) {
+        out = ggml_scale(ctx, ggml_scale(ctx, sum, 2.0f), 3.0f);
+        expected = 18.0f;
+    } else {
+        out = ggml_mul(ctx, ggml_silu(ctx, sum), weight);
+        expected = 3.0f/(1.0f + std::exp(-3.0f));
+    }
+    // Reuse a dead input allocation for a later output, as the graph allocator can.
+    out->data = storage->data;
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    auto tpp = ggml_threadpool_params_default(n_threads);
+    ggml_threadpool_t pool = ggml_threadpool_new(&tpp);
+    ggml_cplan plan = ggml_graph_plan(graph, n_threads, pool);
+    std::vector<uint8_t> work(plan.work_size);
+    plan.work_data = work.data();
+    for (int repeat = 0; repeat < 20; ++repeat) {
+        ggml_set_f32(storage, 2.0f);
+        GGML_ASSERT(ggml_graph_compute(graph, &plan) == GGML_STATUS_SUCCESS);
+        for (int64_t i = 0; i < ggml_nelements(out); ++i) {
+            GGML_ASSERT(std::fabs(((float *) out->data)[i] - expected) < 1e-5f);
+        }
+    }
+    ggml_threadpool_free(pool);
+    ggml_free(ctx);
+}
+
 int main(int argc, char *argv[]) {
 
     int n_threads = std::max(1, std::min(4, (int) std::thread::hardware_concurrency()));
@@ -224,6 +266,10 @@ int main(int argc, char *argv[]) {
 
     if (argc > 2) {
         n_rounds  = std::atoi(argv[2]);
+    }
+
+    for (int mode = 0; mode < 3; ++mode) {
+        test_row_storage_reuse(n_threads, mode);
     }
 
     test_barrier(n_threads, n_rounds);
