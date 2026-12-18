@@ -237,9 +237,7 @@ llama-server [...] --spec-type ngram-simple --spec-draft-n-max 64
 
 #### n-gram Map Key (`ngram-map-k`)
 
-This implementation looks for the current n-gram of size n (called the _key_) in the token history. If the key n-gram is followed by the same m tokens (called the _mgram_) multiple times, it creates a draft using these m tokens. This approach requires a minimum number of occurrences (argument `--spec-ngram-map-k-min-hits`, default is 1) before generating drafts.
-
-The number of accepted tokens is stored for each used n-gram.
+The map indexes each occurrence of a key with a complete continuation of length M. The key must occur at least `--spec-ngram-map-k-min-hits` times (default 1). The continuations can differ. The draft uses the latest complete prompt occurrence, or the first indexed occurrence in generated text.
 
 **Example:**
 ```
@@ -248,9 +246,9 @@ llama-server [...] --spec-type ngram-map-k --spec-draft-n-max 64
 
 #### n-gram Map Key-4-Values (`ngram-map-k4v`)
 
-This experimental implementation looks for the current n-gram of size n (called the _key_) in the token history. For each key, up to four _values_ (n-grams of size m, called _mgrams_) are tracked. An internal statistic counts the occurrences of each mgram after the key n-gram. If one mgram is significantly more frequent than the others, it is used as the draft.
+This mode tracks up to four distinct continuations per key. After `--spec-ngram-map-k4v-min-hits` complete occurrences of the key, it drafts the most common tracked continuation if it occurs at least twice as often as all alternatives combined.
 
-The number of accepted tokens is stored for each used n-gram.
+Both modes use a bounded, four-way hash table. A full bucket can skip a new key. Lookups compare the full token sequence before drafting. A new prompt starts a fresh index.
 
 **Example:** Server options to be used if there are a lot of longer repetitions.
 ```

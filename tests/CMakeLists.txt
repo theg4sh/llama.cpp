@@ -282,6 +282,7 @@ set_tests_properties(
 llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
+llama_build_and_test(test-ngram-map.cpp LABEL behavior)
 llama_build_and_test(test-hyperword.cpp ARGS "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-hyperword PROPERTIES FIXTURES_REQUIRED speculative-model)
 
