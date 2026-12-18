@@ -250,6 +250,8 @@ This mode tracks up to four distinct continuations per key. After `--spec-ngram-
 
 Both modes use a bounded, four-way hash table. A full bucket can skip a new key. Lookups compare the full token sequence before drafting. A new prompt starts a fresh index.
 
+Both maps shorten a partially accepted draft to the accepted prefix on the next match. After a full rejection they retry with one token. When fewer than half the tokens are accepted for three consecutive drafts, the sequence-wide limit halves on each further poor result, starting with the third. A fully accepted draft doubles the sequence limit and allows the matching continuation to grow to twice the accepted length, capped at M.
+
 **Example:** Server options to be used if there are a lot of longer repetitions.
 ```
 llama-server [...] --spec-type ngram-map-k4v --spec-ngram-map-k4v-size-n 8 --spec-ngram-map-k4v-size-m 8 --spec-ngram-map-k4v-min-hits 2 --spec-draft-n-max 64

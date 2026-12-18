@@ -2689,7 +2689,7 @@ struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
                 continue;
             }
 
-            common_ngram_map_draft(config[seq_id], *dp.prompt, dp.id_last, *dp.result);
+            common_ngram_map_draft(config[seq_id], *dp.prompt, dp.id_last, *dp.result, dp.n_max);
         }
     }
 
