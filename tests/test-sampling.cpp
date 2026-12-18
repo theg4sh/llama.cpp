@@ -317,6 +317,22 @@ static void bench(llama_sampler * cnstr, const char * cnstr_name, const std::vec
 
 #define BENCH(__cnstr, __data, __n_iter) bench((__cnstr), #__cnstr, (__data), (__n_iter))
 
+static void test_min_p_order() {
+    for (size_t min_keep : { 0, 1, 2, 3, 5 }) {
+        sampler_tester tester({0.01f, 0.35f, 0.09f, 0.55f}, {});
+        tester.apply(llama_sampler_init_min_p(0.5f, min_keep));
+        auto & cur = tester.cur_p;
+        if (min_keep <= 2) {
+            GGML_ASSERT(!cur.sorted && cur.size == 2);
+            GGML_ASSERT(cur.data[0].id == 1 && cur.data[1].id == 3);
+            GGML_ASSERT(cur.data[0].p == 0.35f && cur.data[1].p == 0.55f);
+        } else {
+            GGML_ASSERT(cur.sorted && cur.size == std::min<size_t>(min_keep, 4));
+            GGML_ASSERT(cur.data[0].id == 3 && cur.data[1].id == 1 && cur.data[2].id == 2);
+        }
+    }
+}
+
 static void test_perf() {
     const int n_vocab = 1 << 17;
 
@@ -339,6 +355,7 @@ int main(void) {
     ggml_time_init();
 
     test_dist_singleton_rng();
+    test_min_p_order();
 
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 1.0f);
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.0f, 0.0f, 0.0f, 1.0f}, 0.0f);
