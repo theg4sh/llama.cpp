@@ -310,3 +310,33 @@ build: dd29dfe (61)
 ```
 
 </details>
+
+## CPU n-gram lookup and draft feedback
+
+On AMD EPYC 7D12, the old lookup scanned 88-byte records. The new lookup probes four 8-byte key slots in one 32-byte aligned bucket. A bucket fits within one 64-byte cache line. Full key comparisons still read the token history, and a full bucket can skip a new key.
+
+### Replay time in microseconds
+
+These medians compare the n-gram code at a270dfd and a988c8f. The timed loop includes lookup, history updates and acceptance feedback. It excludes model inference and the initial call to common_ngram_map_begin.
+
+| Workload | 2048 before / after | 8192 before / after | 32768 before / after |
+| --- | ---: | ---: | ---: |
+| Copy code | 114.31 / 94.70 | 1353.33 / 376.21 | 17230.91 / 1634.53 |
+| Continue code | 194.94 / 153.74 | 1265.88 / 640.26 | 16237.57 / 2669.33 |
+| Copy random tokens | 84.80 / 91.41 | 771.90 / 382.71 | 9996.14 / 1704.65 |
+
+Use ngram-map-k with N=4, M=8 and one hit. Compile the replay with g++ -O3 -march=native and pin it with taskset -c 4. Run one warmup and seven timed trials per size.
+Tokenize the concatenated baseline files common/{ngram-map,speculative,sampling,arg}.cpp with the local Qwen4 tokenizer. Use the first S tokens as the prompt and replay either the same S tokens or the next S tokens. For random copies, draw tokens from std::mt19937 seeded with 123 modulo 100000 in ascending size order.
+At each step, pass the next target token as the sampled token, append it and the matching draft prefix to history, then report the accepted length for each nonempty draft. The 32768-token copy took 5905 calls after the change, down from 6169.
+
+### CPU generation in tokens per second
+
+Single runs with the local run-fastest.sh CLI presets, greedy sampling, reasoning off and a 128-token cap. Both columns use the updated build. The copy prompt asked for an exact copy of the first 40 lines of common/ngram-map.cpp at a270dfd. The fresh prompt asked for a C++ longest repeated substring function using a suffix array and an explanation of its complexity.
+
+| Model and task | Speculation off | ngram-map-k 4/8, one hit |
+| --- | ---: | ---: |
+| Qwen2.5 copy | 50.9 | 150.4 |
+| Qwen4 copy | 16.6 | 39.9 |
+| Qwen2.5 fresh | 53.5 | 52.9 |
+
+Copy outputs matched with speculation on and off. Qwen2.5 fresh outputs differed even on the earlier build. Setting -ub 1 on both runs gave matching text in this test, with prompt throughput dropping from about 320 to 70 tokens per second. The precise source of the difference remains unconfirmed.
