@@ -257,3 +257,56 @@ build: 7696df6 (58)
 ```
 
 </details>
+
+## CPU decoding and token selection, 2026-12-18
+
+### Results
+
+AMD EPYC 7D12, 32 threads, native AVX2, CPU only. Compared with dd29dfe using saved shared libraries. A concurrent DeepSeek download was active. The Qwen run used the sampler and CPU changes before commit. Build strings below reflect the last commit at build time.
+
+| Model | pp512 tokens/s | tg128 tokens/s |
+| --- | ---: | ---: |
+| Qwen4 Q4_K_M baseline, one run | 114.92 | 16.86 |
+| Qwen4 Q4_K_M modified, one run | 115.73 | 16.90 |
+
+### Token selection and verification
+
+- AVX argmax skips blocks strictly below the current best. Ties and unordered comparisons retain scalar behavior. A single-row 248320-logit CPU graph took 178.1 vs 15.7 us (median of three runs of 2000 evaluations). All 12 ARGMAX backend cases passed.
+- [Min-p](https://arxiv.org/abs/2407.01082) compacts candidates in place after checking min_keep. The unsorted 131072-candidate test-sampling benchmark at p=0.2 took 2054 vs 481 us including input copy. Default top-k chains usually present far fewer candidates.
+- [Speculative rejection sampling](https://arxiv.org/abs/2211.17192) indexes draft probabilities by token ID when repeated scans cost more than building the index. On full Qwen4 logits with a forced rejection of a uniform draft over the 4096 lowest-ranked tokens, verification averaged 383 vs 26 ms over five trials. A singleton took 26.4 vs 26.5 ms. The generated fixture produced identical token counts across 50000 seeded mixed dense/sparse trials. These are isolated costs outside llama-bench.
+
+The existing ngram-map-k drafter can verify several tokens together when output repeats the prompt. A single copy test gave 16.7 vs 41.7 tokens/s for Qwen4 with matching output. This workload favors lookup and does not predict open-ended generation. It does not use the new rejection index.
+
+<details>
+<summary>Reproduction and full llama-bench runs</summary>
+
+```bash
+export QWEN_MODEL="OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M"
+# Use the downloaded files with each build.
+for model in "$QWEN_GGUF"; do
+    build/bin/llama-bench -m "$model" -ngl 0 -p 512 -n 128 -t 32 -r 3
+    for spec in none ngram-map-k; do
+        build/bin/llama-cli -m "$model" -ngl 0 -c 2048 -t 32 --no-mmproj -st --simple-io --reasoning off --temp 0 -n 128 --spec-type "$spec" --spec-ngram-map-k-size-n 4 --spec-ngram-map-k-size-m 8 --spec-ngram-map-k-min-hits 1 -p "Copy the following passage verbatim, without a preface or quotes. A CPU cache stores recently used memory close to the processor. When a program reads an array in order, successive elements often share a cache line. This reduces the number of transfers from main memory. In contrast, following a list of pointers can require a separate transfer for each element. The most useful measurements are those taken with representative data, fixed thread counts, and a repeatable workload. Compare the results across several runs before deciding whether the change is worth keeping."
+    done
+done
+```
+
+```text
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.52 GiB |    55.52 B | CPU        |      32 |           pp512 |        114.92 +/- 0.31 |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.52 GiB |    55.52 B | CPU        |      32 |           tg128 |         16.86 +/- 0.01 |
+
+build: dd29dfe (61)
+```
+
+```text
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.52 GiB |    55.52 B | CPU        |      32 |           pp512 |        115.73 +/- 0.20 |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.52 GiB |    55.52 B | CPU        |      32 |           tg128 |         16.90 +/- 0.00 |
+
+build: dd29dfe (61)
+```
+
+</details>
