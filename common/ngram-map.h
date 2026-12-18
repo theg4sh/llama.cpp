@@ -21,15 +21,9 @@
 // n-gram simple
 //
 
-// config of n-gram simple.
-struct common_ngram_simple_config {
-    uint16_t   size_ngram;      // size of n-grams to lookup in self-mode
-    uint16_t   size_mgram;      // size of m-grams to draft in self-mode
-};
-
 // Searches for a n-gram in the history and checks whether a draft sequence should be generated.
 llama_tokens common_ngram_simple_draft(
-        const common_ngram_simple_config & config,
+        const common_params_speculative_ngram_map & config,
         const llama_tokens & tokens, llama_token sampled);
 
 

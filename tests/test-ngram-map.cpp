@@ -9,6 +9,13 @@ static llama_tokens draft(common_ngram_map & map, const llama_tokens & history, 
 int main() {
     const llama_tokens a = {3, 4};
     const llama_tokens b = {7, 8};
+
+    GGML_ASSERT(common_ngram_simple_draft({2, 2, 2}, {1, 2, 3, 4, 1}, 2).empty());
+    GGML_ASSERT(common_ngram_simple_draft({2, 2, 2}, {1, 2, 3, 4, 1, 2, 7, 8, 1}, 2) == b);
+    GGML_ASSERT(common_ngram_simple_draft({2, 1, 1}, {1, 2, 3, 1}, 2) == llama_tokens{3});
+    GGML_ASSERT(common_ngram_simple_draft({1, 2, 1}, {2, 3, 4}, 2) == a);
+    GGML_ASSERT(common_ngram_simple_draft({2, 2, 1}, {}, 2).empty());
+
     for (bool key_only : {true, false}) {
         common_ngram_map map(2, 2, key_only, 2);
         llama_tokens history = {0, 1, 2, 3, 4, 0, 0, 1};

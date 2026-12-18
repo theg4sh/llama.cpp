@@ -2608,15 +2608,9 @@ struct common_speculative_impl_hyperword : public common_speculative_impl {
 struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     common_params_speculative_ngram_map params;
 
-    // shared across all sequences
-    common_ngram_simple_config config;
-
-    common_speculative_impl_ngram_simple(
-            const common_params_speculative & params, uint32_t n_seq,
-            common_ngram_simple_config config)
-        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, n_seq, params.ngram_simple.size_m)
-        , params(params.ngram_simple)
-        , config(config)
+    common_speculative_impl_ngram_simple(const common_params_speculative_ngram_map & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, n_seq, params.size_m)
+        , params(params)
     {
         SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
         SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d\n",
@@ -2641,7 +2635,7 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                 continue;
             }
 
-            *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+            *dp.result = common_ngram_simple_draft(params, *dp.prompt, dp.id_last);
         }
     }
 
@@ -3576,21 +3570,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(std::make_unique<common_speculative_impl_hyperword>(config.params, n_seq));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE: {
-                common_ngram_map ngram_map = get_common_ngram_map(config.type, config.params.ngram_simple);
-
-                uint16_t ngram_size_key   = ngram_map.size_key;
-                uint16_t mgram_size_value = ngram_map.size_value;
-
-                auto config_simple = common_ngram_simple_config {
-                    /* .size_ngram = */ ngram_size_key,
-                    /* .size_mgram = */ mgram_size_value
-                };
-                auto state = std::make_unique<common_speculative_impl_ngram_simple>(
-                    /* .params = */ config.params,
-                    /* .n_seq  = */ n_seq,
-                    /* .state  = */ config_simple
-                );
-                impls.push_back(std::move(state));
+                impls.push_back(std::make_unique<common_speculative_impl_ngram_simple>(config.params.ngram_simple, n_seq));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K: {
