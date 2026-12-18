@@ -1757,7 +1757,22 @@ inline static void ggml_vec_norm_inv_f32(const int n, float * s, const float * x
 inline static void ggml_vec_argmax_f32(const int n, int * s, const float * x) {
     float max = -INFINITY;
     int idx = 0;
-    for (int i = 0; i < n; ++i) {
+    int i = 0;
+#if defined(__AVX__)
+    for (; i <= n - 16; i += 16) {
+        const __m256 best = _mm256_set1_ps(max);
+        const __m256 lo = _mm256_cmp_ps(_mm256_loadu_ps(x + i),     best, _CMP_NLT_UQ);
+        const __m256 hi = _mm256_cmp_ps(_mm256_loadu_ps(x + i + 8), best, _CMP_NLT_UQ);
+        // Keep the scalar order for ties and unordered comparisons.
+        if (_mm256_movemask_ps(_mm256_or_ps(lo, hi)) != 0) {
+            for (int j = i; j < i + 16; ++j) {
+                max = MAX(max, x[j]);
+                if (max == x[j]) { idx = j; }
+            }
+        }
+    }
+#endif
+    for (; i < n; ++i) {
         max = MAX(max, x[i]);
         if (max == x[i]) { idx = i; }
     }
