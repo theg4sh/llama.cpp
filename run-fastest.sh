@@ -17,8 +17,9 @@ Usage: ./run-fastest.sh [--dry-run] MODEL [serve|cli] [llama arguments...]
   gemma     Gemma 4 12B IT QAT Q4_0     port 18284
   glm       GLM-5.3-Flash Q4_K          port 18285
 
-Defaults to a single local text-only server. Use --spec-type none to disable
-prompt lookup for non-repetitive work, or -c N to change the context size.
+Defaults to a single local text-only server.
+Gemma uses the Q4_0 MTP assistant when cached.
+Use --spec-type none to disable speculation or -c N to change the context size.
 
   ./run-fastest.sh qwen4 --port 8080
   ./run-fastest.sh qwen2.5 cli -st -p "Explain CPU caches."
@@ -44,6 +45,7 @@ shards=1
 threads=32
 batch_threads=32
 lookup=true
+assistant=
 case ${1:-} in
     qwen4)
         repo="$root/models/Qwen4-35B-A3B"
@@ -68,6 +70,8 @@ case ${1:-} in
         ;;
     gemma)
         model=$(snapshot "$hub/models--google--gemma-4-12B-it-qat-q4_0-gguf" gemma-4-12b-it-qat-q4_0.gguf)
+        assistant="$hub/models--ggml-org--gemma-4-12B-it-GGUF/snapshots/501d13dba70e3c02b1b12c78fd9e6b08ad413960/mtp-gemma-4-12B-it-Q4_0.gguf"
+        threads=16
         port=18284
         ;;
     glm)
@@ -105,12 +109,34 @@ if [[ $mode == serve ]]; then
     args+=(--host 127.0.0.1 --port "$port" -np 1)
 fi
 
+if [[ -n ${LLAMA_ARG_SPEC_DRAFT_MODEL:-}${LLAMA_ARG_SPEC_DRAFT_HF_REPO:-} ||
+      -n ${LLAMA_ARG_MODEL:-}${LLAMA_ARG_MODEL_URL:-}${LLAMA_ARG_DOCKER_REPO:-} ||
+      -n ${LLAMA_ARG_HF_REPO:-}${LLAMA_ARG_HF_FILE:-} ]]; then
+    assistant=
+fi
+
 # --spec-type appends to the list, so an explicit choice replaces our preset here.
 for arg in "$@"; do
-    case $arg in --spec-type|--spec-type=*) lookup=false ;; esac
+    arg=${arg//_/-}
+    case ${arg%%=*} in
+        --spec-type) lookup=false ;;
+        -m|--model|-mu|--model-url|-hf|-hfr|--hf-repo|-hff|--hf-file|-dr|--docker-repo) assistant= ;;
+        -md|--model-draft|--spec-draft-model|-hfd|-hfrd|--hf-repo-draft|--spec-draft-hf) assistant= ;;
+    esac
 done
 if "$lookup" && [[ -z ${LLAMA_ARG_SPEC_TYPE:-} ]]; then
-    args+=(--spec-type ngram-map-k --spec-ngram-map-k-size-n 4 --spec-ngram-map-k-size-m 8 --spec-ngram-map-k-min-hits 1)
+    spec=ngram-map-k
+    ngram_n=4
+    ngram_m=8
+    # Ignore partial downloads of the pinned assistant.
+    if [[ -f $assistant && -r $assistant && $(stat -Lc %s -- "$assistant") == 253708960 ]]; then
+        spec+=,draft-mtp
+        ngram_n=6
+        # With the current token, both draft lengths fill groups of four rows.
+        ngram_m=15
+        args+=(--fit off --spec-draft-model "$assistant" -td 8 -tbd 8 --spec-draft-n-max 3)
+    fi
+    args+=(--spec-type "$spec" --spec-ngram-map-k-size-n "$ngram_n" --spec-ngram-map-k-size-m "$ngram_m" --spec-ngram-map-k-min-hits 1)
 fi
 
 if "$dry_run"; then
