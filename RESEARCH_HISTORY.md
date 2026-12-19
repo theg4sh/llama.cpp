@@ -127,6 +127,8 @@ The cp12 fused kernel was scalar expf while the unfused silu path uses AVX2 intr
 
 ## Pending / incomplete tasks (as of 2026-12-17)
 
+Update on 2026-12-19. The test environment in item 3 now passes [80 of 80 checks](#software-checks). For item 4, checkpoint 7 and the [current measurement](#qwen4-bandwidth-correction) both count 2.73 GB per token. The Q6_K scheduling change reduced one source of overhead.
+
 1. ~~Quiet-host A/B of barrier work~~ DONE in cp14: skip confirmed +0.9% on 35B on a quiet host; toggle GGML_CPU_DISABLE_BARRIER_SKIP added.
 2. ~~UNARY->SCALE fusion~~ DONE in cp15: implemented + A/B flat within noise as estimated; kept as structural improvement, toggle GGML_CPU_DISABLE_UNARY_SCALE_FUSION.
 3. ctest 73/78: 5 known env fails (test-jinja-py needs jinja2, test-conversion-fp8, test-kv-cache-scales, test-arg-parser, test-model-resolution need network/loopback). Not a code issue.
@@ -848,7 +850,7 @@ These results isolate a runtime effect in KVM. Interrupt delivery overhead can d
 
 ### Qwen4 bandwidth correction
 
-The 1.7 GB per token estimate in checkpoint 5 missed part of the active matrix payload. A one-token graph trace of Qwen4 35B-A3B Q4_K_M on the EPYC 7D12 contained 635 matrix operations. I counted both projections of each fused pair, each ordinary matrix once and eight selected expert slots for each routed projection. The record for a fused second projection has zero separate elapsed time but still contributes weights.
+The 1.7 GB per token estimate in checkpoint 5 missed part of the active matrix payload. A one-token graph trace of Qwen4 35B-A3B Q4_K_M on the EPYC 7D12 contained 635 matrix operations. I counted both projections of each fused pair, each ordinary matrix once and eight selected expert slots for each routed projection. The record for a fused second projection has zero separate elapsed time but still contributes weights. The totals confirm the earlier checkpoint 7 breakdown of 2.12 GB dense and 0.61 GB routed.
 
 | Format | Active weights | Packed bytes |
 | --- | ---: | ---: |
@@ -868,7 +870,7 @@ I timed worker zero before each operation, after computation and after the graph
 | Q4_K down | 94,371,840 | 1.362 + 0.104 | 1.365 + 0.091 | 64.4 / 64.9 |
 | Q6_K down | 137,625,600 | 3.186 + 0.969 | 2.086 + 0.581 | 33.1 / 51.6 |
 
-In the compact single-token Q6_K path, four consecutive workers now share one active slot on this 32-worker, eight-slot workload. Each worker gets a larger contiguous span of rows. The previous loop split all eight slots over all 32 workers. Other worker counts retain the original schedule when the slots do not divide the workers evenly. Repeated expert IDs retain their separate output slots. Applying the same strategy to the paired Q4_K path increased the time there, so it was left unchanged.
+In the compact single-token Q6_K path, four consecutive workers now share one active slot on this 32-worker, eight-slot workload. Each worker reads 512 consecutive rows of 420 bytes instead of eight separate 64-row slices. The 16-row scheduling unit spans 6,720 weight bytes and 64 output bytes. Both strides preserve 64-byte alignment when the base is aligned. Other worker counts retain the original schedule when the slots do not divide the workers evenly. Repeated expert IDs retain their separate output slots. Applying the same strategy to the paired Q4_K path increased the time there, so it was left unchanged.
 
 For uninstrumented timing, I used two fresh processes per build in old, new, new, old order. The four means were 17.7949, 18.0369, 18.0475 and 17.8275 tokens/s. Across eight samples per version the means and sample deviations were 17.8112 (0.0757) and 18.0422 (0.0173), a 1.30% difference. Qwen4 produced byte-identical logits across the two builds for a 128-token prompt and 24 generation steps.
 
@@ -891,6 +893,8 @@ I restricted Qwen4 to CPUs 0-15 with eight workers so the scheduler had spare ph
 | One competing task | 7.7337 | 14.3377 | 14.5567 |
 
 The first automatic run includes the cost of detecting contention. The test only covers competition on a pinned CPU with spare cores available. A fully saturated machine or a busy SMT sibling can behave differently.
+
+I also ran a correctness check with 32 workers restricted to CPUs 32-63, a competitor on CPU 32 and a separate inference job on 0-31. The sampled masks showed workers releasing and retrying affinity. The logits over 24 generation steps matched the original Qwen4 backend byte for byte.
 
 ```bash
 taskset -c 0-15 build/bin/llama-bench --offline -m "$model" -ngl 0 -t 8 -p 0 -n 16 -r 3 -o jsonl
