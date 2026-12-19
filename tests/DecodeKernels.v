@@ -326,6 +326,20 @@ End PackedTiles.
 
 Module IntegerLanes.
 
+(* Four stripes add two signed Q4_0 pairs each before widening to 32 bits. *)
+Theorem q4_0_pair_step count total x y a b :
+  0 <= count < 8 -> -2048*count <= total <= 2048*count ->
+  -128 <= x <= 127 -> -128 <= y <= 127 -> -8 <= a <= 7 -> -8 <= b <= 7 ->
+  let p := Z.abs x * GroupedQ4.sign_byte x a + Z.abs y * GroupedQ4.sign_byte y b in
+  p = x*a+y*b /\ -2048 <= p <= 2048 /\
+  -2048*(count+1) <= total+p <= 2048*(count+1) /\ -32768 <= total+p <= 32767.
+Proof.
+  intros C T X Y A B p.
+  destruct (GroupedQ4.signed_product x a X ltac:(lia)) as [_ [_ E]].
+  destruct (GroupedQ4.signed_product y b Y ltac:(lia)) as [_ [_ F]].
+  unfold p. rewrite E, F. nia.
+Qed.
+
 (* The Q8_0 sign adjustment requires an activation in [-127,127]. *)
 Theorem q8_pair x y a b :
   -128 <= x <= 127 -> -128 <= y <= 127 -> -127 <= a <= 127 -> -127 <= b <= 127 ->

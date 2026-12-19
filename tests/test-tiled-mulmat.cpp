@@ -402,6 +402,63 @@ struct bench_row {
     bool have_repack;
 };
 
+static void test_q4_0_reload(ggml_backend_t backend) {
+    auto buft = get_cpu_repack_buft();
+    if (!buft) {
+        return;
+    }
+    constexpr int k = 256, rows = 24;
+    ggml_context * ctx = ggml_init({ 1024*1024, nullptr, true });
+    ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, k, rows);
+    ggml_backend_buffer_t weights = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (weights && w->extra) {
+        ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * y = ggml_mul_mat(ctx, w, x);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, y);
+        ggml_backend_buffer_t data = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        float input[k];
+        for (int i = 0; i < k; ++i) {
+            input[i] = i % 32 == 0 ? 127 : (i * 43) % 255 - 127;
+        }
+        ggml_backend_tensor_set(x, input, 0, sizeof(input));
+        uint8_t * raw = (uint8_t *) malloc(ggml_nbytes(w));
+        for (bool change_scale : { false, true }) {
+            constexpr int levels = 16;
+            float expected[rows] = {};
+            for (int r = 0; r < rows; ++r) {
+                for (int i = 0; i < k; i += 32) {
+                    uint8_t * block = raw + (r * k + i) / 32 * ggml_type_size(GGML_TYPE_Q4_0);
+                    // Change only the last block scale when reloading ordinary Q4_0 weights.
+                    const float scale = (change_scale && r == rows - 1 && i == k - 32) ? -1.0f : (r % 7) / 16.0f;
+                    const ggml_fp16_t d = ggml_fp32_to_fp16(scale);
+                    memcpy(block, &d, sizeof(d));
+                    for (int j = 0; j < 16; ++j) {
+                        const int lo = (i + j + r) % levels - levels / 2;
+                        const int hi = (i + 3*j + r + 7) % levels - levels / 2;
+                        block[sizeof(d) + j] = (lo + 8) | ((hi + 8) << 4);
+                        expected[r] += scale * (lo * input[i + j] + hi * input[i + j + 16]);
+                    }
+                }
+            }
+            ggml_backend_tensor_set(w, raw, 0, ggml_nbytes(w));
+            GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+            float actual[rows];
+            ggml_backend_tensor_get(y, actual, 0, sizeof(actual));
+            for (int r = 0; r < rows; ++r) {
+                if (actual[r] != expected[r]) {
+                    fprintf(stderr, "Q4_0 change_scale=%d row=%d got %g expected %g\n", (int) change_scale, r, actual[r], expected[r]);
+                    ++n_failed;
+                }
+            }
+        }
+        free(raw);
+        ggml_backend_buffer_free(data);
+    }
+    ggml_backend_buffer_free(weights);
+    ggml_free(ctx);
+}
+
 static void test_projection_pair(ggml_backend_t backend, ggml_type type, int64_t rows, bool shared,
                                  const int32_t * ids_a = nullptr, const int32_t * ids_b = nullptr, int64_t expert_width = 80) {
     const bool packed = type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_K;
@@ -921,6 +978,7 @@ int main(int argc, char ** argv) {
     }
 #endif
     cpu_set_n_threads(backend, 8);
+    test_q4_0_reload(backend);
     for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
         for (int64_t rows : { 1, 4, 5 }) {
             test_projection_pair(backend, type, rows, true);
