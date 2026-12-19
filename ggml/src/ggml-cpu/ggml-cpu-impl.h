@@ -542,13 +542,20 @@ struct mmid_row_mapping {
     int32_t i2;
 };
 
+struct ggml_mmid_schedule {
+    int64_t groups;
+    int64_t extra;
+    int64_t rank;
+    int64_t workers;
+};
+
 struct ggml_mmid_range {
     int64_t first;
     int64_t rows;
 };
 
 // For a single token, store (slot, expert) for each active slot. Publish it with the converted inputs.
-static inline struct ggml_mmid_range ggml_mmid_decode_range(const struct ggml_compute_params * params,
+static inline struct ggml_mmid_schedule ggml_mmid_prepare(const struct ggml_compute_params * params,
         struct ggml_tensor * dst, struct mmid_row_mapping * active, int64_t * count) {
     if (params->ith == 0) {
         const struct ggml_tensor * ids = dst->src[2];
@@ -567,13 +574,19 @@ static inline struct ggml_mmid_range ggml_mmid_decode_range(const struct ggml_co
         }
     }
 
-    // Keep each 16-float group on one worker across all active slots.
     const int64_t groups = dst->ne[0] / 16;
-    const int64_t rows = groups / params->nth;
-    const int64_t extra = groups % params->nth;
-    const int64_t first = params->ith * rows + MIN(params->ith, extra);
-    struct ggml_mmid_range range = { first * 16, (rows + (params->ith < extra)) * 16 };
+    struct ggml_mmid_schedule schedule = { groups / params->nth, groups % params->nth, params->ith, params->nth };
     ggml_barrier(params->threadpool);
+    return schedule;
+}
+
+// Rotate the extra 16-float groups so the same workers do not get a longer slice for every slot.
+static inline struct ggml_mmid_range ggml_mmid_next(struct ggml_mmid_schedule * schedule) {
+    const int64_t rank = schedule->rank;
+    const int64_t first = rank * schedule->groups + MIN(rank, schedule->extra);
+    const bool longer = rank < schedule->extra;
+    schedule->rank = rank - schedule->extra + (longer ? schedule->workers : 0);
+    struct ggml_mmid_range range = { first * 16, (schedule->groups + longer) * 16 };
     return range;
 }
 

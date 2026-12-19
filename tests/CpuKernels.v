@@ -3,7 +3,7 @@ Open Scope Z_scope.
 
 Module Routing.
 
-(* ggml_mmid_decode_range counts groups of 16 adjacent outputs. *)
+(* ggml_mmid_next counts groups of 16 adjacent outputs. *)
 Definition cut (g t i : Z) := i * (g / t) + Z.min i (g mod t).
 
 Lemma cut_step g t i :
@@ -266,3 +266,71 @@ Proof.
 Qed.
 End ScaleOrder.
 End GroupedQ4.
+
+Module Rotation.
+(* Rotate the assignment once per active slot. *)
+Definition longer r extra := if r <? extra then 1 else 0.
+Definition next r extra t := r - extra + longer r extra * t.
+
+Lemma next_rank r e t : 0 <= r < t -> 0 <= e < t -> 0 <= next r e t < t.
+Proof.
+  intros R E. unfold next, longer. destruct (r <? e) eqn:B.
+  - apply Z.ltb_lt in B. lia.
+  - apply Z.ltb_ge in B. lia.
+Qed.
+
+Lemma bijection e t j : 0 <= e < t -> 0 <= j < t ->
+  exists! r, 0 <= r < t /\ next r e t = j.
+Proof.
+  intros E J. exists (if j+e <? t then j+e else j+e-t).
+  unfold next, longer. split.
+  - repeat match goal with
+    | |- context[if ?x <? ?y then _ else _] =>
+      destruct (Z.ltb_spec x y)
+    end; lia.
+  - intros r [R H]. destruct (Z.ltb_spec r e); destruct (Z.ltb_spec (j+e) t); lia.
+Qed.
+
+Fixpoint final_rank (n : nat) r e t :=
+  match n with
+  | O => r
+  | S k => final_rank k (next r e t) e t
+  end.
+Fixpoint extras (n : nat) r e t :=
+  match n with
+  | O => 0
+  | S k => longer r e + extras k (next r e t) e t
+  end.
+
+Theorem rank_permutation n e t j : 0 <= e < t -> 0 <= j < t ->
+  exists! r, 0 <= r < t /\ final_rank n r e t = j.
+Proof.
+  intros E J. induction n as [|n IH]; cbn.
+  - exists j. split; [tauto|]. intros x [_ ->]. reflexivity.
+  - destruct IH as [k [[K V] U]]. destruct (bijection e t k E K) as [r [[R F] W]].
+    exists r. split; [rewrite F; tauto|]. intros p [P H]. apply W. split; [exact P|].
+    symmetry. apply U. split; [apply next_rank; assumption|assumption].
+Qed.
+
+Theorem balance n r e t : 0 <= r < t -> 0 <= e < t ->
+  0 <= r - Z.of_nat n*e + extras n r e t*t < t.
+Proof.
+  intros R E. revert r R. induction n as [|n IH]; intros r R.
+  - cbn. lia.
+  - rewrite Nat2Z.inj_succ. cbn [extras].
+    specialize (IH _ (next_rank _ _ _ R E)). unfold next, Z.succ in *. nia.
+Qed.
+
+Theorem work_skew n r s e t : 0 <= r < t -> 0 <= s < t -> 0 <= e < t ->
+  -1 <= extras n r e t - extras n s e t <= 1.
+Proof.
+  intros R S E. pose proof (balance n r e t R E).
+  pose proof (balance n s e t S E). nia.
+Qed.
+
+Example deepseek_projection : forall r, 0 <= r < 32 ->
+  (8*4 + extras 8 r 16 32)*16 = 8*2304/32.
+Proof.
+  intros r R. pose proof (balance 8 r 16 32 R ltac:(lia)). change (Z.of_nat 8) with 8 in H. change (8*2304/32) with 576. lia.
+Qed.
+End Rotation.
