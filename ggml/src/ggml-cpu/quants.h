@@ -53,6 +53,10 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
 void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
 #if defined(__AVX2__)
+void ggml_gemv_q6_K_q8_K_avx2(int n, float * GGML_RESTRICT s, const char * GGML_RESTRICT vx, size_t stride,
+                              const void * GGML_RESTRICT vy, int64_t rows);
+void ggml_gemv_q8_0_q8_0_avx2(int n, float * GGML_RESTRICT s, const char * GGML_RESTRICT vx, size_t stride,
+                              const void * GGML_RESTRICT vy, int64_t rows);
 void ggml_gemv_q2_K_q8_K_avx2(int n, float * GGML_RESTRICT s, const char * GGML_RESTRICT vx, size_t stride,
                               const void * GGML_RESTRICT vy, int64_t rows);
 #endif
