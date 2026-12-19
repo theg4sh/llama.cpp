@@ -323,3 +323,49 @@ Proof.
 Qed.
 
 End PackedTiles.
+
+Module IntegerLanes.
+
+(* The Q8_0 sign adjustment requires an activation in [-127,127]. *)
+Theorem q8_pair x y a b :
+  -128 <= x <= 127 -> -128 <= y <= 127 -> -127 <= a <= 127 -> -127 <= b <= 127 ->
+  let p := Z.abs x * GroupedQ4.sign_byte x a + Z.abs y * GroupedQ4.sign_byte y b in
+  p = x*a + y*b /\ -32768 <= p <= 32767.
+Proof.
+  intros X Y A B p.
+  destruct (GroupedQ4.signed_product x a X A) as [_ [_ E]].
+  destruct (GroupedQ4.signed_product y b Y B) as [_ [_ F]].
+  unfold p. rewrite E, F. nia.
+Qed.
+
+(* Q4_K accumulates eight unsigned nibble pairs before applying a six-bit scale. *)
+Theorem q4_step count sum x y a b :
+  0 <= count < 8 -> -3840*count <= sum <= 3840*count ->
+  0 <= x <= 15 -> 0 <= y <= 15 -> -128 <= a <= 127 -> -128 <= b <= 127 ->
+  -3840 <= x*a+y*b <= 3840 /\
+  -3840*(count+1) <= sum+(x*a+y*b) <= 3840*(count+1) /\
+  -32768 <= sum+(x*a+y*b) <= 32767.
+Proof. nia. Qed.
+
+Theorem q6_pair x y a b :
+  0 <= x <= 63 -> 0 <= y <= 63 -> -128 <= a <= 127 -> -128 <= b <= 127 ->
+  -16128 <= x*a+y*b <= 16128.
+Proof. nia. Qed.
+
+(* Eight scaled pairs per 32-bit lane, including the Q6_K zero point correction. *)
+Theorem scaled_step count sum p q s t :
+  0 <= count < 8 -> -8388608*count <= sum <= 8388608*count ->
+  -32768 <= p <= 32767 -> -32768 <= q <= 32767 ->
+  -128 <= s <= 127 -> -128 <= t <= 127 ->
+  -8388608*(count+1) <= sum+(p*s+q*t) <= 8388608*(count+1) /\
+  -2147483648 <= sum+(p*s+q*t) <= 2147483647.
+Proof. nia. Qed.
+
+Theorem q6_correction sum a b s t :
+  -67108864 <= sum <= 67108864 -> -2048 <= a <= 2032 -> -2048 <= b <= 2032 ->
+  -128 <= s <= 127 -> -128 <= t <= 127 ->
+  -16777216 <= 32*(a*s+b*t) <= 16777216 /\
+  -2147483648 <= sum-32*(a*s+b*t) <= 2147483647.
+Proof. nia. Qed.
+
+End IntegerLanes.
