@@ -109,3 +109,23 @@ Qed.
 End Decode.
 
 End Routing.
+
+Module BlockOrder.
+Section Dot.
+Context {A B : Type} (step : A -> B -> A).
+
+(* The original Q4_K loop consumes pairs followed by one optional block. *)
+Fixpoint paired (blocks : list B) (a : A) :=
+  match blocks with
+  | nil => a
+  | cons b nil => step a b
+  | cons b (cons c rest) => paired rest (step (step a b) c)
+  end.
+
+(* The accumulator can include both floating-point vectors. No reassociation is required. *)
+Theorem single_block_order : forall blocks a, paired blocks a = fold_left step blocks a.
+Proof.
+  fix IH 1. intros [|b [|c rest]] a; cbn; try reflexivity. apply IH.
+Qed.
+End Dot.
+End BlockOrder.

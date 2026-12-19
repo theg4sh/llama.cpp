@@ -1663,14 +1663,7 @@ void ggml_gemv_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
             __m256 acc_row      = _mm256_setzero_ps();
             __m256 acc_min_rows = _mm256_setzero_ps();
 
-            // two blocks per iteration: half the loop branches and two
-            // independent dot-product chains for the scheduler
-            int64_t b = 0;
-            for (; b + 1 < nb; b += 2) {
-                gemv_q4_K_8x8_block_avx2(b_ptr + b,     a_ptr + b,     deltamask, &acc_row, &acc_min_rows);
-                gemv_q4_K_8x8_block_avx2(b_ptr + b + 1, a_ptr + b + 1, deltamask, &acc_row, &acc_min_rows);
-            }
-            if (b < nb) {
+            for (int64_t b = 0; b < nb; ++b) {
                 gemv_q4_K_8x8_block_avx2(b_ptr + b, a_ptr + b, deltamask, &acc_row, &acc_min_rows);
             }
 
