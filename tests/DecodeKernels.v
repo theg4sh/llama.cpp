@@ -38,6 +38,23 @@ Proof.
   - intros j [J O]. rewrite owner_test in O by lia. unfold u in *. nia.
 Qed.
 
+(* Flatten the input slots and tokens. Either partition writes each block once. *)
+Theorem activation_owner (by_row : bool) slots tokens blocks t slot token block :
+  0 < t -> 0 <= slot < slots -> 0 <= token < tokens -> 0 <= block < blocks ->
+  let row := token*slots + slot in
+  let work := if by_row then slots*tokens else blocks in
+  let item := if by_row then row else block in
+  row/slots = token /\ row mod slots = slot /\
+  exists! i, 0 <= i < t /\ split work t i <= item < split work t (i+1).
+Proof.
+  intros T S N B row work item.
+  pose proof (Z.div_mod row slots ltac:(lia)).
+  pose proof (Z.mod_pos_bound row slots ltac:(lia)).
+  assert (D : row/slots = token) by (unfold row in *; nia).
+  split; [exact D|]. split; [unfold row in *; nia|].
+  apply static_owner; [exact T|]. unfold work, item, row. destruct by_row; nia.
+Qed.
+
 Definition covers width rows ticket row :=
   0 <= ticket /\ width * ticket <= row < width * ticket + Z.min width (rows - width * ticket).
 

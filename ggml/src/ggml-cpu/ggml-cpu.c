@@ -1906,34 +1906,31 @@ static void ggml_compute_forward_mul_mat_id(
         assert(params->wsize >= ne13*nbw3);
         GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
 
-#if 0
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = ith; i12 < ne12; i12 += nth) {
-                for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                    from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
-                               (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
-                               ne10);
+        const int64_t bs = ggml_blck_size(vec_dot_type);
+        const int64_t blocks = ne10 / bs;
+        const int64_t rows = ne11 * ne12;
+
+        // Give short expert rows to separate workers instead of splitting each row at the same block.
+        const bool by_row = rows >= nth || rows > blocks;
+        const int64_t work = by_row ? rows : blocks;
+        const int64_t first = work * ith / nth;
+        const int64_t end = work * (ith + 1) / nth;
+        const int64_t block = by_row ? 0 : first;
+        const int64_t count = by_row ? ne10 : (end - first) * bs;
+
+        for (int64_t i13 = 0; i13 < ne13 && first < end; ++i13) {
+            for (int64_t row = by_row ? first : 0; row < (by_row ? end : rows); ++row) {
+                const int64_t i11 = row % ne11;
+                const int64_t i12 = row / ne11;
+                const void * src1_row = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + block*bs*nb10;
+                void * wdata_row = wdata + i13*nbw3 + row*nbw1 + block*nbw0;
+                if (src1->type == GGML_TYPE_BF16) {
+                    ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, count, vec_dot_type);
+                } else {
+                    from_float((const float *) src1_row, wdata_row, count);
                 }
             }
         }
-#else
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                    size_t bs = ggml_blck_size(vec_dot_type);
-                    int64_t ne10_block_start = (ith * ne10/bs) / nth;
-                    int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
-                    const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10;
-                    void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0;
-                    if (src1->type == GGML_TYPE_BF16) {
-                        ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs, vec_dot_type);
-                    } else {
-                        from_float((const float *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs);
-                    }
-                }
-            }
-        }
-#endif
     }
 
     bool compact = type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q4_0;

@@ -1851,6 +1851,9 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat_id_dup(GGML_TYPE_Q6_K, GGML_TYPE_F32, 13, 8, broadcast, 144, 1, 512));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 13, 8, broadcast, 2048, 1, 512));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 13, 8, broadcast, 2048, 1, 512, 2080, true, true, 2));
+        for (ggml_type input : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, input, 13, 5, broadcast, 112, 9, 512, 128, true, true));
+        }
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K, GGML_TYPE_F32, 13, 8, broadcast, 2304, 1, 512, 2336, true, true, 2));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K, GGML_TYPE_F32, 13, 8, broadcast, 144, 1, 2304, 0, true, false, 1));
     }
