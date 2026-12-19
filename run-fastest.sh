@@ -13,7 +13,6 @@ Usage: ./run-fastest.sh [--dry-run] MODEL [serve|cli] [llama arguments...]
 
   qwen4     Qwen4 35B-A3B Q4_K_M        port 18280
   qwen2.5   Qwen2.5 1.5B Q4_K_M         port 18282
-  deepseek  V4.1-Flash-1214 Q2_K_S      port 18283
   gemma     Gemma 4 12B IT QAT Q4_0     port 18284
   glm       GLM-5.3-Flash Q4_K          port 18285
 
@@ -62,13 +61,6 @@ case ${1:-} in
         threads=16
         batch_threads=28
         port=18282
-        ;;
-    deepseek)
-        threads=16
-        model=$(snapshot "$hub/models--ggml-org--DeepSeek-V4.1-Flash-1214-GGUF" DeepSeek-V4.1-Flash-1214-Q2_K_S-00001-of-00006.gguf)
-        shards=6
-        lookup=false
-        port=18283
         ;;
     gemma)
         model=$(snapshot "$hub/models--google--gemma-4-12B-it-qat-q4_0-gguf" gemma-4-12b-it-qat-q4_0.gguf)
