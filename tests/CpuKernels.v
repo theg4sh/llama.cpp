@@ -334,3 +334,41 @@ Proof.
   intros r R. pose proof (balance 8 r 16 32 R ltac:(lia)). change (Z.of_nat 8) with 8 in H. change (8*2304/32) with 576. lia.
 Qed.
 End Rotation.
+
+Module Q2Rows.
+(* The direct AVX2 kernel advances the original byte stride and applies the same dot to each row. *)
+Definition weights (base stride row : Z) := base + row * stride.
+
+Theorem row_start base stride first row :
+  weights (weights base stride first) stride row = weights base stride (first+row).
+Proof. unfold weights. ring. Qed.
+
+Theorem row_bounds base stride nb rows r b :
+  0 <= r < rows -> 0 <= b < nb -> 84*nb <= stride ->
+  base <= weights base stride r + 84*b /\
+  weights base stride r + 84*b + 84 <= base + rows*stride.
+Proof. unfold weights. nia. Qed.
+
+Section Matmul.
+Context {A : Type} (dot : Z -> Z -> A).
+
+(* The previous scalar wrapper writes the same row results via a temporary vector. *)
+Fixpoint direct (base stride input : Z) (n : nat) :=
+  match n with
+  | O => nil
+  | S k => dot base input :: direct (base+stride) stride input k
+  end.
+
+Theorem same_outputs n base stride input first :
+  direct (weights base stride first) stride input n =
+  map (fun i => dot (weights base stride (first + Z.of_nat i)) input) (seq 0 n).
+Proof.
+  revert first. induction n as [|n IH]; intros first; [reflexivity|].
+  cbn [direct seq map]. f_equal.
+  - now rewrite Nat2Z.inj_0, Z.add_0_r.
+  - replace (weights base stride first + stride) with (weights base stride (first+1)) by (unfold weights; ring).
+    rewrite IH, <- seq_shift, map_map. apply map_ext. intro i. rewrite Nat2Z.inj_succ.
+    replace (first + Z.succ (Z.of_nat i)) with (first+1+Z.of_nat i) by lia. reflexivity.
+Qed.
+End Matmul.
+End Q2Rows.

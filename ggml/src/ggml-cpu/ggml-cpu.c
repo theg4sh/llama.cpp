@@ -1838,6 +1838,12 @@ static void ggml_compute_forward_mul_mat_id(
             const char * weights = (const char *) src0->data + expert * nb02 + range.first * nb01;
             const char * input = inputs + (slot % ne11) * stride;
             float * output = (float *) ((char *) dst->data + slot * nb1) + range.first;
+#if defined(__AVX2__)
+            if (type == GGML_TYPE_Q2_K) {
+                ggml_gemv_q2_K_q8_K_avx2(ne00, output, weights, nb01, input, range.rows);
+                continue;
+            }
+#endif
             for (int64_t row = 0; row < range.rows; ++row) {
                 vec_dot(ne00, output + row, 0, weights + row * nb01, 0, input, 0, 1);
             }
