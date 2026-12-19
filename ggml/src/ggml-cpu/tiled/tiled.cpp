@@ -650,7 +650,7 @@ static bool ggml_tiled_supported(const ggml_tensor * dst) {
 #endif
 
 // per-thread workspace slot size (0 when tiled is disabled or unsupported on this arch)
-static size_t ggml_tiled_ws_size(void) {
+size_t ggml_tiled_ws_size(void) {
     if (!ggml_tiled_matmul_enabled()) {
         return 0;
     }
