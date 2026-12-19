@@ -46,7 +46,11 @@ batch_threads=32
 lookup=true
 case ${1:-} in
     qwen4)
-        model=$(snapshot "$root/models/Qwen4-35B-A3B" Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf)
+        repo="$root/models/Qwen4-35B-A3B"
+        if [[ ! -s "$repo/refs/main" ]]; then
+            repo="$hub/models--OpenUncensored--Qwen4-35B-A3B-Uncensored-GGUF"
+        fi
+        model=$(snapshot "$repo" Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf)
         port=18280
         ;;
     qwen2.5)
