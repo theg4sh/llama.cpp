@@ -29,6 +29,7 @@ For custom thread counts, also pass --numa distribute.
 Use --spec-type none to disable speculation or -c N to change the context size.
 
   ./run-fastest.sh qwen4 --port 8080
+  GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=0,1 ./run-fastest.sh qwen4 --load-mode none
   ./run-fastest.sh qwen2.5 cli -st -p "Explain CPU caches."
 HELP
 }
