@@ -3,11 +3,18 @@
 ## What to do now
 
 1. Keep the current Arch kernel, automatic worker placement and the default transparent huge page policy for normal service. Use `./run-fastest.sh qwen4`. No privileged changes are needed.
-2. Before maintenance, save a baseline using the commands below. Allow a quiet window with console or BMC access for each boot test. Keep other inference jobs, VMs and builds off the test cores and their SMT siblings.
+2. The table below records the normal boot baseline. Repeat it if the binary, model or machine setup changes. Allow a quiet window with console or BMC access for each boot test. Keep other inference jobs, VMs and builds off the test cores and their SMT siblings.
 3. Test scheduler ticks first, then physical NUMA if the firmware supports it. Test 1 GiB pages last. Return to the ordinary boot between experiments.
-4. Save the results directory printed by each run. Keep a setting only when repeated runs improve the workload you actually serve, with stable output and acceptable load time. See [measurements and limitations](RESEARCH_HISTORY.md#active-moe-weights-and-worker-scheduling-2026-12-19).
+4. Record the numbers before each reboot. The raw logs live on tmpfs and disappear on reboot. Keep a setting only when repeated runs improve the workload you actually serve, with stable output and acceptable load time. See [measurements and limitations](RESEARCH_HISTORY.md#active-moe-weights-and-worker-scheduling-2026-12-19).
 
 This host has a GIGABYTE MZ32-AR1-00, firmware R50, 32 physical cores, 64 logical CPUs and about 251 GiB usable RAM. On the original boot, CPU `i` and `i+32` share a core for `i=0..31`. Linux sees one memory node. Recheck CPU numbering and available RAM after each firmware change.
+
+On the normal boot the Qwen4 CPU benchmark gave the following five-run averages. Both memory snapshots showed 15,476,736 kB of anonymous huge pages. The scheduler experiment still needs its own control boot with the housekeeping parameters below.
+
+| Placement | Prompt, 128 tokens (tokens/s) | Generation, 64 tokens (tokens/s) |
+| --- | ---: | ---: |
+| 32 automatic workers | 114.41 | 18.02 |
+| 28 pinned workers on CPUs 4-31 | 106.88 | 17.49 |
 
 ## Set up the same benchmark after each boot
 
@@ -18,7 +25,7 @@ cd /home/devel/llama.cpp
 cmake --build build -j 12 --target llama-bench test-tiled-mulmat
 ```
 
-Repeat this block after each boot. It creates a new log directory and defines a shell function for the commands below.
+Repeat this block after each boot in a dedicated Bash session. It checks the filesystem before creating a private temporary directory. If /tmp is not tmpfs, it stops the session. Use an existing verified tmpfs mount instead.
 
 ```bash
 cd /home/devel/llama.cpp
@@ -26,7 +33,12 @@ unset GGML_CPU_MOE_AFFINITY GGML_CPU_NUMA_EXPERTS GGML_CPU_REPACK_PAGES
 unset OMP_PLACES OMP_PROC_BIND GOMP_CPU_AFFINITY
 model=$(./run-fastest.sh --dry-run qwen4 | python3 -c 'import shlex,sys; a=shlex.split(sys.stdin.read()); print(a[a.index("-m")+1])')
 test -r "$model" && printf '%s\n' "$model"
-out=$(mktemp -d "$HOME/llama-hardware-XXXXXXXX")
+if [[ $(stat -f -c %T /tmp) != tmpfs ]]; then
+    echo "A tmpfs mount is required for benchmark files" >&2
+    exit 1
+fi
+export TMPDIR=/tmp TEMP=/tmp TMP=/tmp
+out=$(mktemp -d "$TMPDIR/llama-hardware-XXXXXXXX") || exit 1
 echo "$out"
 {
     git rev-parse HEAD
@@ -148,6 +160,22 @@ awk '/^AnonHugePages:/{s+=$2} END{print s}' "$out/thp.smaps"
 cat "$pool/free_hugepages"
 ```
 
-## What to keep
+## Before each reboot
 
-Label the directories by boot and record the firmware setting alongside the NUMA results. Keep `host.txt`, the JSONL samples and the matching logs, CPU lists, memory maps and interrupt counts. These files can contain local paths and kernel arguments. Keep them private. For review on this machine, send just the directory paths and boot labels.
+Record the boot label, kernel version, CPU list, firmware mode and any warnings. Record the timer counts, memory placement or page sizes from the relevant test. Use this summary for the prompt and generation rates. The raw files in `$out` are temporary and can contain private paths and kernel arguments.
+
+```bash
+python3 - "$out" <<'PYTHON'
+import json
+from pathlib import Path
+import statistics
+import sys
+
+for path in sorted(Path(sys.argv[1]).glob("*.jsonl")):
+    for line in path.read_text().splitlines():
+        case = json.loads(line)
+        phase = "generation" if case["n_gen"] else "prompt"
+        values = case["samples_ts"]
+        print(path.stem, phase, case["n_threads"], "threads", round(statistics.mean(values), 3), "tokens/s", values)
+PYTHON
+```

@@ -896,6 +896,8 @@ The first automatic run includes the cost of detecting contention. The test only
 
 I also ran a correctness check with 32 workers restricted to CPUs 32-63, a competitor on CPU 32 and a separate inference job on 0-31. The sampled masks showed workers releasing and retrying affinity. The logits over 24 generation steps matched the original Qwen4 backend byte for byte.
 
+On GLM-5.3 Flash Q4_K I repeated the 32-thread direct I/O command from the earlier affinity section. The three 24-token samples averaged 3.983 tokens/s with automatic binding and 4.001 with an explicit 0xffffffff mask. Worker masks covered CPUs 0-31. The first 32-thread snapshot showed 177,468,884 kB resident and 156,499,968 kB in anonymous huge pages.
+
 ```bash
 taskset -c 0-15 build/bin/llama-bench --offline -m "$model" -ngl 0 -t 8 -p 0 -n 16 -r 3 -o jsonl
 taskset -c 0-15 build/bin/test-tiled-mulmat --affinity
@@ -909,10 +911,13 @@ On Gemma 4 12B QAT, the logits for 24 steps after a 128-token prompt were byte-i
 
 Gemma's end-to-end process means in old, new, new, old order were 9.176, 9.205, 9.204 and 9.022 tokens/s. The last baseline included an 8.852 sample. The six-sample means were 9.099 and 9.205 tokens/s with sample deviations 0.126 and 0.007. The variation in the baseline limits the precision of the whole-model comparison.
 
+At the 16-thread launcher setting I repeated the test in new, old, old, new order with 32 generated tokens per sample. Six samples per version gave 9.476 (0.015) before and 9.485 (0.023) after. The isolated speedup did not translate into a clear whole-model gain at this setting. Both comparisons used plain CPU generation with speculation disabled.
+
 ```bash
 gem=$(./run-fastest.sh --dry-run gemma | python3 -c 'import shlex,sys; a=shlex.split(sys.stdin.read()); print(a[a.index("-m")+1])')
 build/bin/test-tiled-mulmat
 build/bin/llama-bench -m "$gem" --offline -ngl 0 -t 32 -p 0 -n 48 -r 3 -o jsonl
+build/bin/llama-bench -m "$gem" --offline -ngl 0 -t 16 -p 0 -n 32 -r 3 -o jsonl
 ```
 
 ### Software checks
