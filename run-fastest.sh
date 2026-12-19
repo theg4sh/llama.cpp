@@ -11,10 +11,10 @@ usage() {
     cat <<'HELP'
 Usage: ./run-fastest.sh [--dry-run] MODEL [serve|cli] [llama arguments...]
 
-  qwen4     Qwen4 35B-A3B Q4_K_M        port 18280
-  qwen2.5   Qwen2.5 1.5B Q4_K_M         port 18282
-  gemma     Gemma 4 12B IT QAT Q4_0     port 18284
-  glm       GLM-5.3-Flash Q4_K          port 18285
+  qwen4           Qwen4 35B-A3B Q4_K_M           port 18280
+  qwen2.5         Qwen2.5 1.5B Q4_K_M            port 18282
+  gemma           Gemma 4 12B IT QAT Q4_0        port 18284
+  glm             GLM-5.3-Flash Q4_K             port 18285
 
 Defaults to a single local text-only server.
 Gemma uses the Q4_0 MTP assistant when cached.
@@ -169,6 +169,9 @@ fi
 if "$dry_run"; then
     if [[ -n ${GGML_CPU_MOE_AFFINITY:-} ]]; then
         printf 'GGML_CPU_MOE_AFFINITY=%q ' "$GGML_CPU_MOE_AFFINITY"
+    fi
+    if [[ -n ${GGML_CPU_NUMA_EXPERTS:-} ]]; then
+        printf 'GGML_CPU_NUMA_EXPERTS=%q ' "$GGML_CPU_NUMA_EXPERTS"
     fi
     if [[ -n ${GGML_CPU_REPACK_PAGES:-} ]]; then
         printf 'GGML_CPU_REPACK_PAGES=%q ' "$GGML_CPU_REPACK_PAGES"
