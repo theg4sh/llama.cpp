@@ -340,3 +340,79 @@ Single runs with the local run-fastest.sh CLI presets, greedy sampling, reasonin
 | Qwen2.5 fresh | 53.5 | 52.9 |
 
 Copy outputs matched with speculation on and off. Qwen2.5 fresh outputs differed even on the earlier build. Setting -ub 1 on both runs gave matching text in this test, with prompt throughput dropping from about 320 to 70 tokens per second. The precise source of the difference remains unconfirmed.
+
+## Gemma 4 12B CPU decoding on EPYC 7D12, 2026-12-19
+
+I tested the Google Gemma 4 12B IT QAT Q4_0 GGUF at revision `29d097773436b69ff9feafd636ab4cf873786537` with the local Release build b86-6e489ea. The host has 32 physical cores, 64 hardware threads and 251 GiB of RAM. These are single-request CPU results with AVX2, weight repacking and a 2048-token server context.
+
+### Memory and threads
+
+| Threads | Prompt 64 tokens/s | Generation 24 tokens/s |
+| ---: | ---: | ---: |
+| 8 | 20.95 | 8.90 |
+| 12 | 30.01 | 9.12 |
+| 16 | 36.00 | 9.32 |
+| 20 | 40.85 | 9.18 |
+| 24 | 45.15 | 9.25 |
+| 28 | 47.40 | 9.00 |
+| 32 | 50.61 | 9.05 |
+| 40 | 49.85 | 8.82 |
+
+Each cell is the mean of two llama-bench runs. Disabling repacking reduced 32-thread prompt processing to 38.19 tokens/s. Binding 16 threads to CPUs 0-15 reduced generation to 7.74 tokens/s. Spreading them across the eight L3 caches with mask `0x55555555` reached 9.41 tokens/s, but pinning did not consistently help chat. The preset leaves scheduling to Linux.
+
+At 9.32 tokens/s, one pass over 6.96 GB of weights per token would require 64.9 GB/s. A separate AVX2 read loop over the warm mapped GGUF reached a median 73.8 GB/s with 16 threads. This is a bandwidth estimate. The loop used four XOR accumulators per worker and a static OpenMP schedule over 128-byte chunks. Barrier time per worker per decode graph averaged 8.48 ms at 16 threads and 12.16 ms at 32 in a separate `GGML_BENCH_SPIN=1` run. I kept 32 threads for batches and used 16 for single-token decoding.
+
+### Choosing a draft
+
+I tested the [ggml-org Gemma assistants](https://huggingface.co/ggml-org/gemma-4-12B-it-GGUF/tree/main) with the [matching QAT base](https://gemma.ai/get-started/qat/). Both assistants passed SHA256 verification against the download manifest at revision `501d13dba70e3c02b1b12c78fd9e6b08ad413960`. The target weights stayed unchanged.
+
+| Assistant | Maximum draft | Accepted / proposed | Mean generation tokens/s |
+| --- | ---: | ---: | ---: |
+| Q4_0 | 2 | 80 / 120 | 14.53 |
+| Q4_0 | 3 | 90 / 145 | 16.57 |
+| Q4_0 | 7 | 99 / 279 | 12.08 |
+| Q8_0 | 3 | 79 / 179 | 13.03 |
+| Q8_0 | 7 | 84 / 365 | 8.41 |
+
+This sweep used MTP alone, eight draft threads and the first 48 tokens of a CPU explanation, Python function and story. Three proposals plus the current token fill one group of four rows in `ggml/src/ggml-cpu/repack.cpp`. The CPU path uses GEMM for complete groups and GEMV for leftover rows. A seven-token draft generated many more rejected tokens for only nine extra accepted tokens with Q4_0.
+
+Copying reached 21.84 tokens/s with the three-token assistant alone. Using a six-token n-gram match before MTP raised that to 27.23, 27.82 and 32.75 tokens/s for lookup drafts of 8, 11 and 15 tokens. The preset uses 15. When the pinned 253,708,960-byte Q4_0 assistant is missing or incomplete, the launcher keeps the original four-token lookup and eight-token draft. Use `--spec-type none` to disable both.
+
+### End-to-end comparison
+
+Each row is a single uncached chat request to the old launcher at `99c2db1` and the tuned launcher at `be73925`. The table shows server-reported decode rates and client wall time including prompt processing. Both runs generated 477 tokens in total. The five 64-token requests averaged 8.66 and 15.73 tokens/s respectively, using the arithmetic mean of the per-request rates. Their combined wall time fell from 41.64 to 25.61 seconds.
+
+| Prompt | Output tokens | Old tokens/s | Tuned tokens/s | Old seconds | Tuned seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CPU locality | 64 | 8.83 | 13.98 | 8.06 | 5.44 |
+| Group words by length in Python | 64 | 8.45 | 18.73 | 8.69 | 4.60 |
+| Train station story | 64 | 8.81 | 14.35 | 8.30 | 5.60 |
+| Copy a paragraph | 58 | 27.16 | 33.12 | 3.90 | 3.52 |
+| Vegetable storage tips | 64 | 8.85 | 14.43 | 7.99 | 5.26 |
+| Binary search in Python | 64 | 8.34 | 17.15 | 8.59 | 4.70 |
+| Describe 45 rows, 621 input tokens | 48 | 8.46 | 10.72 | 19.18 | 16.46 |
+| JSON arithmetic | 27 | 8.83 | 22.05 | 4.07 | 2.29 |
+| Sort with duplicates | 24 | 10.23 | 14.38 | 3.55 | 2.93 |
+| Total | 477 | | | 72.34 | 50.82 |
+
+Eight greedy outputs matched byte for byte. The table description differed at token 36. With lookup alone at 16 threads, the target assigned 46.81% to " and" and 46.03% to ".". With MTP at 32 threads it assigned 45.78% and 46.60% respectively. Each reproduced the corresponding prefix from the opposite thread count. The longer MTP completion gave all five requested row counts correctly. A near tie can change the greedy answer during batched verification. Both arithmetic answers used Markdown fences. Several outputs reached the token cap, so these checks cover only the measured prefixes.
+
+A second tuned run in reverse order reached 32.41 tokens/s on copying, 13.97 on the story, 18.59 on grouping words and 13.76 on CPU locality. With temperature 0.8 and seed 1234, the CPU, grouping and story requests averaged 8.67 and 15.38 tokens/s and all three texts matched across presets. A separate Python output check with thinking on returned `84` in 383 tokens at 18.65 tokens/s. The earlier preset took the same number of tokens at 9.89 tokens/s.
+
+### Reproduction
+
+Set `model` to the Google GGUF path. Run one server at a time, wait for `/health` and send the same request to each. The old command uses the original n-gram settings. Check the tuned dry run for `draft-mtp`.
+
+```bash
+build/bin/llama-bench -m "$model" --offline -ngl 0 -t 32,16,24,28,12,40,20,8 -p 64 -n 24 -r 2 -o jsonl
+build/bin/llama serve --offline --no-mmproj -ngl 0 -t 32 -tb 32 -c 2048 -m "$model" --host 127.0.0.1 --port 18284 -np 1 --spec-type ngram-map-k --spec-ngram-map-k-size-n 4 --spec-ngram-map-k-size-m 8 --spec-ngram-map-k-min-hits 1
+./run-fastest.sh --dry-run gemma serve
+./run-fastest.sh gemma serve
+```
+
+```bash
+curl -fsS http://127.0.0.1:18284/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role":"user","content":"Write a Python function called group_by_length that accepts a list of words and returns a dictionary mapping each length to all the words of that length in input order. Include two examples and explain the time complexity."}],
+  "temperature":0, "seed":1234, "stream":false, "cache_prompt":false, "max_tokens":64, "reasoning_effort":"none"
+}'
+```
