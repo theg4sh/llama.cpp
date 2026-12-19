@@ -1467,6 +1467,11 @@ static inline __m256i broadcast_q8_4(const int8_t * p) {
 // Four weight bytes per lane put each dot product in its final output lane.
 template <int R, typename Q8>
 static inline void dot_q4_0_grouped(const block_q4_0x8x4 & group, int b, const Q8 & a, __m256 * acc) {
+#if defined(__AVXVNNI__) || defined(__AVXVNNIINT8__)
+    constexpr bool narrow = false;
+#else
+    constexpr bool narrow = R == 1;
+#endif
     const __m256i lut = _mm256_broadcastsi128_si256(_mm_set_epi8(-1, -2, -3, -4, -5, -6, -7, -8, 7, 6, 5, 4, 3, 2, 1, 0));
     const __m256i mask = _mm256_set1_epi8(15);
     __m256i sums[R] = {};
@@ -1477,8 +1482,16 @@ static inline void dot_q4_0_grouped(const block_q4_0x8x4 & group, int b, const Q
         for (int r = 0; r < R; ++r) {
             if constexpr (R == 1) {
                 const int8_t * q = a.qs + 4 * stripe;
-                sums[r] = mul_sum_i8_pairs_acc_int32x8(sums[r], lo, broadcast_q8_4(q));
-                sums[r] = mul_sum_i8_pairs_acc_int32x8(sums[r], hi, broadcast_q8_4(q + 16));
+                const __m256i x = broadcast_q8_4(q);
+                const __m256i y = broadcast_q8_4(q + 16);
+                if constexpr (narrow) {
+                    const __m256i p = _mm256_maddubs_epi16(_mm256_abs_epi8(x), _mm256_sign_epi8(lo, x));
+                    const __m256i t = _mm256_maddubs_epi16(_mm256_abs_epi8(y), _mm256_sign_epi8(hi, y));
+                    sums[r] = _mm256_add_epi16(sums[r], _mm256_add_epi16(p, t));
+                } else {
+                    sums[r] = mul_sum_i8_pairs_acc_int32x8(sums[r], lo, x);
+                    sums[r] = mul_sum_i8_pairs_acc_int32x8(sums[r], hi, y);
+                }
             } else {
                 const int8_t * q = a.qs + (stripe / 2) * 32 + r * 8 + (stripe % 2) * 4;
                 sums[r] = mul_sum_i8_pairs_acc_int32x8(sums[r], broadcast_q8_4(q), lo);
@@ -1489,6 +1502,10 @@ static inline void dot_q4_0_grouped(const block_q4_0x8x4 & group, int b, const Q
 
     const __m256 scales = GGML_F32Cx8_LOAD(group.d[b]);
     for (int r = 0; r < R; ++r) {
+        if constexpr (narrow) {
+            // Each lane holds at most 16 * 8 * 128 before widening.
+            sums[r] = _mm256_madd_epi16(sums[r], _mm256_set1_epi16(1));
+        }
         ggml_half d;
         if constexpr (R == 1) {
             d = a.d;
