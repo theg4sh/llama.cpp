@@ -163,6 +163,18 @@ Proof.
   - apply (Z.div_unique _ _ _ (32*((q+stripe) mod 2)+31)); lia.
 Qed.
 
+Theorem scale_load base group b :
+  (32 | base) -> let p := base + 576*group + delta b 0 in
+  p / 64 = (p+15) / 64.
+Proof.
+  intros [q ->] p. unfold p, delta.
+  pose proof (Z.div_mod (2*q+b) 4 ltac:(lia)).
+  pose proof (Z.mod_pos_bound (2*q+b) 4 ltac:(lia)).
+  transitivity ((2*q+b)/4 + 9*group).
+  - symmetry. apply (Z.div_unique _ _ _ (16*((2*q+b) mod 4))); lia.
+  - apply (Z.div_unique _ _ _ (16*((2*q+b) mod 4)+15)); lia.
+Qed.
+
 (* Signed nibble lookup after the packer's XOR, including both halves of each byte. *)
 Definition signed4 n := if n <? 8 then n else n-16.
 Definition lo x := Z.land x 15.
@@ -372,3 +384,61 @@ Proof.
 Qed.
 End Matmul.
 End Q2Rows.
+
+Module SharedInput.
+(* The queue first hands out [0,nth) and then successive atomic tickets starting at nth. *)
+Inductive source := Initial (worker : Z) | Dynamic (index : Z).
+Definition valid t x := match x with Initial w => 0 <= w < t | Dynamic i => 0 <= i end.
+Definition ticket t x := match x with Initial w => w | Dynamic i => t+i end.
+
+Lemma ticket_unique t p : 0 < t -> 0 <= p -> exists! x, valid t x /\ ticket t x = p.
+Proof.
+  intros T P. destruct (Z_lt_ge_dec p t).
+  - exists (Initial p). split; [cbn; lia|]. intros [w|i]; cbn; intros H; [f_equal|]; lia.
+  - exists (Dynamic (p-t)). split; [cbn; lia|]. intros [w|i]; cbn; intros H; [|f_equal]; lia.
+Qed.
+
+(* Split a ticket into a product index and a tile of 128 output columns. *)
+Theorem index_bounds chunks i j : 0 < chunks -> 0 <= i < 2*chunks -> 0 <= j < 128 ->
+  0 <= i / chunks < 2 /\ 0 <= i mod chunks * 128 + j < 128*chunks.
+Proof.
+  intros C I J. pose proof (Z.mod_pos_bound i chunks C).
+  pose proof (Z.div_mod i chunks ltac:(lia)). nia.
+Qed.
+
+Theorem unique_ticket chunks out col : 0 < chunks -> 0 <= out < 2 -> 0 <= col < 128*chunks ->
+  exists! pair : Z * Z,
+    0 <= fst pair < 2*chunks /\ 0 <= snd pair < 128 /\
+    fst pair / chunks = out /\ fst pair mod chunks * 128 + snd pair = col.
+Proof.
+  intros C O P. pose proof (Z.div_mod col 128 ltac:(lia)).
+  pose proof (Z.mod_pos_bound col 128 ltac:(lia)).
+  exists (out*chunks + col/128, col mod 128). split.
+  - cbn [fst snd].
+    assert (D : (out*chunks + col/128)/chunks = out).
+    { symmetry. apply (Z.div_unique _ _ _ (col/128)); nia. }
+    rewrite (Z.mod_eq (out*chunks + col/128) chunks) by lia. rewrite D. nia.
+  - intros [i j]. cbn [fst snd]. intros [I [J [D F]]].
+    pose proof (Z.div_mod i chunks ltac:(lia)) as DE. rewrite D in DE. f_equal; nia.
+Qed.
+
+Theorem no_overlap p q n m i j : 0 <= i < n -> 0 <= j < m ->
+  (if p <? q then n <= q-p else m <= p-q) -> p+i <> q+j.
+Proof. destruct (p <? q); lia. Qed.
+
+Section Matmul.
+Context {X Q W Y : Type} (quantize : X -> Q) (gem : W -> Q -> Z -> Y).
+Definition fused (w : Z -> W) q chunks ticket offset :=
+  gem (w (ticket/chunks)) q (ticket mod chunks * 128 + offset).
+
+Theorem shared_conversion w input chunks out col :
+  0 < chunks -> 0 <= out < 2 -> 0 <= col < 128*chunks ->
+  exists ticket offset, 0 <= ticket < 2*chunks /\ 0 <= offset < 128 /\
+    fused w (quantize input) chunks ticket offset = gem (w out) (quantize input) col.
+Proof.
+  intros C O P. destruct (unique_ticket chunks out col C O P) as [[i j] [B _]].
+  cbn [fst snd] in B. destruct B as [I [J [D F]]].
+  exists i, j. unfold fused. now rewrite D, F.
+Qed.
+End Matmul.
+End SharedInput.

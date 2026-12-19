@@ -5276,6 +5276,76 @@ static size_t ggml_backend_cpu_repack_buffer_type_get_alignment(ggml_backend_buf
     GGML_UNUSED(buft);
 }
 
+#if defined(GGML_REPACK_Q4_0_GROUPED)
+bool ggml_cpu_can_pair_q4_0(const ggml_tensor * a, const ggml_tensor * b) {
+    const ggml_tensor * input = a->src[1];
+    if (b->op != GGML_OP_MUL_MAT || !(b->flags & GGML_TENSOR_FLAG_COMPUTE) || b->src[1] != input ||
+            input->type != GGML_TYPE_F32 || (input->ne[1] != 1 && input->ne[1] != 4) || input->ne[2] != 1 || input->ne[3] != 1 ||
+            input->ne[0] == 0 || input->ne[0] > INT32_MAX || input->ne[0] % (4 * QK4_0) != 0 || !ggml_is_contiguous(input) ||
+            a->ne[0] == 0 || a->ne[0] > INT32_MAX || a->ne[0] % 128 != 0 || !ggml_are_same_shape(a, b)) {
+        return false;
+    }
+
+    for (const ggml_tensor * out : {a, b}) {
+        const ggml_tensor * w = out->src[0];
+        if (out->type != GGML_TYPE_F32 || w->type != GGML_TYPE_Q4_0 || !w->buffer || w->buffer->buft != ggml_backend_cpu_repack_buffer_type() ||
+                !w->extra || ggml_n_dims(w) != 2 || !ggml_is_contiguous(w) || !ggml_is_contiguous(out) || out->src[2]) {
+            return false;
+        }
+    }
+
+    // Neither product may overwrite the other result or an input still being read.
+    auto disjoint = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const uintptr_t p = (uintptr_t) x->data;
+        const uintptr_t q = (uintptr_t) y->data;
+        return p < q ? q - p >= ggml_nbytes(x) : p - q >= ggml_nbytes(y);
+    };
+    return disjoint(a, b) && disjoint(a, input) && disjoint(b, input) &&
+           disjoint(a, a->src[0]) && disjoint(b, b->src[0]) && disjoint(a, b->src[0]) && disjoint(b, a->src[0]);
+}
+
+template <int R>
+static void repack_pair_q4_0(const ggml_compute_params * params, ggml_tensor * a, ggml_tensor * b) {
+    const int64_t n = a->src[1]->ne[0];
+    const int64_t width = a->ne[0];
+    const int chunks = width / 128;
+    ggml_tensor * outputs[] = { a, b };
+
+    if (params->ith == 0) {
+        const float * src = (const float *) a->src[1]->data;
+        GGML_ASSERT(params->wsize >= R * ggml_row_size(GGML_TYPE_Q8_0, n));
+        if constexpr (R == 1) {
+            ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(src, params->wdata, n);
+        } else {
+            ggml_quantize_mat_q8_0_4x8(src, params->wdata, n);
+        }
+        ggml_threadpool_chunk_set(params->threadpool, params->nth);
+    }
+    ggml_barrier(params->threadpool);
+
+    for (int i = params->ith; i < 2 * chunks; i = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+        ggml_tensor * out = outputs[i / chunks];
+        const ggml_tensor * w = out->src[0];
+        const int64_t first = (i % chunks) * 128;
+        const char * tile = (const char *) w->data + first * w->nb[1];
+        float * dst = (float *) out->data + first;
+        if constexpr (R == 1) {
+            ggml_gemv_q4_0_grouped(n, dst, tile, params->wdata, 128);
+        } else {
+            ggml_gemm_q4_0_grouped(n, dst, width, tile, params->wdata, 4, 128);
+        }
+    }
+}
+
+void ggml_cpu_compute_pair_q4_0(const ggml_compute_params * params, ggml_tensor * a, ggml_tensor * b) {
+    if (a->src[1]->ne[1] == 1) {
+        repack_pair_q4_0<1>(params, a, b);
+    } else {
+        repack_pair_q4_0<4>(params, a, b);
+    }
+}
+#endif
+
 namespace ggml::cpu::repack {
 class extra_buffer_type : ggml::cpu::extra_buffer_type {
     bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
