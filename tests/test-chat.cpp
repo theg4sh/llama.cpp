@@ -10109,6 +10109,43 @@ static void test_reasoning_budget_tokens_per_request() {
     }
 }
 
+static void test_disabled_reasoning_budget() {
+    server_chat_params opt{};
+    opt.use_jinja = true;
+    opt.reasoning_budget = 47;
+    opt.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+    const std::string forced = read_file("models/templates/StepFun3.5-Flash.jinja");
+    opt.tmpls = common_chat_templates_init(nullptr, forced);
+
+    std::string prompt;
+    auto budget = [&](json body) {
+        body["messages"] = json::array({json{{"role", "user"}, {"content", "hello"}}});
+        std::vector<raw_buffer> files;
+        common_chat_session session;
+        auto params = oaicompat_chat_params_parse(nullptr, body, opt, files, session);
+        prompt = params.at("prompt").get<std::string>();
+        return params.at("reasoning_budget_tokens").get<int>();
+    };
+
+    assert_equals(47, budget(json::object()));
+    assert_equals(0, budget({{"reasoning_effort", "none"}}));
+    assert_equals(0, budget({{"reasoning_effort", "off"}}));
+    assert_equals(19, budget({{"reasoning_effort", "none"}, {"reasoning_budget_tokens", 19}}));
+    assert_equals(23, budget({{"reasoning_effort", "off"}, {"thinking_budget_tokens", 23}}));
+
+    const std::string prefix = R"({{ 'effort=' + (reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max') }})";
+    opt.tmpls = common_chat_templates_init(nullptr, prefix + forced);
+    assert_equals(0, budget({{"reasoning_effort", "none"}}));
+    assert_equals(true, prompt.find("effort=low") != std::string::npos);
+    assert_equals(47, budget({{"reasoning_effort", "high"}}));
+    assert_equals(true, prompt.find("effort=high") != std::string::npos);
+    assert_equals(47, budget(json::object()));
+    assert_equals(true, prompt.find("effort=max") != std::string::npos);
+
+    opt.tmpls = read_templates("models/templates/Qwen-Qwen3-0.6B.jinja");
+    assert_equals(47, budget({{"reasoning_effort", "none"}}));
+}
+
 static void test_reasoning_budget_message_per_request() {
     LOG_DBG("%s\n", __func__);
     // Same code path as test_reasoning_budget_tokens_per_request: the Qwen3 template's
@@ -10374,6 +10411,7 @@ int main(int argc, char ** argv) {
         test_qwen4_chat_session();
         test_chat_json_depth();
         test_reasoning_budget_tokens_per_request();
+        test_disabled_reasoning_budget();
         test_reasoning_budget_message_per_request();
         test_template_output_peg_parsers(detailed_debug);
         std::cout << "\n[chat] All tests passed!" << '\n';
