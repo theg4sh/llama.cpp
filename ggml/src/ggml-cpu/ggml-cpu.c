@@ -37,6 +37,7 @@
 #include <signal.h>
 #if defined(__gnu_linux__)
 #include <syscall.h>
+#include <sys/resource.h>
 #endif
 
 #ifdef GGML_USE_OPENMP
@@ -519,6 +520,8 @@ struct ggml_threadpool {
 #if defined(GGML_CPU_HAVE_MOE_AFFINITY)
     bool auto_affinity;
     bool bind_experts;
+    bool adaptive_affinity;
+    atomic_bool contended;
     int  moe_cpus[GGML_MAX_N_THREADS];
 #endif
 
@@ -3733,6 +3736,23 @@ static bool ggml_bind_expert_worker(int cpu, cpu_set_t * saved) {
     CPU_SET(cpu, &mask);
     return pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask) == 0;
 }
+
+static int64_t ggml_worker_cpu_us(const struct rusage * usage) {
+    return (usage->ru_utime.tv_sec + usage->ru_stime.tv_sec) * 1000000 +
+            usage->ru_utime.tv_usec + usage->ru_stime.tv_usec;
+}
+
+static bool ggml_worker_contended(const struct rusage * before, int64_t start) {
+    struct rusage after;
+    if (getrusage(RUSAGE_THREAD, &after) != 0 || after.ru_nivcsw == before->ru_nivcsw) {
+        return false;
+    }
+
+    // Require involuntary preemption and a substantial loss of CPU time.
+    const int64_t elapsed = ggml_time_us() - start;
+    const int64_t lost = elapsed - (ggml_worker_cpu_us(&after) - ggml_worker_cpu_us(before));
+    return lost > 2000 && lost > elapsed / 4;
+}
 #endif
 
 static thread_ret_t ggml_graph_compute_thread(void * data) {
@@ -3751,6 +3771,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #if defined(GGML_CPU_HAVE_MOE_AFFINITY)
     cpu_set_t saved;
     const bool restore = tp->bind_experts && ggml_bind_expert_worker(tp->moe_cpus[state->ith], &saved);
+    struct rusage before;
+    const bool monitor = restore && tp->adaptive_affinity && getrusage(RUSAGE_THREAD, &before) == 0;
+    const int64_t start = monitor ? ggml_time_us() : 0;
 #endif
 
     struct ggml_compute_params params = {
@@ -3865,6 +3888,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-done cplan %p\n", state->ith, (const void *)cplan);
 #else
     GGML_PRINT_DEBUG("thread #%d compute-done cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
+#endif
+
+#if defined(GGML_CPU_HAVE_MOE_AFFINITY)
+    if (monitor && ggml_worker_contended(&before, start)) {
+        atomic_store_explicit(&tp->contended, true, memory_order_relaxed);
+    }
 #endif
 
     ggml_barrier(state->threadpool);
@@ -4049,6 +4078,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->ec               = GGML_STATUS_SUCCESS;
 #if defined(GGML_CPU_HAVE_MOE_AFFINITY)
         const char * mode = getenv("GGML_CPU_MOE_AFFINITY");
+        threadpool->adaptive_affinity = !mode;
         threadpool->auto_affinity = (!mode || strcmp(mode, "1") == 0) && !ggml_thread_cpumask_is_valid(tpp->cpumask) &&
             !getenv("OMP_PLACES") && !getenv("OMP_PROC_BIND") && !getenv("GOMP_CPU_AFFINITY");
 #endif
@@ -4136,7 +4166,11 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     }
 
 #if defined(GGML_CPU_HAVE_MOE_AFFINITY)
-    threadpool->bind_experts = ggml_graph_bind_experts(threadpool, n_threads);
+    // Disposable pools can change every token. Keep the retry time with the submitting thread.
+    static _Thread_local int64_t retry_us;
+    threadpool->bind_experts = (!threadpool->adaptive_affinity || !retry_us || ggml_time_us() >= retry_us) &&
+            ggml_graph_bind_experts(threadpool, n_threads);
+    atomic_store_explicit(&threadpool->contended, false, memory_order_relaxed);
 #endif
 
 #ifdef GGML_USE_OPENMP
@@ -4174,6 +4208,12 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     // This is a work thread too
     ggml_graph_compute_thread(&threadpool->workers[0]);
+#endif
+
+#if defined(GGML_CPU_HAVE_MOE_AFFINITY)
+    if (threadpool->bind_experts && threadpool->adaptive_affinity) {
+        retry_us = atomic_load_explicit(&threadpool->contended, memory_order_relaxed) ? ggml_time_us() + 5000000 : 0;
+    }
 #endif
 
     // don't leave affinity set on the main thread
