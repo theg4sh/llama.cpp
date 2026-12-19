@@ -1,0 +1,78 @@
+From Stdlib Require Import ZArith Lia List.
+Require Import CpuKernels.
+Open Scope Z_scope.
+
+Module DenseRows.
+
+(* The static range is [floor(rows*i/t), floor(rows*(i+1)/t)). *)
+Definition split rows t i := rows*i/t.
+
+Lemma split_bounds rows t i : 0 <= rows -> 0 < t -> 0 <= i < t ->
+  0 <= split rows t i <= split rows t (i+1) /\ split rows t (i+1) <= rows.
+Proof.
+  intros R T I. unfold split. split.
+  - split; [apply Z.div_pos; nia|apply Z.div_le_mono; nia].
+  - apply Z.div_le_upper_bound; nia.
+Qed.
+
+Lemma owner_test rows t i row : 0 < t ->
+  (split rows t i <= row < split rows t (i+1) <->
+    rows*i < (row+1)*t <= rows*(i+1)).
+Proof.
+  intros T. unfold split.
+  pose proof (Z.div_mod (rows*i) t ltac:(lia)).
+  pose proof (Z.mod_pos_bound (rows*i) t T).
+  pose proof (Z.div_mod (rows*(i+1)) t ltac:(lia)).
+  pose proof (Z.mod_pos_bound (rows*(i+1)) t T).
+  split; intros [A B]; split; nia.
+Qed.
+
+Theorem static_owner rows t row : 0 < t -> 0 <= row < rows ->
+  exists! i, 0 <= i < t /\ split rows t i <= row < split rows t (i+1).
+Proof.
+  intros T R. set (u := (row+1)*t - 1).
+  pose proof (Z.div_mod u rows ltac:(lia)).
+  pose proof (Z.mod_pos_bound u rows ltac:(lia)).
+  exists (u/rows). split.
+  - split; [unfold u in *; nia|]. rewrite owner_test by lia. unfold u in *. nia.
+  - intros j [J O]. rewrite owner_test in O by lia. unfold u in *. nia.
+Qed.
+
+Definition covers width rows ticket row :=
+  0 <= ticket /\ width * ticket <= row < width * ticket + Z.min width (rows - width * ticket).
+
+Theorem dynamic_owner width rows t row : 0 < width -> 0 < t -> 0 <= row < rows ->
+  exists! worker, SharedInput.valid t worker /\ covers width rows (SharedInput.ticket t worker) row.
+Proof.
+  intros W T R. pose proof (Z.div_pos row width ltac:(lia) W) as Q.
+  pose proof (Z.div_mod row width ltac:(lia)).
+  pose proof (Z.mod_pos_bound row width W).
+  destruct (SharedInput.ticket_unique t (row/width) T Q) as [worker [[V E] U]].
+  exists worker. unfold covers. split.
+  - rewrite E. split; [exact V|]. nia.
+  - intros p [P B]. apply U. split; [exact P|]. nia.
+Qed.
+
+Theorem scheduler_fits_int64 rows t i :
+  0 <= rows <= 2147483647 -> 0 <= i < t -> t <= 2147483647 ->
+  0 <= rows*i <= rows*(i+1) /\ rows*(i+1) <= 9223372036854775807.
+Proof. nia. Qed.
+
+Inductive format := Q6K | Q8.
+Definition block_bytes f := match f with Q6K => 210 | Q8 => 34 end.
+Definition block_width f := match f with Q6K => 256 | Q8 => 32 end.
+
+Theorem byte_range f rows stride n r b :
+  0 <= r < rows -> 0 <= b < n / block_width f ->
+  block_bytes f * (n / block_width f) <= stride ->
+  0 <= r*stride + b*block_bytes f /\
+  r*stride + (b+1)*block_bytes f <= rows*stride.
+Proof. destruct f; cbn [block_bytes block_width]; nia. Qed.
+
+(* The specialized kernels call the same dot in row order and write directly to the destination. *)
+Theorem row_results {A : Type} (dot : Z -> Z -> A) base stride input first count :
+  Q2Rows.direct dot (base + first*stride) stride input count =
+  map (fun i => dot (base + (first + Z.of_nat i)*stride) input) (seq 0 count).
+Proof. apply Q2Rows.same_outputs. Qed.
+
+End DenseRows.

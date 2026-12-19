@@ -1358,6 +1358,41 @@ static void ggml_compute_forward_mul_mat_scale(
     }
 }
 
+#if defined(__AVX2__)
+typedef void (*ggml_gemv_rows_t)(int, float *, const char *, size_t, const void *, int64_t);
+
+static ggml_gemv_rows_t ggml_gemv_rows_avx2(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q6_K:  return ggml_gemv_q6_K_q8_K_avx2;
+        case GGML_TYPE_Q8_0:  return ggml_gemv_q8_0_q8_0_avx2;
+        default:              return NULL;
+    }
+}
+
+// Dispatch once per range. A single input row needs no plane or broadcast indexing.
+static void ggml_compute_forward_gemv_rows(
+        const struct ggml_compute_params * params, struct ggml_tensor * dst,
+        const void * input, ggml_gemv_rows_t gemv) {
+    const struct ggml_tensor * weights = dst->src[0];
+    const int64_t rows = weights->ne[1];
+    const size_t stride = weights->nb[1];
+    const char * base = weights->data;
+    float * out = dst->data;
+
+    if (rows < 256LL * params->nth || ggml_is_numa()) {
+        const int64_t first = rows * params->ith / params->nth;
+        const int64_t end = rows * (params->ith + 1) / params->nth;
+        gemv(weights->ne[0], out + first, base + first * stride, stride, input, end - first);
+        return;
+    }
+
+    for (int64_t first = 64LL * params->ith; first < rows;
+         first = 64LL * atomic_fetch_add_explicit(&params->threadpool->current_chunk, 1, memory_order_relaxed)) {
+        gemv(weights->ne[0], out + first, base + first * stride, stride, input, MIN(rows - first, 64));
+    }
+}
+#endif
+
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1493,6 +1528,17 @@ UseGgmlGemm1:;
     }
 
     ggml_barrier(params->threadpool);
+
+#if defined(__AVX2__)
+    if (!params->use_ref && ne11 == 1 && ne12 == 1 && ne13 == 1 && ne00 <= INT32_MAX && ne01 <= INT32_MAX) {
+        const ggml_gemv_rows_t gemv = ggml_gemv_rows_avx2(src0->type);
+        if (gemv) {
+            ggml_compute_forward_gemv_rows(params, dst, src1->type == vec_dot_type ? src1->data : params->wdata, gemv);
+            ggml_compute_forward_mul_mat_scale(params, dst);
+            return;
+        }
+    }
+#endif
 
 #if GGML_USE_LLAMAFILE
     if (!params->use_ref && src1->type != vec_dot_type) {
@@ -1825,8 +1871,12 @@ static void ggml_compute_forward_mul_mat_id(
 #endif
     }
 
-    if (ne12 == 1 && ne01 % 16 == 0 && !params->use_ref &&
-            (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q4_0) && !ggml_tiled_matmul_forced()) {
+    bool compact = type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q4_0;
+#if defined(__AVX2__)
+    const ggml_gemv_rows_t gemv = type == GGML_TYPE_Q2_K ? ggml_gemv_q2_K_q8_K_avx2 : ggml_gemv_rows_avx2(type);
+    compact = compact || gemv;
+#endif
+    if (ne12 == 1 && ne01 % 16 == 0 && !params->use_ref && compact && !ggml_tiled_matmul_forced()) {
         const char * inputs = src1->type == vec_dot_type ? src1->data : params->wdata;
         const size_t stride = src1->type == vec_dot_type ? nb11 : ggml_row_size(vec_dot_type, ne10);
         const ggml_vec_dot_t vec_dot = type_traits_cpu[type].vec_dot;
@@ -1839,8 +1889,8 @@ static void ggml_compute_forward_mul_mat_id(
             const char * input = inputs + (slot % ne11) * stride;
             float * output = (float *) ((char *) dst->data + slot * nb1) + range.first;
 #if defined(__AVX2__)
-            if (type == GGML_TYPE_Q2_K) {
-                ggml_gemv_q2_K_q8_K_avx2(ne00, output, weights, nb01, input, range.rows);
+            if (gemv) {
+                gemv(ne00, output, weights, nb01, input, range.rows);
                 continue;
             }
 #endif
