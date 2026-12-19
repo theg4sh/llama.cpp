@@ -639,7 +639,7 @@ If two real memory domains show a local advantage, split each selected projectio
 
 Each half ends on a 16-row boundary. Its byte size is a multiple of 4 KiB, assuming full quantization blocks. A separate local Rocq check verified these identities and non-overlap for page-aligned ranges. Use one page-aligned anonymous arena per node and a single-node `mbind(MPOL_BIND)` before any writes. Place each half at a node-local offset. Separate arenas avoid mixing node owners within a 2 MiB transparent huge page. Verify residency with `move_pages`, compare logits and benchmark before enabling this path. GLM's routed weights alone total 159.47 GiB, so duplicating the full set would exceed this host's memory.
 
-This is a design proposal. No two-node execution was tested. [Upstream PR 32461](https://github.com/ggml-org/llama.cpp/pull/32461) already explores node-local tensor parallelism and should be evaluated before building a separate implementation.
+This initial experiment covered one node. The [follow-up placement tests](#epyc-cpu-pinning-and-two-node-expert-placement-2026-12-19) cover the opt-in CPU_REPACK implementation. [Upstream PR 32461](https://github.com/ggml-org/llama.cpp/pull/32461) explores node-local tensor parallelism.
 
 ## Arch Linux kernel comparison for CPU inference in KVM, 2026-12-19
 
@@ -665,3 +665,74 @@ llama-bench -m /model.gguf --offline -ngl 0 -t 8 -C 0xff --cpu-strict 1 -p 128 -
 The [kernel parameter documentation](https://docs.kernel.org/admin-guide/kernel-parameters.html) describes dynamic preemption. The 7.3.8 guest exposed only full and lazy in `/sys/kernel/debug/sched/preempt`. Its boot log rejected `preempt=none` and `preempt=voluntary` and retained full preemption. I excluded those attempts from the table.
 
 RT processed prompts about 1.8% faster and generated about 1.3% slower than the installed kernel in this test. LTS had the highest generation rate, about 1% ahead. These small differences are specific to this guest, workload and kernel builds. The host scheduler still controls vCPU execution. The test does not isolate preemption from other build differences or measure tail latency under interrupt load. A bare-metal comparison with a representative MoE workload would be needed before switching kernels.
+
+## EPYC CPU pinning and two-node expert placement, 2026-12-19
+
+### Single-node presets
+
+On the 7D12 host, `run-fastest.sh` now passes `--cpu-mask 0xffffffff --cpu-strict 1` for Qwen4 and GLM-5.3 Flash. It checks the CPU model, node count, allowed CPUs, SMT pairs and all eight L3 groups. It leaves placement to the caller for custom thread counts, CPU masks, NUMA policies, restricted CPU sets and model overrides. Pass `--cpu-strict 0` to opt out. On one NUMA node Linux cannot direct an expert to an individual physical memory channel.
+
+I compared worker placement on the EPYC with `llama-bench` using one generation stream and 40 generated tokens. These are native CPU results with no GPU offload. I kept speculation off for these backend measurements. The initial comparison ran each Qwen4 configuration in a separate process with three repetitions. The 16-thread trials used `0x33333333` to spread workers across all L3 groups. They kept their previous defaults because the measured differences were small.
+
+| Model | Threads | Scheduler tokens/s | Pinned tokens/s |
+| --- | ---: | ---: | ---: |
+| Qwen4 35B-A3B Q4_K_M | 32 | 16.89 | 17.58 |
+| GLM-5.3 Flash Q4_K | 32 | 3.96 | 4.02 |
+| Qwen2.5 1.5B Q4_K_M | 16 | 61.19 | 61.81 |
+| Gemma 4 12B Q4_0 | 16 | 9.40 | 9.46 |
+
+I excluded an initial GLM run that overlapped the guest tests. I repeated GLM with direct I/O and four samples per mask in the same process, starting with the empty mask. Its unpinned samples were 3.960, 3.957, 3.954 and 3.963 tokens/s. Pinned samples were 4.015, 4.026, 4.022 and 4.019. These results cover a short generation benchmark on this CPU. The full launcher can use different thread counts for prompt processing.
+
+```sh
+./build/bin/llama-bench --offline -ngl 0 -m "$model" -t 32 -p 0 -n 40 -r 3 -o jsonl
+./build/bin/llama-bench --offline -ngl 0 -m "$model" -t 32 -p 0 -n 40 -r 3 -o jsonl -C 0xffffffff --cpu-strict 1
+./build/bin/llama-bench --offline -ngl 0 -m "$glm_first_shard" --load-mode dio -t 32 -p 0 -n 40 -r 4 -o jsonl -C 0x0,0xffffffff --cpu-strict 1
+```
+
+### Warm-cache recheck after the backend change
+
+After the large GLM guest exited, the first Qwen4 run had a strong warm-up effect. Its four scheduler samples climbed from 10.52 to 15.42 tokens/s. I excluded those runs from the affinity comparison. I read each model into the file cache first, then ran four repetitions with each mask in the same process, in the order shown.
+
+| Model | Scheduler tokens/s | Pinned tokens/s | Difference |
+| --- | ---: | ---: | ---: |
+| Qwen4 Q4_K_M | 17.06 | 17.88 | +4.80% |
+
+```sh
+cat "$model" >/dev/null
+./build/bin/llama-bench --offline -ngl 0 -m "$model" -t 32 -p 0 -n 40 -r 4 -o jsonl -C 0x0,0xffffffff --cpu-strict 1
+```
+
+### Two-node experiment
+
+Use the following commands on a Linux system with two memory-bearing nodes. Check the physical topology and available memory first. The launcher can detect the two node IDs. Measure local and remote bandwidth on the physical machine before using the split for production. Leave enough free memory on each node for its half of the expert weights and other allocations.
+
+```sh
+numactl --hardware
+GGML_CPU_NUMA_EXPERTS=1 ./run-fastest.sh --dry-run qwen4
+GGML_CPU_NUMA_EXPERTS=1 ./run-fastest.sh qwen4
+GGML_CPU_NUMA_EXPERTS=1 ./run-fastest.sh glm
+```
+
+The backend requires both `GGML_CPU_NUMA_EXPERTS=1` and `--numa distribute`. The launcher adds the flag for the three MoE presets when it sees memory nodes 0 and 1 and no manual override. For custom thread counts pass the NUMA flag explicitly. Unset the variable to restore ordinary placement. Use the same explicit NUMA policy in both benchmark runs. The following commands assume the environment variable starts unset.
+
+```sh
+./build/bin/test-tiled-mulmat --numa
+./build/bin/llama-bench --offline -ngl 0 -m "$model" --numa distribute -t 32 -p 128 -n 64 -r 5
+GGML_CPU_NUMA_EXPERTS=1 ./build/bin/llama-bench --offline -ngl 0 -m "$model" --numa distribute -t 32 -p 128 -n 64 -r 5
+```
+
+The implementation in `6860509` targets the Linux x86-64 AVX2/F16C CPU_REPACK build used here, with AVX-512 disabled and 4 KiB pages. It checks the allowed CPUs on both nodes, tests [page binding](https://man7.org/linux/man-pages/man2/mbind.2.html) and verifies two probe pages with [move_pages](https://man7.org/linux/man-pages/man2/move_pages.2.html). If the probe fails it keeps default placement. Later binding failures produce a warning, and the affected pages can be remote.
+
+The loader stores the lower output rows of all experts together on node 0 and their upper rows together on node 1. Eligible tensors are contiguous 3D Q4_K or Q6_K projections with complete quantization blocks, 16-row groups and page-aligned halves. Q4_K keeps the existing 8-row packing. Q6_K retains its raw rows inside each half. Both formats use private memory. A neighboring allocation can fault a huge page before the loader calls `mbind`. The loader applies both policies, then uses [MADV_DONTNEED](https://man7.org/linux/man-pages/man2/madvise.2.html) on the private destination before overwriting it. This preserves the original GGUF and avoids binding shared file pages.
+
+Even workers run on node 0 and odd workers run on node 1, each on one of the CPUs allowed at initialization. The existing scheduler rotates extra output groups within each node. A single worker handles both halves. Repeated and skipped IDs keep their original meanings. The Q6_K prefill path uses the existing tiled kernel when enough prompt rows select the same expert. Substituting individual matrix-vector products changed the reduction order and caused Qwen4 to diverge during an initial 128-token prompt test.
+
+### Validation
+
+Linux exposes one memory-bearing node on this host. I used disposable KVM guests for the two-node checks. This validates the Linux page policy and numerical output. It does not measure a hardware NUMA speedup.
+
+* The placement test used one, three and eight workers with Q4_K and Q6_K, batches of one and nine, four routing patterns and paired projections. It queried every page in each test tensor and compared the results with the ordinary CPU backend. The test detected pages faulted before binding and now passes with the private destination reset.
+* With two virtual nodes, Qwen4 had 240 bound ranges. Each node held 2,380,800 pages of expert weights (9,300 MiB), with zero pages on the wrong node in `/proc/self/numa_maps`. Q6_K placement added 4,200 MiB to the CPU_REPACK allocation, bringing that buffer to 19,161.38 MiB. Account for this extra private memory when using mmap.
+* Eight guest workers processed a 128-token prompt and 24 greedy steps per Qwen4 preset. Every vocabulary logit matched byte for byte with the ordinary `--numa distribute` run. A separate diagnostic reproduced the original mismatch with Q6_K alone and matched with Q4_K alone. With tiled multiplication disabled on both sides, the original discrepancy disappeared.
+* The full GLM-5.3 Flash comparison used 16 guest workers, a 32-token input and eight greedy steps. Every vocabulary logit matched byte for byte. Across 252 bound ranges each node held 20,901,888 pages (81,648 MiB) with no remote pages. The guest read the 9 MiB metadata shard from RAM and the large shard from a read-only virtual disk using direct I/O. For this test only, the file reader obtained the raw block device size with `lseek(SEEK_END)` because `fstat` returns zero for that device. The guest CPU backend was byte-identical to the native build.
+* The native build passed all 80 CTest cases, the tiled matrix fuzz test, 57 targeted CPU matrix cases, a portable build and the two-node AddressSanitizer and UndefinedBehaviorSanitizer test with leak detection disabled in the guest. The Rocq checks in `tests/DecodeKernels.v` cover the observed page sizes, disjoint half ranges, worker ranks and the expert index calculation.
