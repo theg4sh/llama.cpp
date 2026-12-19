@@ -537,6 +537,46 @@ static __m256 __lasx_xvreplfr2vr_s(const float val) {
 // TODO: move to ggml-threading
 void ggml_barrier(struct ggml_threadpool * tp);
 
+struct mmid_row_mapping {
+    int32_t i1;
+    int32_t i2;
+};
+
+struct ggml_mmid_range {
+    int64_t first;
+    int64_t rows;
+};
+
+// For a single token, store (slot, expert) for each active slot. Publish it with the converted inputs.
+static inline struct ggml_mmid_range ggml_mmid_decode_range(const struct ggml_compute_params * params,
+        struct ggml_tensor * dst, struct mmid_row_mapping * active, int64_t * count) {
+    if (params->ith == 0) {
+        const struct ggml_tensor * ids = dst->src[2];
+        GGML_ASSERT(ids->ne[0] <= INT32_MAX);
+        *count = 0;
+        for (int32_t slot = 0; slot < ids->ne[0]; ++slot) {
+            const int32_t expert = *(const int32_t *) ((const char *) ids->data + slot * ids->nb[0]);
+            if (expert == -1) {
+                memset((char *) dst->data + slot * dst->nb[1], 0, dst->ne[0] * sizeof(float));
+                continue;
+            }
+            GGML_ASSERT(expert >= 0 && expert < dst->src[0]->ne[2]);
+            active[*count].i1 = slot;
+            active[*count].i2 = expert;
+            ++*count;
+        }
+    }
+
+    // Keep each 16-float group on one worker across all active slots.
+    const int64_t groups = dst->ne[0] / 16;
+    const int64_t rows = groups / params->nth;
+    const int64_t extra = groups % params->nth;
+    const int64_t first = params->ith * rows + MIN(params->ith, extra);
+    struct ggml_mmid_range range = { first * 16, (rows + (params->ith < extra)) * 16 };
+    ggml_barrier(params->threadpool);
+    return range;
+}
+
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);
 int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
 

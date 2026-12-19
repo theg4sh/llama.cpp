@@ -4816,11 +4816,6 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         const size_t nbw2 = nbw1*ne11;
         const size_t nbw3 = nbw2*ne12;
 
-        struct mmid_row_mapping {
-            int32_t i1;
-            int32_t i2;
-        };
-
         GGML_ASSERT(params->wsize >=
                 (GGML_PAD(nbw3, sizeof(int64_t)) +
                  2*n_as*sizeof(int64_t) + ggml_nelements(ids)*sizeof(mmid_row_mapping))
@@ -4840,6 +4835,22 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                            (void *)               (wdata + i12 * nbw2 + i11 * nbw1),
                            ne10);
             }
+        }
+
+        if (ne12 == 1 && ne01 % 16 == 0 && 16 % NB_COLS == 0 && !params->use_ref) {
+            const auto range = ggml_mmid_decode_range(params, dst, matrix_rows, matrix_row_counts);
+            if (range.rows == 0) {
+                return;
+            }
+            for (int64_t i = 0; i < matrix_row_counts[0]; ++i) {
+                const int32_t slot = matrix_rows[i].i1;
+                const int32_t expert = matrix_rows[i].i2;
+                gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                    ne00, (float *) ((char *) dst->data + slot * nb1) + range.first, ne01,
+                    (const char *) src0->data + expert * nb02 + range.first * nb01,
+                    wdata + (slot % ne11) * nbw1, 1, range.rows);
+            }
+            return;
         }
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[matrix_row_offsets[row_id] + (i1)]
