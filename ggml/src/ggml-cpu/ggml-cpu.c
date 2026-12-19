@@ -1943,8 +1943,14 @@ static void ggml_compute_forward_mul_mat_id(
         const size_t stride = src1->type == vec_dot_type ? nb11 : ggml_row_size(vec_dot_type, ne10);
         const ggml_vec_dot_t vec_dot = type_traits_cpu[type].vec_dot;
         ggml_mmid_prepare(params, dst, matrix_rows, matrix_row_counts, NULL);
-        struct ggml_mmid_schedule schedule = ggml_mmid_schedule_init(dst->ne[0], params->ith, params->nth);
-        for (int64_t i = 0; i < matrix_row_counts[0]; ++i) {
+        // Give each team one contiguous Q6_K stream when the active slots divide the workers evenly.
+        const int64_t count = matrix_row_counts[0];
+        const bool teams = type == GGML_TYPE_Q6_K && count > 1 && nth % count == 0;
+        const int workers = teams ? nth / count : nth;
+        const int first = teams ? ith / workers : 0;
+        const int64_t end = teams ? first + 1 : count;
+        struct ggml_mmid_schedule schedule = ggml_mmid_schedule_init(dst->ne[0], ith % workers, workers);
+        for (int64_t i = first; i < end; ++i) {
             const struct ggml_mmid_range range = ggml_mmid_next(&schedule);
             const int32_t slot = matrix_rows[i].i1;
             const int32_t expert = matrix_rows[i].i2;
