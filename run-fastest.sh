@@ -21,6 +21,8 @@ Gemma uses the Q4_0 MTP assistant when cached.
 GLM uses direct I/O on this host. Use --load-mode auto for automatic loading.
 On single-node Linux x86-64, the CPU backend can bind MoE workers to physical cores.
 Use GGML_CPU_MOE_AFFINITY=0 or --cpu-strict 0 to opt out.
+GGML_CPU_REPACK_PAGES=auto|4K|2M|1G selects the page policy for large repacked CPU weights.
+The 1G mode needs a HugeTLB pool and falls back to transparent huge pages.
 On two Linux memory nodes, set GGML_CPU_NUMA_EXPERTS=1 to split Qwen4 or GLM expert rows.
 For custom thread counts, also pass --numa distribute.
 Use --spec-type none to disable speculation or -c N to change the context size.
@@ -166,6 +168,9 @@ fi
 if "$dry_run"; then
     if [[ -n ${GGML_CPU_MOE_AFFINITY:-} ]]; then
         printf 'GGML_CPU_MOE_AFFINITY=%q ' "$GGML_CPU_MOE_AFFINITY"
+    fi
+    if [[ -n ${GGML_CPU_REPACK_PAGES:-} ]]; then
+        printf 'GGML_CPU_REPACK_PAGES=%q ' "$GGML_CPU_REPACK_PAGES"
     fi
     printf '%q' "$llama"
     printf ' %q' "${args[@]}" "$@"

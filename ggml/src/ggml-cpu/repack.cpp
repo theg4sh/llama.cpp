@@ -13,9 +13,14 @@
 #include "tiled/tiled.h"
 
 #include <linux/mempolicy.h>
-#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#endif
+
+#if defined(__gnu_linux__) && defined(__x86_64__)
+#include <cerrno>
+#include <cstdlib>
+#include <sys/mman.h>
 #endif
 
 #include "arch-fallback.h"
@@ -5438,22 +5443,62 @@ static const char * ggml_backend_cpu_repack_buffer_type_get_name(ggml_backend_bu
     GGML_UNUSED(buft);
 }
 
-static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
-    ggml_backend_buffer_t buffer;
+#if defined(__gnu_linux__) && defined(__x86_64__)
+static ggml_backend_buffer_t alloc_repack_pages(size_t size) {
+    constexpr size_t thp = 2ull << 20;
+    constexpr size_t gigantic = 1ull << 30;
 #if defined(GGML_REPACK_NUMA_EXPERTS)
-    if (ggml_cpu_numa_experts()) {
-        void * base = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (base == MAP_FAILED) {
-            return nullptr;
-        }
-        buffer = ggml_backend_cpu_buffer_from_ptr(base, size);
-        buffer->iface.free_buffer = [](ggml_backend_buffer_t b) { munmap(b->context, b->size); };
-    } else
+    const bool split = ggml_cpu_numa_experts();
+#else
+    const bool split = false;
 #endif
-    {
-        buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    const char * mode = size >= thp ? getenv("GGML_CPU_REPACK_PAGES") : nullptr;
+    const bool small = mode && strcmp(mode, "4K") == 0;
+    const bool large = mode && strcmp(mode, "2M") == 0;
+    const bool huge  = mode && strcmp(mode, "1G") == 0;
+    if (!small && !large && !huge) {
+        if (mode && strcmp(mode, "auto") != 0) {
+            GGML_LOG_WARN("CPU_REPACK: unknown GGML_CPU_REPACK_PAGES=%s, using auto\n", mode);
+        }
+        if (!split) {
+            return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+        }
     }
 
+    const int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    const int prot = PROT_READ | PROT_WRITE;
+    // Split expert rows use 4 KiB policy boundaries. HugeTLB requires whole pages.
+    if (huge && !split && size >= gigantic && size <= SIZE_MAX - (gigantic - 1)) {
+        void * base = mmap(nullptr, GGML_PAD(size, gigantic), prot, flags | MAP_HUGETLB | (30 << MAP_HUGE_SHIFT), -1, 0);
+        if (base != MAP_FAILED) {
+            ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(base, size);
+            buffer->iface.free_buffer = [](ggml_backend_buffer_t b) { munmap(b->context, GGML_PAD(b->size, gigantic)); };
+            return buffer;
+        }
+        GGML_LOG_WARN("CPU_REPACK: 1 GiB HugeTLB failed (%s), requesting THP\n", strerror(errno));
+    } else if (huge) {
+        GGML_LOG_WARN("CPU_REPACK: buffer unsuitable for 1 GiB HugeTLB, requesting THP\n");
+    }
+
+    void * base = mmap(nullptr, size, prot, flags, -1, 0);
+    if (base == MAP_FAILED) {
+        return nullptr;
+    }
+    if ((small || large || huge) && madvise(base, size, small ? MADV_NOHUGEPAGE : MADV_HUGEPAGE) != 0) {
+        GGML_LOG_WARN("CPU_REPACK: page advice failed (%s), using kernel defaults\n", strerror(errno));
+    }
+    ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(base, size);
+    buffer->iface.free_buffer = [](ggml_backend_buffer_t b) { munmap(b->context, b->size); };
+    return buffer;
+}
+#endif
+
+static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+#if defined(__gnu_linux__) && defined(__x86_64__)
+    ggml_backend_buffer_t buffer = alloc_repack_pages(size);
+#else
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+#endif
     if (buffer == nullptr) {
         return nullptr;
     }
