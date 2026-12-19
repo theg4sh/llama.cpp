@@ -19,7 +19,8 @@ Usage: ./run-fastest.sh [--dry-run] MODEL [serve|cli] [llama arguments...]
 Defaults to a single local text-only server.
 Gemma uses the Q4_0 MTP assistant when cached.
 GLM uses direct I/O on this host. Use --load-mode auto for automatic loading.
-Qwen4 and GLM use one worker per core on the tested EPYC topology. Use --cpu-strict 0 to opt out.
+On single-node Linux x86-64, the CPU backend can bind MoE workers to physical cores.
+Use GGML_CPU_MOE_AFFINITY=0 or --cpu-strict 0 to opt out.
 On two Linux memory nodes, set GGML_CPU_NUMA_EXPERTS=1 to split Qwen4 or GLM expert rows.
 For custom thread counts, also pass --numa distribute.
 Use --spec-type none to disable speculation or -c N to change the context size.
@@ -36,19 +37,6 @@ snapshot() {
         return 1
     fi
     printf '%s/snapshots/%s/%s' "$repo" "$(<"$repo/refs/main")" "$file"
-}
-
-epyc_physical_cores() {
-    local cpu base path
-    [[ -r /sys/devices/system/node/online && $(</sys/devices/system/node/online) == 0 ]] || return 1
-    grep -q '^Cpus_allowed_list:[[:space:]]*0-63$' /proc/self/status || return 1
-    grep -q '^model name.*AMD EPYC 7D12 ' /proc/cpuinfo || return 1
-    for ((cpu = 0; cpu < 32; ++cpu)); do
-        path=/sys/devices/system/cpu/cpu$cpu
-        base=$((cpu / 4 * 4))
-        [[ -r $path/topology/thread_siblings_list && $(<"$path/topology/thread_siblings_list") == "$cpu,$((cpu+32))" ]] || return 1
-        [[ -r $path/cache/index3/shared_cpu_list && $(<"$path/cache/index3/shared_cpu_list") == "$base-$((base+3)),$((base+32))-$((base+35))" ]] || return 1
-    done
 }
 
 dry_run=false
@@ -137,7 +125,11 @@ fi
 for arg in "$@"; do
     arg=${arg//_/-}
     case ${arg%%=*} in
-        -t|-tb|--threads|--threads-batch|-C|-Cr|-Cb|-Crb|--cpu-*|--numa|-nr|--no-repack) place_experts=false ;;
+        -C|-Cr|-Cb|-Crb|--cpu-*)
+            place_experts=false
+            export GGML_CPU_MOE_AFFINITY=0
+            ;;
+        -t|-tb|--threads|--threads-batch|--numa|-nr|--no-repack) place_experts=false ;;
         --spec-type) lookup=false ;;
         -lm|--load-mode) load_mode= ;;
         -m|--model|-mu|--model-url|-hf|-hfr|--hf-repo|-hff|--hf-file|-dr|--docker-repo)
@@ -151,8 +143,6 @@ done
 if "$place_experts" && [[ -z ${LLAMA_ARG_NUMA:-}${LLAMA_ARG_THREADS:-}${LLAMA_ARG_REPACK:-}${OMP_PLACES:-}${OMP_PROC_BIND:-}${GOMP_CPU_AFFINITY:-} ]]; then
     if [[ ${GGML_CPU_NUMA_EXPERTS:-} == 1 && -r /sys/devices/system/node/has_memory && $(</sys/devices/system/node/has_memory) == 0-1 ]]; then
         args+=(--numa distribute)
-    elif epyc_physical_cores; then
-        args+=(--cpu-mask 0xffffffff --cpu-strict 1)
     fi
 fi
 if [[ -n $load_mode && -z ${LLAMA_ARG_LOAD_MODE:-} ]]; then
@@ -174,6 +164,9 @@ if "$lookup" && [[ -z ${LLAMA_ARG_SPEC_TYPE:-} ]]; then
 fi
 
 if "$dry_run"; then
+    if [[ -n ${GGML_CPU_MOE_AFFINITY:-} ]]; then
+        printf 'GGML_CPU_MOE_AFFINITY=%q ' "$GGML_CPU_MOE_AFFINITY"
+    fi
     printf '%q' "$llama"
     printf ' %q' "${args[@]}" "$@"
     printf '\n'

@@ -10,6 +10,14 @@
 #include <string>
 #include <vector>
 
+#if defined(GGML_CPU_HAVE_MOE_AFFINITY)
+#include <algorithm>
+#include <fstream>
+#include <map>
+#include <sched.h>
+#include <set>
+#endif
+
 #ifdef GGML_USE_CPU_HBM
 #    include "hbm.h"
 #endif
@@ -35,6 +43,67 @@
 #if defined(__APPLE__)
 #    include <sys/sysctl.h>
 #    include <sys/types.h>
+#endif
+
+#if defined(GGML_CPU_HAVE_MOE_AFFINITY)
+static std::vector<int> moe_core_order(const cpu_set_t & allowed) {
+    std::string online;
+    if (!(std::ifstream("/sys/devices/system/node/online") >> online) || online != "0") {
+        return {};
+    }
+
+    std::set<std::string> cores;
+    std::map<std::string, std::vector<int>> caches;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &allowed)) {
+            continue;
+        }
+        const auto path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+        std::string siblings;
+        if (!(std::ifstream(path + "/topology/thread_siblings_list") >> siblings)) {
+            return {};
+        }
+        if (cores.insert(siblings).second) {
+            std::string cache;
+            if (!(std::ifstream(path + "/cache/index3/shared_cpu_list") >> cache)) {
+                return {};
+            }
+            caches[cache].push_back(cpu);
+        }
+    }
+
+    // Take one physical core from each L3 group before taking a second core.
+    std::vector<int> order;
+    for (size_t rank = 0; order.size() < cores.size(); ++rank) {
+        for (const auto & cache : caches) {
+            if (rank < cache.second.size()) {
+                order.push_back(cache.second[rank]);
+            }
+        }
+    }
+    return order;
+}
+
+bool ggml_cpu_moe_cores(int * cpus, int n_threads) {
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0 || CPU_COUNT(&allowed) < n_threads) {
+        return false;
+    }
+
+    // Disposable pools can run once per token. Cache topology on the submitting thread.
+    static thread_local cpu_set_t previous = {};
+    static thread_local std::vector<int> order;
+    if (!CPU_EQUAL(&previous, &allowed)) {
+        order = moe_core_order(allowed);
+        previous = allowed;
+    }
+    if (order.size() < (size_t) n_threads) {
+        return false;
+    }
+    std::copy_n(order.begin(), n_threads, cpus);
+    std::sort(cpus, cpus + n_threads);
+    return true;
+}
 #endif
 
 // ggml-backend interface

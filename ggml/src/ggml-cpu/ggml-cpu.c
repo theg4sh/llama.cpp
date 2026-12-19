@@ -516,6 +516,12 @@ struct ggml_threadpool {
     int32_t      prio;        // Scheduling priority
     uint32_t     poll;        // Polling level (0 - no polling)
 
+#if defined(GGML_CPU_HAVE_MOE_AFFINITY)
+    bool auto_affinity;
+    bool bind_experts;
+    int  moe_cpus[GGML_MAX_N_THREADS];
+#endif
+
     enum ggml_status ec;
 };
 
@@ -3694,6 +3700,35 @@ static bool ggml_cpu_barrier_storage_safe(const struct ggml_cgraph * cgraph, int
     return true;
 }
 
+#if defined(GGML_CPU_HAVE_MOE_AFFINITY)
+static bool ggml_graph_bind_experts(struct ggml_threadpool * tp, int n_threads) {
+    if (!tp->auto_affinity || n_threads <= 1 || n_threads > GGML_MAX_N_THREADS ||
+            g_state.numa.numa_strategy != GGML_NUMA_STRATEGY_DISABLED) {
+        return false;
+    }
+
+    for (int i = 0; i < tp->cgraph->n_nodes; ++i) {
+        const struct ggml_tensor * node = tp->cgraph->nodes[i];
+        if (node->op == GGML_OP_MUL_MAT_ID && (node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            return ggml_cpu_moe_cores(tp->moe_cpus, n_threads);
+        }
+    }
+    return false;
+}
+
+static bool ggml_bind_expert_worker(int cpu, cpu_set_t * saved) {
+    if (pthread_getaffinity_np(pthread_self(), sizeof(*saved), saved) != 0 ||
+            !CPU_ISSET(cpu, saved) || CPU_COUNT(saved) == 1) {
+        return false;
+    }
+
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    CPU_SET(cpu, &mask);
+    return pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask) == 0;
+}
+#endif
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3705,6 +3740,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity(state->ith);
 #else
     set_numa_thread_affinity(state->ith);
+#endif
+
+#if defined(GGML_CPU_HAVE_MOE_AFFINITY)
+    cpu_set_t saved;
+    const bool restore = tp->bind_experts && ggml_bind_expert_worker(tp->moe_cpus[state->ith], &saved);
 #endif
 
     struct ggml_compute_params params = {
@@ -3822,6 +3862,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #endif
 
     ggml_barrier(state->threadpool);
+
+#if defined(GGML_CPU_HAVE_MOE_AFFINITY)
+    if (restore && pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved) != 0) {
+        GGML_LOG_WARN("%s: failed to restore worker affinity\n", __func__);
+    }
+#endif
 
     if (ggml_cpu_bench_spin) {
         fprintf(stderr, "spin #%d: op %.2f ms bar %.2f ms (%d barriers)\n",
@@ -3995,6 +4041,11 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->poll             = tpp->poll;
         threadpool->prio             = tpp->prio;
         threadpool->ec               = GGML_STATUS_SUCCESS;
+#if defined(GGML_CPU_HAVE_MOE_AFFINITY)
+        const char * mode = getenv("GGML_CPU_MOE_AFFINITY");
+        threadpool->auto_affinity = (!mode || strcmp(mode, "1") == 0) && !ggml_thread_cpumask_is_valid(tpp->cpumask) &&
+            !getenv("OMP_PLACES") && !getenv("OMP_PROC_BIND") && !getenv("GOMP_CPU_AFFINITY");
+#endif
     }
 
     // Allocate and init workers state
@@ -4077,6 +4128,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         threadpool->abort            = -1;
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
+
+#if defined(GGML_CPU_HAVE_MOE_AFFINITY)
+    threadpool->bind_experts = ggml_graph_bind_experts(threadpool, n_threads);
+#endif
 
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
