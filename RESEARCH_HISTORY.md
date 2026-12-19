@@ -736,3 +736,108 @@ Linux exposes one memory-bearing node on this host. I used disposable KVM guests
 * Eight guest workers processed a 128-token prompt and 24 greedy steps per Qwen4 preset. Every vocabulary logit matched byte for byte with the ordinary `--numa distribute` run. A separate diagnostic reproduced the original mismatch with Q6_K alone and matched with Q4_K alone. With tiled multiplication disabled on both sides, the original discrepancy disappeared.
 * The full GLM-5.3 Flash comparison used 16 guest workers, a 32-token input and eight greedy steps. Every vocabulary logit matched byte for byte. Across 252 bound ranges each node held 20,901,888 pages (81,648 MiB) with no remote pages. The guest read the 9 MiB metadata shard from RAM and the large shard from a read-only virtual disk using direct I/O. For this test only, the file reader obtained the raw block device size with `lseek(SEEK_END)` because `fstat` returns zero for that device. The guest CPU backend was byte-identical to the native build.
 * The native build passed all 80 CTest cases, the tiled matrix fuzz test, 57 targeted CPU matrix cases, a portable build and the two-node AddressSanitizer and UndefinedBehaviorSanitizer test with leak detection disabled in the guest. The Rocq checks in `tests/DecodeKernels.v` cover the observed page sizes, disjoint half ranges, worker ranks and the expert index calculation.
+
+## Automatic MoE worker placement on Linux x86-64, 2026-12-19
+
+Commit `e7f2c79` moves placement from the EPYC-specific mask in `run-fastest.sh` into the ggml CPU thread pool. On a single node the backend checks for an active `MUL_MAT_ID` in the graph. The workers share the selected experts' output rows. Each participating worker uses one physical core for the graph and restores its previous mask at the end. Dense graphs keep their existing placement. Binding a thread permanently to a particular expert would leave it idle whenever routing skips that expert.
+
+The submitting thread reads its [allowed CPUs](https://man7.org/linux/man-pages/man2/sched_setaffinity.2.html) and caches [sibling groups](https://docs.kernel.org/admin-guide/cputopology.html) and shared cache groups from sysfs. It picks one allowed sibling per core, taking cores from different L3 groups in rounds. Each worker checks its own allowed mask before binding. Missing topology, multiple nodes, too few physical cores, an explicit CPU mask, an active NUMA strategy or an OpenMP placement setting leave scheduling to the existing policy. Use separate CPU sets for simultaneous inference processes to keep them from picking the same cores. The two-node `GGML_CPU_NUMA_EXPERTS=1` path remains separate.
+
+Use `GGML_CPU_MOE_AFFINITY=0` to disable automatic placement. The launcher also honors its previous `--cpu-strict 0` opt-out. These settings do not move weight pages or choose a physical DRAM channel.
+
+I used the 32-core EPYC 7D12 with 64 logical CPUs, eight L3 groups and one Linux memory node. The Qwen4 35B-A3B Q4_K_M measurements below use CPU generation only. I ran each command in its own process and repeated the sequence in reverse order. Each mean and sample standard deviation covers eight samples. The worker masks observed during automatic placement covered CPUs 0-31 individually.
+
+| Placement | Tokens/s, mean (sample SD) | First process | Second process |
+| --- | ---: | ---: | ---: |
+| Scheduler | 17.063 (0.120) | 17.068 | 17.058 |
+| Automatic | 17.748 (0.117) | 17.754 | 17.741 |
+| Previous explicit mask | 17.766 (0.125) | 17.757 | 17.776 |
+
+The automatic policy gained 4.0% over the scheduler and came within 0.11% of the previous preset. The GLM-5.3 Flash Q4_K direct I/O check also gave similar rates with both policies. Three 24-token samples in one process averaged 4.006 tokens/s with automatic binding, followed by 4.005 tokens/s with the explicit mask. The automatic run used all 32 physical cores individually.
+
+Pinning does not reserve a CPU. During a separate correctness check I saw long waits when other test processes shared the same logical CPUs as the pinned workers. Giving them separate CPU sets restored progress. Disable automatic binding on a busy machine if the workers cannot get dedicated CPU time.
+
+```sh
+bench=(build/bin/llama-bench -m "$model" --offline -ngl 0 -t 32 -p 0 -n 48 -r 4 -o jsonl)
+GGML_CPU_MOE_AFFINITY=0 "${bench[@]}"
+"${bench[@]}"
+"${bench[@]}" -C 0xffffffff --cpu-strict 1
+taskset -c 2-17 build/bin/test-tiled-mulmat --affinity
+build/bin/llama-bench -m "$glm" --offline --load-mode dio -ngl 0 -t 32 -p 0 -n 24 -r 3 -C 0x0,0xffffffff --cpu-strict 1 -o jsonl
+```
+
+## Page sizes for repacked CPU weights, 2026-12-19
+
+Keep `GGML_CPU_REPACK_PAGES=auto` on this EPYC host. Linux already uses transparent huge pages for most of the repacked Qwen4 weights. Explicit 2 MiB advice produced a similar result. Reserving 1 GiB pages would consume additional memory for very little measured benefit in the guest.
+
+Commit `3ed924f` adds per-buffer controls on Linux x86-64. The policy covers CPU_REPACK allocations of at least 2 MiB. It leaves the original GGUF, file-backed weights, KV cache, activations and system settings alone.
+
+| Value | Behavior |
+| --- | --- |
+| `auto` or unset | Use the existing allocator and kernel policy. The two-node split retains its private anonymous mapping. |
+| `4K` | Use a private anonymous mapping with `MADV_NOHUGEPAGE`. |
+| `2M` | Request [transparent huge pages](https://docs.kernel.org/admin-guide/mm/transhuge.html) with `MADV_HUGEPAGE` before first touch. Linux can use smaller pages. |
+| `1G` | Request [HugeTLB](https://docs.kernel.org/admin-guide/mm/hugetlbpage.html) for buffers of at least 1 GiB. Allocation rounds up to whole GiB. An unavailable pool, insufficient privileges, a smaller buffer or split NUMA placement triggers a warning and a THP request. |
+
+I used the same Qwen4 model and native benchmark as in the placement comparison with automatic binding enabled. The native run order was 4K, 2M, auto, auto, 2M, 4K. The host had THP set to `always`, defragmentation set to `madvise` and no reserved HugeTLB pages. The guest used the same CPU backend, 88 GiB RAM, 16 reserved 1 GiB pages, one virtual node, eight pinned workers and a separate housekeeping CPU. I copied the model into a guest tmpfs with `huge=never`. I ran 4K, 2M, 1G, 1G, 2M, 4K with `-t 8 -C 0x1fe --cpu-strict 1 -n 40` and four samples per process.
+
+| CPU_REPACK policy | Host tokens/s, mean (sample SD) | KVM tokens/s, mean (sample SD) |
+| --- | ---: | ---: |
+| 4K | 17.674 (0.118) | 9.942 (0.035) |
+| 2M | 17.758 (0.122) | 10.013 (0.017) |
+| 1G | No host pool | 10.018 (0.012) |
+| auto | 17.773 (0.117) | Unmeasured |
+
+Compare page policies within a column. The VM measures guest mappings on top of the host's own memory translation. Host build work on a separate core overlapped part of the last guest 4K test. The two 4K processes averaged 9.973 and 9.911 tokens/s. The difference between 2M and 1G was about 0.05%, smaller than the variation between runs.
+
+I checked the repacked mapping in `/proc/PID/smaps`. Both 4K runs on each system had the `nh` flag and zero anonymous huge pages in that mapping. The 2M runs had the `hg` flag and at least 15,316,992 KiB of the 15,320,448 KiB mapping in `AnonHugePages`. In the guest both 1G runs used 15,728,640 KiB of `Private_Hugetlb` with `KernelPageSize` of 1,048,576 KiB. That rounded the 14,961.38 MiB buffer up to 15,360 MiB. The free 1 GiB page count went from 16 to 1 and returned to 16 after each process.
+
+```sh
+GGML_CPU_REPACK_PAGES=2M ./run-fastest.sh qwen4
+GGML_CPU_REPACK_PAGES=4K build/bin/llama-bench -m "$model" --offline -ngl 0 -t 32 -p 0 -n 48 -r 4 -o jsonl
+GGML_CPU_REPACK_PAGES=2M build/bin/llama-bench -m "$model" --offline -ngl 0 -t 32 -p 0 -n 48 -r 4 -o jsonl
+build/bin/test-tiled-mulmat --pages
+```
+
+### Validation on the EPYC and in KVM
+
+* For Qwen4 Q4_K_M I compared an unbound default allocation with automatic binding plus 4K or 2M. The model saw a 128-token prompt and 24 greedy steps using 32 workers. All 248,320 logits at every step matched byte for byte.
+* The affinity check ran routed, dense and routed graphs in sequence. It verified eight distinct CPUs in the allowed set, the restored caller mask and unpinned dense workers. On this host the eight selected CPUs were 0, 4, 8, 12, 16, 20, 24 and 28. Restricted CPU sets, second siblings only, fewer than eight physical cores, the opt-out and OpenMP overrides were checked separately. Both OpenMP and pthread builds passed.
+* The two-node guest passed the Q4_K and Q6_K placement and numerical checks for all four page policies. The 1G option fell back to THP for split weights. A separate single-node guest with three available 1 GiB pages passed the allocation and teardown test with the real pool. The host passed the same test with an empty pool.
+* All 80 CTest cases passed, as did the tiled matrix fuzz test, 57 targeted matrix cases, a portable CPU build, AddressSanitizer and UndefinedBehaviorSanitizer checks and the existing Rocq proofs. The proofs cover the existing kernel arithmetic. The runtime checks cover the new OS placement behavior.
+
+## Arch stock and LTS generation difference, 2026-12-19
+
+On the EPYC 7D12, the strongest explanation for the earlier KVM result is the frequency of local timer interrupts on the workers. The stock 7.3.8-arch1-1 image uses `CONFIG_HZ=1000` and full preemption. The 6.18.68-2-lts image uses `CONFIG_HZ=300` and voluntary preemption. Both support dynamic preemption, full tick suppression and transparent huge pages. The stock configuration also enables `CONFIG_SCHED_CACHE` and has different tmpfs and shared memory THP options. The kernel versions differ in other ways.
+
+I checked the active preemption mode in debugfs and compared the running guests' `/proc/config.gz`. The two images booted with the same CPU backend, KVM clock, CPU model and read-only Qwen2.5 1.5B Q4_K_M image copied to RAM. The first experiment used eight individually pinned vCPUs on two four-core virtual nodes. I ran each configuration twice in reverse order, with four samples per boot. Each number is the mean generation rate in tokens/s.
+
+| Guest | Active preemption | Generation tokens/s |
+| --- | --- | ---: |
+| Stock | Full (default) | 31.552 |
+| LTS | Voluntary (default) | 31.858 |
+| LTS | Full | 31.822 |
+| Stock | Lazy | 31.630 |
+| LTS | Lazy | 31.883 |
+
+Matching preemption left the gap in both comparisons. I next gave the guest a separate housekeeping CPU and one virtual node, so compare only within the next table. Worker vCPUs 1-8 ran on host CPUs 0-7, guest CPU 0 ran on host CPU 8 and QEMU management ran on CPU 9. Both kernels used `preempt=full rcu_nocbs=1-8 irqaffinity=0 kthread_cpus=0`. I varied only `nohz_full=1-8` within each kernel. Each combination ran on three interleaved boots with four samples each. I summed the changes in the worker columns of the `LOC` line in `/proc/interrupts` over each benchmark process.
+
+| Guest | Worker ticks | Local timer interrupts per boot during benchmark | Generation tokens/s, mean (sample SD) |
+| --- | --- | ---: | ---: |
+| Stock | Default | 65,048-65,470 | 31.899 (0.097) |
+| LTS | Default | 19,434-19,508 | 32.065 (0.052) |
+| Stock | Full tick suppression | 104-188 | 32.310 (0.039) |
+| LTS | Full tick suppression | 36-37 | 32.250 (0.033) |
+
+```sh
+# First experiment. Use the same binary and guest model for each boot.
+llama-bench -m /model.gguf --offline -ngl 0 -t 8 -C 0xff --cpu-strict 1 -p 0 -n 64 -r 4 -o jsonl
+# Second experiment. CPU 0 handles housekeeping.
+grep LOC /proc/interrupts
+llama-bench -m /model.gguf --offline -ngl 0 -t 8 -C 0x1fe --cpu-strict 1 -p 0 -n 64 -r 4 -o jsonl
+grep LOC /proc/interrupts
+```
+
+Suppressing worker ticks increased stock throughput by 1.29% and LTS throughput by 0.58%. The stock deficit of 0.52% disappeared. An interrupted worker can delay the rest of the team at graph barriers. Linux documents the [conditions for tick suppression](https://docs.kernel.org/timers/no_hz.html) and the [costs of CPU isolation](https://docs.kernel.org/admin-guide/cpu-isolation.html). A worker needs a CPU with no other runnable tasks for effective tick suppression.
+
+These results isolate a runtime effect in KVM. Interrupt delivery overhead can differ on bare metal, and this experiment did not rebuild the same kernel with two different HZ settings. Keep the current host kernel and boot settings unless the same benefit is demonstrated on the host's actual workload.
