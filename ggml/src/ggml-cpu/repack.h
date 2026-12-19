@@ -45,8 +45,7 @@ using block_q8_0x4 = block<8, 4>;
 using block_q8_0x8 = block<8, 8>;
 using block_q8_0x16 = block<8, 16>;
 
-#if defined(__AVX2__) && defined(__F16C__) && !defined(__AVX512F__)
-#define GGML_REPACK_Q4_0_GROUPED
+#if defined(GGML_REPACK_Q4_0_GROUPED)
 // Four adjacent blocks share a 64-byte scale header. Each 32-byte payload contains eight output lanes.
 struct block_q4_0x8x4 {
     ggml_half d[4][8];

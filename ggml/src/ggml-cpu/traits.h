@@ -8,6 +8,12 @@
 extern "C" {
 #endif
 
+#if defined(GGML_USE_CPU_REPACK) && defined(__AVX2__) && defined(__F16C__) && !defined(__AVX512F__)
+#define GGML_REPACK_Q4_0_GROUPED
+bool ggml_cpu_can_pair_q4_0(const struct ggml_tensor * a, const struct ggml_tensor * b);
+void ggml_cpu_compute_pair_q4_0(const struct ggml_compute_params * params, struct ggml_tensor * a, struct ggml_tensor * b);
+#endif
+
 // return true if op part of extra "accelerator"
 bool ggml_cpu_extra_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op);
 bool ggml_cpu_extra_work_size(int n_threads, const struct ggml_tensor * op, size_t * size);

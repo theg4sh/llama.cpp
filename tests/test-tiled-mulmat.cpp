@@ -2,6 +2,7 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 
+#include <initializer_list>
 #include <time.h>
 #include <math.h>
 #include <stdio.h>
@@ -392,6 +393,56 @@ struct bench_row {
     bool have_repack;
 };
 
+static void test_q4_0_pair(ggml_backend_t backend, int64_t rows, bool shared) {
+    auto buft = get_cpu_repack_buft();
+    if (!buft) {
+        return;
+    }
+    const int64_t width = rows == 4 ? 1152 : 384;
+    const int64_t k = 256;
+    ggml_context * ctx = ggml_init({ 1024*1024, nullptr, true });
+    ggml_tensor * w[] = { ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, k, width),
+                          ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, k, width) };
+    ggml_backend_buffer_t weights = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (weights && w[0]->extra && w[1]->extra) {
+        srand(0xBEEF);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
+        ggml_tensor * y = shared ? x : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
+        ggml_tensor * out[] = { ggml_mul_mat(ctx, w[0], x), ggml_mul_mat(ctx, w[1], y) };
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out[0]);
+        ggml_build_forward_expand(graph, out[1]);
+        ggml_backend_buffer_t data = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_tensor * inputs[] = { w[0], w[1], x, y };
+        for (int i = 0; i < (shared ? 3 : 4); ++i) {
+            ggml_tensor * tensor = inputs[i];
+            float * values = gen_rand_f32(ggml_nelements(tensor));
+            fill_tensor(tensor, values, tensor->ne[1], k, tensor->type);
+            free(values);
+        }
+        const size_t size = ggml_nbytes(out[0]);
+        char * expected = (char *) malloc(2 * size);
+        cpu_set_use_ref(backend, true);
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        for (int i = 0; i < 2; ++i) {
+            ggml_backend_tensor_get(out[i], expected + i * size, 0, size);
+            memset(out[i]->data, 0xff, size);
+        }
+        cpu_set_use_ref(backend, false);
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        for (int i = 0; i < 2; ++i) {
+            if (memcmp(out[i]->data, expected + i * size, size) != 0) {
+                fprintf(stderr, "Q4_0 pair mismatch rows=%lld shared=%d output=%d\n", (long long) rows, shared, i);
+                ++n_failed;
+            }
+        }
+        free(expected);
+        ggml_backend_buffer_free(data);
+    }
+    ggml_backend_buffer_free(weights);
+    ggml_free(ctx);
+}
+
 // MUL_MAT three-way bench: std (default optimized GEMM) vs repack (CPU_REPACK buffer) vs
 // tiled kernel. std is timed in-process with use_ref=true (bypasses the tiled gate); tiled
 // and repack with use_ref=false (repack's tiled gate declines on the buffer's extra). repack
@@ -690,6 +741,10 @@ int main(int argc, char ** argv) {
         return 1;
     }
     cpu_set_n_threads(backend, 8);
+    for (int64_t rows : { 1, 4, 5 }) {
+        test_q4_0_pair(backend, rows, true);
+        test_q4_0_pair(backend, rows, false);
+    }
     const ggml_type repack_types[] = {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K};
     const int64_t repack_batches[] = {1, 9, 64};
     for (ggml_type type : repack_types) {

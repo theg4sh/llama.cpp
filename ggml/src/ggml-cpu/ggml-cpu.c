@@ -3409,6 +3409,13 @@ static int ggml_cpu_find_fused_ops(
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
 
+#if defined(GGML_REPACK_Q4_0_GROUPED)
+    if (node->op == GGML_OP_MUL_MAT && !cplan->abort_callback && node_n + 1 < cgraph->n_nodes &&
+            ggml_cpu_can_pair_q4_0(node, cgraph->nodes[node_n + 1])) {
+        return 1;
+    }
+#endif
+
     if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion
         const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
@@ -3506,6 +3513,11 @@ static void ggml_cpu_compute_fused_ops(
     struct ggml_tensor * node = cgraph->nodes[node_n];
     struct ggml_tensor * dst = cgraph->nodes[node_n + n_fused];
     switch (node->op) {
+#if defined(GGML_REPACK_Q4_0_GROUPED)
+        case GGML_OP_MUL_MAT:
+            ggml_cpu_compute_pair_q4_0(params, node, dst);
+            break;
+#endif
         case GGML_OP_RMS_NORM:
             ggml_compute_forward_rms_norm_mul_fused(params, node, dst);
             break;
@@ -3624,8 +3636,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         t0 = ggml_cpu_bench_spin ? ggml_time_us() : 0;
 
-        // the tensor this iteration produces and how its rows are split; the fused
-        // kernels all write contiguous rows, so the barrier after them can be skipped
+        // A paired matrix product uses a shared work queue and needs a barrier before its consumers.
         const struct ggml_tensor * produced = node;
         enum ggml_row_split produced_split = ggml_row_split_of(node->op);
 
@@ -3635,7 +3646,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         if (n_fused > 0) {
             ggml_cpu_compute_fused_ops(cgraph, node_n, n_fused, &params);
             produced       = cgraph->nodes[node_n + n_fused];
-            produced_split = GGML_ROW_SPLIT_CONTIG;
+            produced_split = node->op == GGML_OP_MUL_MAT ? GGML_ROW_SPLIT_NONE : GGML_ROW_SPLIT_CONTIG;
             node_n += n_fused;
         } else {
             ggml_compute_forward(&params, node);
