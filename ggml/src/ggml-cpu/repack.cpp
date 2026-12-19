@@ -12,6 +12,7 @@
 #include "arch-fallback.h"
 
 #include <cmath>
+#include <type_traits>
 #include <cstring>
 #include <cassert>
 #include <cstdio>  // for GGML_ASSERT
@@ -4755,6 +4756,28 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
         // disable for NUMA
         const bool disable_chunking = ggml_is_numa();
+
+#if defined(GGML_REPACK_Q4_0_GROUPED)
+        if constexpr (NB_COLS == 8 && INTER_SIZE == 8 &&
+                      (std::is_same_v<BLOC_TYPE, block_q4_K> || std::is_same_v<BLOC_TYPE, block_q4_0x8x4>)) {
+            if (ne11 == 1 && ne12 == 1 && ne01 > 0 && ne01 <= INT32_MAX && ne00 <= INT32_MAX &&
+                    !params->use_ref && !disable_chunking) {
+                // One plane, one input row. Round the tile once and keep complete interleaved groups.
+                const int64_t chunks = 4LL * nth;
+                const int64_t rows = ne01 <= 8LL * nth ? 8 : GGML_PAD((ne01 + chunks - 1) / chunks, 16);
+                if (ith == 0) {
+                    ggml_threadpool_chunk_set(params->threadpool, nth);
+                }
+                ggml_barrier(params->threadpool);
+                for (int64_t first = ith * rows; first < ne01; first = rows * ggml_threadpool_chunk_add(params->threadpool, 1)) {
+                    gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                        ne00, (float *) dst->data + first, ne01, (const char *) src0->data + first * nb01,
+                        wdata, 1, MIN(rows, ne01 - first));
+                }
+                return;
+            }
+        }
+#endif
 
         // 4x chunks per thread
         const int64_t nr0 = ggml_nrows(op->src[0]);
