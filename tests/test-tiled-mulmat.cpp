@@ -4,7 +4,9 @@
 
 #if defined(__gnu_linux__) && defined(__x86_64__)
 #include "ggml-cpu.h"
+#include <errno.h>
 #include <sched.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -768,6 +770,28 @@ static void print_mmid_table(int64_t K, int64_t R, int64_t n_experts, int64_t k,
 }
 
 #if defined(__gnu_linux__) && defined(__x86_64__)
+static void test_repack_pages() {
+    auto buft = get_cpu_repack_buft();
+    GGML_ASSERT(buft);
+    for (const char * mode : { "4K", "2M", "1G" }) {
+        setenv("GGML_CPU_REPACK_PAGES", mode, 1);
+        for (size_t size : { (2ul << 20) + 77, (1ul << 30) + 8193 }) {
+            auto buffer = ggml_backend_buft_alloc_buffer(buft, size);
+            GGML_ASSERT(buffer && ggml_backend_buffer_get_size(buffer) == size);
+            auto * base = (unsigned char *) ggml_backend_buffer_get_base(buffer);
+            auto * last = base + (size - 1) / 4096 * 4096;
+            base[0] = 42;
+            base[size - 1] = 38;
+            unsigned char state = 0;
+            GGML_ASSERT(mincore(last, 4096, &state) == 0 && (state & 1));
+            GGML_ASSERT(base[0] == 42 && base[size - 1] == 38);
+            ggml_backend_buffer_free(buffer);
+            GGML_ASSERT(mincore(base, 4096, &state) == -1 && errno == ENOMEM);
+            GGML_ASSERT(mincore(last, 4096, &state) == -1 && errno == ENOMEM);
+        }
+    }
+}
+
 // Run with at least eight physical cores on one node.
 static void test_expert_affinity(ggml_backend_t backend) {
     constexpr int threads = 8;
@@ -815,6 +839,7 @@ int main(int argc, char ** argv) {
 #if defined(__gnu_linux__) && defined(__x86_64__)
     bool run_numa = false;
     bool run_affinity = false;
+    bool run_pages = false;
 #endif
     bool run_bench = false;
     bool run_fuzz = false;
@@ -828,6 +853,8 @@ int main(int argc, char ** argv) {
             run_numa = true;
         } else if (strcmp(argv[i], "--affinity") == 0) {
             run_affinity = true;
+        } else if (strcmp(argv[i], "--pages") == 0) {
+            run_pages = true;
 #endif
         } else {
             fprintf(stderr, "error: unknown argument: %s\n", argv[i]);
@@ -853,6 +880,11 @@ int main(int argc, char ** argv) {
     const int32_t repeated[] = { 7, -1, 2, 7 };
     const int32_t skipped[] = { -1, -1, -1, -1 };
 #if defined(__gnu_linux__) && defined(__x86_64__)
+    if (run_pages) {
+        test_repack_pages();
+        ggml_backend_free(backend);
+        return 0;
+    }
     if (run_affinity) {
         test_expert_affinity(backend);
         ggml_backend_free(backend);
