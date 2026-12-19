@@ -72,6 +72,18 @@ run_epyc_case normal -t 32
 run_epyc_case pinned -t 28 -C 0xfffffff0 --cpu-strict 1
 ```
 
+## Shared host tuning without a reboot
+
+Leave `GGML_CPU_MOE_AFFINITY` unset for everyday use. If a pinned worker loses substantial CPU time to another task, the backend releases automatic placement for five seconds and then retries. Explicit CPU masks and NUMA placement still take precedence.
+
+To check the effect during your normal workload, use the same setup block and repeat the following commands in reverse order with new labels. Compare the generation samples and check whether other jobs slow down. A continually busy host may benefit from `GGML_CPU_MOE_AFFINITY=0 ./run-fastest.sh qwen4`. The value `1` keeps eligible workers pinned even under contention.
+
+```bash
+run_epyc_case shared_auto -t 32
+GGML_CPU_MOE_AFFINITY=1 run_epyc_case shared_fixed -t 32
+GGML_CPU_MOE_AFFINITY=0 run_epyc_case shared_scheduler -t 32
+```
+
 ## Temporary kernel parameters
 
 This machine boots a unified kernel image through systemd-boot. `bootctl status` reported Secure Boot disabled at inspection. At the physical or BMC console, hold Space during startup, select the existing Arch entry and press `e`. Preserve the entire existing command line, including root and filesystem options. Append the parameters for just one test and press Enter. Verify `cat /proc/cmdline` after boot. An ordinary reboot clears the one-time edit.
