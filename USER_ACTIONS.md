@@ -9,6 +9,8 @@
 
 This host has a GIGABYTE MZ32-AR1-00, firmware R50, 32 physical cores, 64 logical CPUs and about 251 GiB usable RAM. On the original boot, CPU `i` and `i+32` share a core for `i=0..31`. Linux sees one memory node. Recheck CPU numbering and available RAM after each firmware change.
 
+The running `7.3.8-arch1-1` kernel has `CONFIG_HZ=1000` and enables `CONFIG_NO_HZ_FULL`, `CONFIG_RCU_NOCB_CPU`, `CONFIG_NUMA` and `CONFIG_HUGETLBFS`. All 64 logical CPUs advertise `pdpe1gb`. On this boot, `nohz_full` is empty and the 1 GiB pool contains zero pages. Check those runtime values after each change.
+
 On the normal boot with CPU revision `99094f0`, I measured the original Qwen4 Q4_K_M model with ten samples for automatic placement and five for pinned workers. The largest mapping used 15,431,680 kB of anonymous huge pages in each snapshot. The scheduler experiment still needs its own control boot with the housekeeping parameters below.
 
 | Placement | Prompt, 128 tokens (tokens/s) | Generation, 64 tokens (tokens/s) |
@@ -87,6 +89,8 @@ run_epyc_case pinned -t 28 -C 0xfffffff0 --cpu-strict 1
 ## Shared host tuning without a reboot
 
 Leave `GGML_CPU_MOE_AFFINITY` unset for everyday use. If a pinned worker loses substantial CPU time to another task, the backend releases automatic placement for five seconds and then retries. Explicit CPU masks and NUMA placement still take precedence.
+
+In the [32-worker contention test](RESEARCH_HISTORY.md#qwen4-with-32-workers-and-one-competing-task-2026-12-19), a competing task on CPU 0 reduced fixed binding to 9.45 tokens/s. Automatic placement sustained 16.96 tokens/s. With the competing task on CPU 32, the SMT sibling, both modes delivered about 17.23 tokens/s.
 
 To check the effect during your normal workload, use the same setup block and repeat the following commands in reverse order with new labels. Compare the generation samples and check whether other jobs slow down. A continually busy host may benefit from `GGML_CPU_MOE_AFFINITY=0 ./run-fastest.sh qwen4`. The value `1` keeps eligible workers pinned even under contention.
 

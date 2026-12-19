@@ -956,3 +956,20 @@ The release suite passed 80/80 tests. Targeted runs passed 15/15 MUL_MAT and 50/
 For single-token Qwen4 generation I also tested removing the input barrier from the Q6_K down projection. In a separate build each of the four workers on a slot read its own expert ID and converted the same 512 floats to a private 584-byte buffer. This replaced eight conversions per projection with 32. The experiment passed the 50 targeted MUL_MAT_ID cases and matched the original Qwen4 logits byte for byte after a 512-token prompt and 12 steps.
 
 With 32 threads, no prompt and 64 generated tokens, three samples in each of four processes gave 18.046, 18.038, 18.065 and 18.112 tokens/s in experimental, current, current and experimental order. The six-sample means and sample deviations were 18.051 (0.021) for the current backend and 18.079 (0.040) for the experimental build. The 0.15% difference was smaller than the variation between the two experimental runs. I kept the shared activation conversion in `99094f0`.
+
+## Qwen4 with 32 workers and one competing task, 2026-12-19
+
+I repeated the [eight-worker contention experiment](#sharing-cores-with-other-processes) on Qwen4 35B-A3B Q4_K_M with the production worker count. Linux allowed CPUs 0-63. The backend initially chose 0-31, one worker per physical core. The two competing placements share a physical core. CPU 0 competes directly with a pinned worker, while CPU 32 shares the core's resources.
+
+| Competing CPU | Fixed binding | Automatic binding | Linux scheduler |
+| --- | ---: | ---: | ---: |
+| 0 | 9.448 (0.049) | 16.959 (0.554) | 16.761 (0.092) |
+| 32 | 17.243 (0.020) | 17.228 (0.049) | 16.663 (0.154) |
+
+Entries are mean tokens/s and sample deviation for six 16-token samples each. Each condition ran in two fresh processes, with the second sweep in reverse order. On CPU 0 the automatic runs began with 32 single-CPU masks. Within 0.26 seconds of the first observation the workers returned to the scheduler and remained unpinned for the rest of each short run. On CPU 32 the automatic runs retained binding during computation. The first automatic CPU 0 run included a 15.864 tokens/s sample during the transition. These observations cover one CPU-bound competitor.
+
+To repeat, use the [host setup](USER_ACTIONS.md) and the command below. For fixed binding set `GGML_CPU_MOE_AFFINITY=1`, for automatic binding unset it, and for scheduler placement set it to `0`. Use fixed, automatic and scheduler order with the competitor on CPU 0, then scheduler, automatic and fixed on CPU 32. Repeat in reverse. The harness sampled thread affinity every 25 ms. When the benchmark first had 32 threads, it started `timeout 60 taskset -c "$cpu" yes >/dev/null` and stopped that process as soon as the benchmark exited.
+
+```bash
+build/bin/llama-bench --offline -m "$model" -ngl 0 -t 32 -p 0 -n 16 -r 3 -o jsonl
+```
