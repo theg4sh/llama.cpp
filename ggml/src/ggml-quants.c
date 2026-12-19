@@ -2798,7 +2798,8 @@ void dequantize_row_iq1_m(const block_iq1_m * GGML_RESTRICT x, float * GGML_REST
 
     for (int i = 0; i < nb; i++) {
 
-        const uint16_t * sc = (const uint16_t *)x[i].scales;
+        uint16_t sc[4];
+        memcpy(sc, x[i].scales, sizeof(sc));
         scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
         const float d = GGML_FP16_TO_FP32(scale.f16);
 
@@ -5821,7 +5822,8 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                 const block_iq1_m * q = (const block_iq1_m *) data;
                 for (size_t i = 0; i < nb; ++i) {
                     iq1m_scale_t scale;
-                    const uint16_t * sc = (const uint16_t *)q[i].scales;
+                    uint16_t sc[4];
+                    memcpy(sc, q[i].scales, sizeof(sc));
                     scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
                     if (!validate_fp16(scale.f16, i)) {
                         return false;

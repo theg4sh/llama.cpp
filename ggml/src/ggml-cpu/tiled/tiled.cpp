@@ -399,7 +399,8 @@ static void tiled_unpack_src0(const block_iq3_xxs * rows, int64_t row_stride, in
             uint64_t g[4];
             uint8_t signs4[4];
             for (int ib32 = 0; ib32 < QK_K / 32; ib32++) {
-                const uint32_t aux32 = *(const uint32_t *) (scales_and_signs + 4 * ib32);
+                uint32_t aux32;
+                memcpy(&aux32, scales_and_signs + 4 * ib32, sizeof(aux32));
                 tile->scales[s_off + ib32] = (int32_t) (2 * (aux32 >> 28) + 1);
                 for (int l = 0; l < 4; l++) {
                     // bytes 8*l .. 8*l+7: low entry e1 (4 values) then high entry e2 (4 values)
@@ -500,7 +501,8 @@ static void tiled_unpack_src0(const block_iq1_m * rows, int64_t row_stride, int 
             const int s_off = r * nb_stride + slab * NB;
             const block_iq1_m & x = rows[r * row_stride + slab];
 
-            const uint16_t * sc = (const uint16_t *) x.scales;
+            uint16_t sc[4];
+            memcpy(sc, x.scales, sizeof(sc));
             iq1m_scale_t scale;
             scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
             tile->d[d_off] = ggml_fp16_to_fp32(scale.f16) * 0.125f;

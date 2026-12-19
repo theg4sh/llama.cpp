@@ -777,6 +777,7 @@ int main(int argc, char ** argv) {
         }
     }
     // base case, smoke each quant type
+    test_matmul(backend, 8, 512, 64, GGML_TYPE_Q1_0);
     test_matmul(backend, 256, 512, 256, GGML_TYPE_Q6_K);
     test_matmul(backend, 256, 512, 256, GGML_TYPE_Q5_K);
     test_matmul(backend, 256, 512, 256, GGML_TYPE_Q4_K);

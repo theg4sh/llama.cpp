@@ -450,3 +450,55 @@ Proof.
 Qed.
 End Matmul.
 End SharedInput.
+
+Module PackedWords.
+(* x86 words are little endian. A byte copy does not require the source address to be word-aligned. *)
+Fixpoint load_le (mem : Z -> Z) (addr : Z) (n : nat) : Z :=
+  match n with
+  | O => 0
+  | S k => mem addr + 256 * load_le mem (addr + 1) k
+  end.
+
+Theorem copy_word (src dst : Z -> Z) base addr n :
+  (forall i, 0 <= i < Z.of_nat n -> dst (addr+i) = src (base+i)) ->
+  load_le dst addr n = load_le src base n.
+Proof.
+  revert base addr. induction n as [|n IH]; intros base addr H; [reflexivity|].
+  rewrite Nat2Z.inj_succ in H. cbn [load_le].
+  pose proof (H 0 ltac:(lia)) as B. rewrite !Z.add_0_r in B. rewrite B.
+  rewrite (IH (base+1) (addr+1)); [reflexivity|].
+  intros i I. rewrite <- !Z.add_assoc. apply H. lia.
+Qed.
+
+(* Loading four sign bytes recovers both unsigned halves even if bit 31 is set. *)
+Theorem signs (mem : Z -> Z) p :
+  (forall i, p <= i < p + 4 -> 0 <= mem i < 256) ->
+  let word := load_le mem p 4 in
+  0 <= word < 4294967296 /\
+  word mod 65536 = load_le mem p 2 /\ word / 65536 = load_le mem (p+2) 2.
+Proof.
+  intros B. pose proof (B p ltac:(lia)). pose proof (B (p+1) ltac:(lia)).
+  pose proof (B (p+2) ltac:(lia)). pose proof (B (p+3) ltac:(lia)).
+  cbn [load_le]. replace (p+1+1) with (p+2) by lia. replace (p+2+1) with (p+3) by lia.
+  split; [lia|]. split; symmetry.
+  - apply (Z.mod_unique _ _ (mem (p+2) + 256*mem (p+3))); lia.
+  - apply (Z.div_unique _ _ _ (mem p + 256*mem (p+1))); lia.
+Qed.
+
+(* IQ2_S and IQ3_S read two words per iteration from a 32-byte sign field. *)
+Theorem sign_index group pair :
+  0 <= group < 4 -> 0 <= pair < 2 ->
+  8*group + 4*pair = 2*(4*group + 2*pair) /\
+  0 <= 8*group + 4*pair /\ 8*group + 4*pair + 4 <= 32.
+Proof. lia. Qed.
+
+(* Field starts and exclusive ends for Q1_0, Q3_K, IQ1_S, IQ3_XXS, IQ1_M and the even-sign table. *)
+Theorem field_bounds i : 0 <= i ->
+  (i < 4 -> 2 + 4*i + 4 <= 18) /\
+  (i < 3 -> 96 + 4*i + 4 <= 108) /\
+  (i < 8 -> 2 + 4*i + 4 <= 34) /\
+  (i < 8 -> 66 + 4*i + 4 <= 98) /\
+  (i < 4 -> 48 + 2*i + 2 <= 56) /\
+  (i < 128 -> 8*i + 8 <= 1024).
+Proof. lia. Qed.
+End PackedWords.
