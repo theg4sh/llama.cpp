@@ -925,3 +925,28 @@ build/bin/llama-bench -m "$gem" --offline -ngl 0 -t 16 -p 0 -n 32 -r 3 -o jsonl
 The release build passed all 80 CTest cases, 15 targeted MUL_MAT and 46 targeted MUL_MAT_ID cases, and the tiled matrix fuzz test. The additional builds covered native AddressSanitizer and UndefinedBehaviorSanitizer, portable CPU without AVX, and pthread affinity without OpenMP. Rocq 9.3 compiled and checked `CpuKernels.v`, `ReasoningBudget.v` and `DecodeKernels.v` without additional axioms. The proofs cover the integer bounds and team partition, with implementation and floating-point behavior checked separately by the tests above.
 
 The host still had one memory node, an empty `nohz_full` worker list and no reserved 1 GiB pages. The [maintenance checklist](USER_ACTIONS.md) gives independent boot comparisons and rollback steps. The earlier guest results do not establish physical NUMA, tick suppression or 1 GiB page gains on the host.
+
+## Dividing MoE activation conversion across workers, 2026-12-19
+
+On the standard CPU path for MUL_MAT_ID, every worker used to visit every input row. For the Qwen4 Q6_K down projection, a row of 512 floats becomes two 292-byte Q8_K blocks. With 32 workers, only workers 15 and 31 had a nonempty range in any row. Eight input slots gave 16 calls on real data and 240 empty calls. Two workers wrote adjacent 292-byte ranges. Their boundary can share a cache line.
+
+The new loop distributes consecutive whole rows when there are at least as many rows as workers, or more rows than blocks per row. It otherwise keeps block partitioning. With eight slots, eight workers now convert one complete 584-byte row each. Adjacent rows can still share a line. With 512 prompt tokens, each worker gets 128 complete rows. The 74,752-byte output stride preserves 64-byte alignment for aligned base addresses. Input addressing observes the source slot and token strides. The packed CPU backend has its own conversion loop and was left untouched.
+
+In separate instrumented trials, computing the 20 Q6_K down operations and waiting at their barriers took 2.683 ms per generated token before the change. Skipping empty calls alone gave 2.686 ms. Assigning rows cyclically within each token gave 2.552 ms. Splitting all blocks within each token gave 2.537 ms. Those small trials motivated testing contiguous row ranges across the whole batch. They do not measure end-to-end throughput.
+
+I ran Qwen4 35B-A3B Q4_K_M on the EPYC 7D12 in four independent processes, old, new, new, old, with three samples each. I compared `c68dbea` with `99094f0`. The two builds used the same llama-bench executable and CPU backend build flags. I kept automatic affinity enabled.
+
+| Build | Prompt 512 process means | Generation 64 process means | Mean prompt tokens/s | Mean generation tokens/s |
+| --- | --- | --- | ---: | ---: |
+| Before | 121.926, 121.695 | 18.047, 18.015 | 121.811 | 18.031 |
+| After | 123.774, 123.415 | 18.023, 17.983 | 123.595 | 18.003 |
+
+```bash
+build/bin/llama-bench -m "$model" --offline -ngl 0 -t 32 -p 512 -n 64 -r 3 -o jsonl
+build/bin/llama-bench -m "$model" --offline -ngl 0 -t 32 -p 0 -n 128 -r 4 -o jsonl
+build/bin/test-backend-ops test -b CPU -o MUL_MAT_ID -p 'n_mats=13'
+```
+
+For the second benchmark I reversed the order and increased generation to 128 tokens. New, old, old and new processes averaged 18.097, 18.053, 18.054 and 18.105 tokens/s. Across eight samples per version the averages and sample deviations were 18.054 (0.011) before and 18.101 (0.007) after. Prompt processing improved by 1.46% in the 512-token comparison. The generation differences changed direction between tests, from -0.15% at 64 tokens to +0.26% at 128 tokens. These results do not establish a consistent generation gain.
+
+The release suite passed 80/80 tests. Targeted runs passed 15/15 MUL_MAT and 50/50 MUL_MAT_ID cases, including F32 and BF16 input with irregular strides, skipped slots and broadcasting. The tiled matrix fuzz test, sanitizer build, portable build and pthread affinity test passed. Rocq checked the new `activation_owner` theorem in `tests/DecodeKernels.v` for the slot and token index calculation and unique ownership of each block. On the original Qwen4, the logits after a 512-token prompt and 12 generation steps matched the previous backend byte for byte.
