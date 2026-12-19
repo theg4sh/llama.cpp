@@ -1524,7 +1524,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_BF16, 256, 64, 4096, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_BF16, 256, 64, 4096, {1, 1}, {1, 1}));
     // Single-vector ranges with idle workers, padded weights and a partial final chunk.
-    for (ggml_type ta : {GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+    for (ggml_type ta : {GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_BF16, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, 19, 1, 768, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1024));
         test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_BF16, 273, 1, 512, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, 16401, 1, 256, {1, 1}, {1, 1}));

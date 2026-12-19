@@ -1372,20 +1372,29 @@ static ggml_gemv_rows_t ggml_gemv_rows_avx2(enum ggml_type type) {
 // Dispatch once per range. A single input row needs no plane or broadcast indexing.
 static void ggml_compute_forward_gemv_rows(
         const struct ggml_compute_params * params, struct ggml_tensor * dst,
-        const void * input, ggml_gemv_rows_t gemv) {
+        bool converted, ggml_gemv_rows_t gemv) {
     const struct ggml_tensor * weights = dst->src[0];
+    const void * input = converted ? params->wdata : dst->src[1]->data;
     const int64_t rows = weights->ne[1];
     const size_t stride = weights->nb[1];
     const char * base = weights->data;
     float * out = dst->data;
 
     if (rows < 256LL * params->nth || ggml_is_numa()) {
+        // Graph inputs are ready. Converted rows and internal callers can still have pending writes.
+        if (converted || dst->op != GGML_OP_MUL_MAT) {
+            ggml_barrier(params->threadpool);
+        }
         const int64_t first = rows * params->ith / params->nth;
         const int64_t end = rows * (params->ith + 1) / params->nth;
         gemv(weights->ne[0], out + first, base + first * stride, stride, input, end - first);
         return;
     }
 
+    if (params->ith == 0) {
+        atomic_store_explicit(&params->threadpool->current_chunk, params->nth, memory_order_relaxed);
+    }
+    ggml_barrier(params->threadpool);
     for (int64_t first = 64LL * params->ith; first < rows;
          first = 64LL * atomic_fetch_add_explicit(&params->threadpool->current_chunk, 1, memory_order_relaxed)) {
         gemv(weights->ne[0], out + first, base + first * stride, stride, input, MIN(rows - first, 64));
@@ -1522,23 +1531,29 @@ UseGgmlGemm1:;
     #endif
     }
 
+#if defined(__AVX2__)
+    if (!params->use_ref && ne11 == 1 && ne12 == 1 && ne13 == 1 && ne00 <= INT32_MAX && ne01 <= INT32_MAX) {
+        ggml_gemv_rows_t gemv = ggml_gemv_rows_avx2(src0->type);
+#if !defined(__AVX512F__)
+        if (ne00 % 32 == 0) {
+            if (src0->type == GGML_TYPE_F32)  { gemv = ggml_gemv_f32_avx2;  }
+            if (src0->type == GGML_TYPE_BF16) { gemv = ggml_gemv_bf16_avx2; }
+        }
+#endif
+        if (gemv) {
+            ggml_compute_forward_gemv_rows(params, dst, src1->type != vec_dot_type, gemv);
+            ggml_compute_forward_mul_mat_scale(params, dst);
+            return;
+        }
+    }
+#endif
+
     if (ith == 0) {
         // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
         atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
     }
 
     ggml_barrier(params->threadpool);
-
-#if defined(__AVX2__)
-    if (!params->use_ref && ne11 == 1 && ne12 == 1 && ne13 == 1 && ne00 <= INT32_MAX && ne01 <= INT32_MAX) {
-        const ggml_gemv_rows_t gemv = ggml_gemv_rows_avx2(src0->type);
-        if (gemv) {
-            ggml_compute_forward_gemv_rows(params, dst, src1->type == vec_dot_type ? src1->data : params->wdata, gemv);
-            ggml_compute_forward_mul_mat_scale(params, dst);
-            return;
-        }
-    }
-#endif
 
 #if GGML_USE_LLAMAFILE
     if (!params->use_ref && src1->type != vec_dot_type) {
