@@ -998,11 +998,11 @@ The fastest and slowest of these five copies both had a 64-byte-aligned payload.
 
 ## EPYC hardware benchmark procedure
 
-The [administrator summary](USER_ACTIONS.md) lists the privileged changes. Use separate boots for the three experiments below and restore the normal configuration between them. The raw logs live on tmpfs and disappear on reboot.
+The [administrator summary](USER_ACTIONS.md) lists the privileged changes. The [bare-metal results](#epyc-bare-metal-results-2026-12-19) below use one combined boot. To isolate the effect of each boot setting, use separate boots for the three experiments below and restore the normal configuration between them. Raw logs on tmpfs disappear on reboot.
 
 This host has a GIGABYTE MZ32-AR1-00, firmware R50, 32 physical cores, 64 logical CPUs and about 251 GiB usable RAM. On the original boot, CPU `i` and `i+32` share a core for `i=0..31`. Linux sees one memory node. Recheck CPU numbering and available RAM after each firmware change.
 
-The running `7.3.8-arch1-1` kernel has `CONFIG_HZ=1000` and enables `CONFIG_NO_HZ_FULL`, `CONFIG_RCU_NOCB_CPU`, `CONFIG_NUMA` and `CONFIG_HUGETLBFS`. All 64 logical CPUs advertise `pdpe1gb`. On this boot, `nohz_full` is empty and the 1 GiB pool contains zero pages. Check those runtime values after each change.
+The `7.3.8-arch1-1` kernel has `CONFIG_HZ=1000` and enables `CONFIG_NO_HZ_FULL`, `CONFIG_RCU_NOCB_CPU`, `CONFIG_NUMA` and `CONFIG_HUGETLBFS`. All 64 logical CPUs advertise `pdpe1gb`. On the original boot, `nohz_full` was empty and the 1 GiB pool contained zero pages. Check those runtime values after each change.
 
 On the normal boot with CPU revision `99094f0`, I measured the original Qwen4 Q4_K_M model with ten samples for automatic placement and five for pinned workers. The largest mapping used 15,431,680 kB of anonymous huge pages in each snapshot. The scheduler experiment still needs its own control boot with the housekeeping parameters below.
 
@@ -1041,6 +1041,7 @@ echo "$out"
     stat -L "$model"
     uname -r
     cat /proc/cmdline /sys/devices/system/cpu/nohz_full
+    cat /proc/sys/kernel/numa_balancing
     cat /sys/kernel/mm/transparent_hugepage/{enabled,defrag}
     cat /sys/kernel/mm/hugepages/hugepages-1048576kB/{nr,free}_hugepages
     lscpu -e=CPU,CORE,NODE,ONLINE
@@ -1052,7 +1053,7 @@ run_epyc_case() {
     local label=$1 pid rc
     shift
     grep 'LOC:' /proc/interrupts >"$out/$label.before"
-    build/bin/llama-bench -m "$model" --offline -ngl 0 -p 128 -n 64 -r 5 -o jsonl "$@" >"$out/$label.jsonl" 2>"$out/$label.log" &
+    build/bin/llama-bench -m "$model" --offline -ngl 0 -p 128 -n 64 -r 5 -o jsonl --verbose "$@" >"$out/$label.jsonl" 2>"$out/$label.log" &
     pid=$!
     while [[ -r /proc/$pid/status ]]; do
         if grep -Eq '^Threads:[[:space:]]+(28|32)$' "/proc/$pid/status"; then
@@ -1081,7 +1082,7 @@ run_epyc_case pinned -t 28 -C 0xfffffff0 --cpu-strict 1
 
 ### Shared host tuning without a reboot
 
-Leave `GGML_CPU_MOE_AFFINITY` unset for everyday use. If a pinned worker loses substantial CPU time to another task, the backend releases automatic placement for five seconds and then retries. Explicit CPU masks and NUMA placement still take precedence.
+Leave `GGML_CPU_MOE_AFFINITY` unset for everyday use. On a single memory node, if a pinned worker loses substantial CPU time to another task, the backend releases automatic placement for five seconds and then retries. Explicit CPU masks and NUMA placement still take precedence.
 
 In the [32-worker contention test](#qwen4-with-32-workers-and-one-competing-task-2026-12-19), a competing task on CPU 0 reduced fixed binding to 9.45 tokens/s. Automatic placement sustained 16.96 tokens/s. With the competing task on CPU 32, the SMT sibling, both modes delivered about 17.23 tokens/s.
 
@@ -1119,7 +1120,7 @@ The counter includes model loading and both benchmark phases. An empty counter f
 
 ### Test 2. Split the experts across physical NUMA nodes
 
-1. Boot normally. Photograph the current firmware memory settings. Look for **NUMA nodes per socket** under Memory Addressing. Select **NPS2** only if the installed firmware offers it. Keep interleaving on Auto and L3-as-NUMA off. Availability on this OEM CPU is uncertain. See the [MZ32-AR1 manual](https://download.gigabyte.com/FileList/Manual/server_manual_MZ32-AR1_3001.pdf#page=73) and [AMD memory topology](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/specifications/56338-socket-sp3-platform-numa-topology-family-17h-models-30h-3fh.pdf#page=7).
+1. Boot normally. Photograph the current firmware memory settings. Look for **NUMA nodes per socket** under Memory Addressing. Select **NPS2** only if the installed firmware offers it. Keep interleaving on Auto and L3-as-NUMA off. See the [MZ32-AR1 manual](https://download.gigabyte.com/FileList/Manual/server_manual_MZ32-AR1_3001.pdf#page=73) and [AMD memory topology](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/specifications/56338-socket-sp3-platform-numa-topology-family-17h-models-30h-3fh.pdf#page=7).
 2. After reboot, run the setup block. Check `numactl --hardware` and `cat /sys/devices/system/node/has_memory`. Expect two physical nodes 0 and 1, each with CPUs, substantial local RAM and a higher remote distance. Stop if that topology is unavailable. Linux emulation or L3-only partitions cannot demonstrate physical locality.
 3. Run the checks below. Both cases use the same NUMA policy. Confirm the split log reports eligible Q4_K and Q6_K rows. Check the bound weight ranges for pages assigned to the other node. The Qwen4 split needs about 9,300 MiB of private expert rows per node plus the remaining model and working memory.
 4. Restore the photographed firmware settings after the experiment. Recheck the node count. Only retain NPS2 if it improves the intended workload.
@@ -1129,7 +1130,7 @@ build/bin/test-tiled-mulmat --numa
 run_epyc_case ordinary -t 32 --numa distribute
 GGML_CPU_NUMA_EXPERTS=1 run_epyc_case split -t 32 --numa distribute
 grep 'split eligible' "$out/split.log"
-grep 'bind:' "$out/split.numa" | head
+grep -E ' bind(=static)?:[01] ' "$out/split.numa" | head
 GGML_CPU_NUMA_EXPERTS=1 run_epyc_case split2 -t 32 --numa distribute
 run_epyc_case ordinary2 -t 32 --numa distribute
 ```
@@ -1176,3 +1177,120 @@ for path in sorted(Path(sys.argv[1]).glob("*.jsonl")):
         print(path.stem, phase, case["n_threads"], "threads", round(statistics.mean(values), 3), "tokens/s", values)
 PYTHON
 ```
+
+## EPYC bare-metal results, 2026-12-19
+
+This boot of the EPYC 7D12 exposed two memory nodes, CPUs 0-15 and 32-47 with 128,780 MiB on node 0 and CPUs 16-31 and 48-63 with 128,996 MiB on node 1. The local and remote distances were 10 and 12. Linux reported `nohz_full=4-31`, eight reserved 1 GiB pages per node, THP set to `always`, automatic NUMA balancing enabled and the `schedutil` governor. The [kernel arguments](USER_ACTIONS.md) were already in both `/etc/kernel/cmdline` and `/proc/cmdline`. No privileged changes were made during these measurements.
+
+The CPU backend and benchmark binaries were unchanged from the [single-node reference](#epyc-hardware-benchmark-procedure). The benchmark reports its earlier build stamp `c68dbea`. The library includes the CPU changes through `99094f0`. The SHA256 digests were `60097f4c4dd87e01366b46c571d79195d18c4b77be90644122981706624038a7` for `llama-bench` and `45452adbe7da57a8ce8dcba2d084789dc0bdd79821ab3570048420f40afb249c` for `libggml-cpu.so.1`.
+
+I used the original Qwen4 35B-A3B Q4_K_M and the [benchmark setup](#set-up-the-same-benchmark-after-each-boot). The first 32-worker run after boot gave 79.94 prompt and 11.97 generation tokens/s. Later comparisons used a warm file cache. Each table reports mean tokens/s with sample standard deviation in parentheses. Each condition ran twice in fresh processes, five samples per process, in table order then reverse order. The ten samples share two model loads. Times exclude startup. The observer ran on CPU 35 and sampled the benchmark about twice a second. Each benchmark started with CPUs 0-63 available.
+
+```bash
+bench=(build/bin/llama-bench -m "$model" --offline -ngl 0 -p 128 -n 64 -r 5 -o jsonl)
+interleave=(numactl --interleave=0,1)
+```
+
+### Scheduler ticks on physical cores
+
+Both cases pinned 28 workers to CPUs 4-31. I used the same boot, the same page placement policy and the same Python wrapper. An armed process CPU timer keeps [adaptive ticks](https://docs.kernel.org/timers/no_hz.html) from stopping. The [profiling timer](https://man7.org/linux/man-pages/man2/setitimer.2.html) survives exec and the 86,400 CPU-second deadline far exceeds each run. Setting it to zero disables the timer.
+
+| Timer | Prompt 128 | Generation 64 | Local timer interrupts per worker per second, runs 1 and 2 |
+| --- | ---: | ---: | ---: |
+| Armed | 106.71 (0.52) | 15.076 (0.034) | 1000.01, 1000.03 |
+| Disabled | 107.79 (0.63) | 15.163 (0.039) | 0.10, 0.42 |
+
+I measured the change in `LOC` counters in `/proc/interrupts` during generation, dropping the first two samples after the prompt result and the last sample. All sampled generation workers had distinct single-CPU masks. The counters include other local timers. Tick suppression was active and generation improved by 0.58% in this comparison. The armed timer adds accounting work. A separate boot without `nohz_full` would be needed to isolate that boot argument.
+
+```bash
+for seconds in 86400 0 0 86400; do
+    "${interleave[@]}" python3 -c 'import os, signal, sys
+signal.setitimer(signal.ITIMER_PROF, int(sys.argv[1]))
+os.execv(sys.argv[2], sys.argv[2:])' "$seconds" "${bench[@]}" -t 28 -C 0xfffffff0 --cpu-strict 1 --load-mode none
+done
+```
+
+### 1 GiB pages on physical memory
+
+Both cases pinned workers to CPUs 0-31 and interleaved allocations across nodes. Expert splitting was off. The split path uses finer policy boundaries and falls back to THP if asked for 1 GiB pages.
+
+| Repacked weight pages | Prompt 128 | Generation 64 |
+| --- | ---: | ---: |
+| Transparent huge pages | 115.22 (3.89) | 16.051 (0.025) |
+| 1 GiB HugeTLB | 112.43 (3.99) | 13.974 (0.025) |
+
+Both HugeTLB runs showed `KernelPageSize` of 1,048,576 kB and `Private_Hugetlb` of 15,728,640 kB. Eight pages were on node 0 and seven on node 1. The pool fell from 16 to one free page and returned to 16 after each process. The THP runs showed more than 15,460,000 kB of anonymous huge pages and no private HugeTLB pages. The 1 GiB runs generated 12.9% fewer tokens per second. Interleaving at different page sizes also changes which weights share a node. These measurements do not identify a TLB effect in isolation.
+
+```bash
+for size in 2M 1G 1G 2M; do
+    GGML_CPU_REPACK_PAGES=$size "${interleave[@]}" "${bench[@]}" -t 32 -C 0xffffffff --cpu-strict 1
+done
+```
+
+### Physical NUMA expert placement
+
+With ordinary file mapping and `--numa distribute`, the first comparison included both weight placement and CPU pinning. The unsplit workers each had 32 logical CPUs available on one node. The split workers each ran on a single physical core. The first file mappings were concentrated on node 1. This comparison alone overstates what can be attributed to local expert reads.
+
+| Placement, automatic loading | Prompt 128 | Generation 64 |
+| --- | ---: | ---: |
+| Distribute | 88.43 (1.67) | 13.180 (0.383) |
+| Distribute with split experts | 111.93 (4.46) | 15.871 (0.407) |
+
+For a closer comparison I loaded into private memory with `--load-mode none` and interleaved allocations across nodes. All three used one worker per physical core. The OpenMP control matched the split worker order without changing expert storage. The observed CPU numbers during generation matched the specified order in every sample. One snapshot caught the split main thread with its wider mask restored between calls.
+
+| Placement, interleaved private allocations | Prompt 128 | Generation 64 |
+| --- | ---: | ---: |
+| Unsplit, CPUs 0-31 in order | 117.95 (0.81) | 15.424 (0.029) |
+| Unsplit, CPUs 0,16,1,17 through 15,31 | 113.59 (0.69) | 14.840 (0.062) |
+| Split, CPUs 0,16,1,17 through 15,31 | 116.47 (1.02) | 17.388 (0.026) |
+
+The split path generated 17.2% more tokens/s than the control with the same worker order and 12.7% more than the faster unsplit control. The NUMA path also changes work partitioning. The result measures that whole path. Using the [active matrix estimate](#qwen4-bandwidth-correction) gives 47.5 GB/s of logical weights at 17.388 tokens/s. I did not measure DRAM traffic.
+
+Each split process above showed 120 bound regions per node in both snapshots of `/proc/PID/numa_maps`. I multiplied the resident counts for each node by the mapping's `kernelpagesize_kB`. Each node had 9,300 MiB of bound expert weights and zero resident bytes on the opposite node within those ranges. The split backend increased the repacked buffer from 14,961 to 19,161 MiB. Other tensors and the file cache can still be remote.
+
+```bash
+"${bench[@]}" -t 32 --numa distribute
+GGML_CPU_NUMA_EXPERTS=1 "${bench[@]}" -t 32 --numa distribute
+
+places=$(python3 -c 'print(",".join("{%d}" % c for i in range(16) for c in (i, i+16)))')
+private=("${interleave[@]}" "${bench[@]}" -t 32 --load-mode none)
+"${private[@]}" -C 0xffffffff --cpu-strict 1
+OMP_NUM_THREADS=32 OMP_PLACES="$places" OMP_PROC_BIND=close "${private[@]}"
+GGML_CPU_NUMA_EXPERTS=1 "${private[@]}" --numa distribute
+```
+
+### Output checks
+
+Both `build/bin/test-tiled-mulmat --numa` and `--pages` passed. The 48 NUMA cases covered Q4_K and Q6_K with one, three and eight workers, batch sizes one and nine and four routing patterns. The largest absolute error was 0.00004578. The small allocation in the page test exercised the THP fallback.
+
+I also checked all 248,320 float logits after each of 24 greedy steps using the C API, a 128-token prompt, 32 CPU threads, 512 context slots, 128 batch and microbatch slots and an F16 KV cache. The input string was `<|im_start|>user\nWhy does keeping data near an AMD CPU help inference? Please give two examples.<|im_end|>\n<|im_start|>assistant\n` with actual newlines. I tokenized it with special tokens enabled, repeated the token sequence and truncated to 128 tokens. Each check used a fresh process under `numactl --interleave=0,1`.
+
+- Original Qwen4 with and without splitting in private memory and with 2M and 1G page requests under automatic loading produced byte-identical logits and token IDs. The SHA256 of each 23,838,720-byte logit stream was `a908d26ba161c2ce487e5ac983581697f505b9286beb2c544233fb6b5d50d4b1`.
+
+### Choosing a Qwen4 command on the two-node host
+
+I repeated the launcher placement settings with the same benchmark. The first pair compared the 32-worker default to the launcher's opt-in split. The second pair changed the loading policy for split experts. Each pair ran in both orders. The last row repeats the private, interleaved result from the earlier three-way comparison.
+
+| Workers and loading | Process memory policy | Prompt 128 | Generation 64 |
+| --- | --- | ---: | ---: |
+| Default, auto | Default | 89.742 (2.278) | 13.034 (0.174) |
+| Split, auto | Default | 110.567 (4.675) | 16.106 (0.129) |
+| Split, none | Default | 112.278 (1.922) | 14.593 (1.010) |
+| Split, auto | Interleave | 114.412 (3.930) | 17.099 (0.034) |
+| Split, none | Interleave | 116.475 (1.022) | 17.388 (0.026) |
+
+With default loading and memory policy the opt-in split improved generation by 23.6%. The fastest measured combination used both interleaving and private loading. The previous single-node boot reached 18.06 tokens/s. Several boot settings changed together, so these runs cannot isolate the effect of NPS2. I kept the two-node configuration opt-in. The measurements cover CPU inference for this Qwen4 file and exclude speculative decoding, model load time and server overhead.
+
+The additional cases use the same `bench` and `interleave` arrays. Reverse the order within each pair for the second pass.
+
+```bash
+"${bench[@]}" -t 32
+GGML_CPU_NUMA_EXPERTS=1 "${bench[@]}" -t 32 --numa distribute
+
+GGML_CPU_NUMA_EXPERTS=1 "${bench[@]}" -t 32 --numa distribute --load-mode none
+GGML_CPU_NUMA_EXPERTS=1 "${interleave[@]}" "${bench[@]}" -t 32 --numa distribute
+```
+
+For the current two-node host, the corresponding server command is `GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=0,1 ./run-fastest.sh qwen4 --load-mode none`. The launcher adds `--numa distribute`. Its dry run now includes `GGML_CPU_NUMA_EXPERTS`. When copying the output, keep the external `numactl` prefix before the executable.
+
+A single-turn CLI check with the same placement and `qwen4 cli --load-mode none -st --temp 0 -n 16` logged the Q4_K and Q6_K split and the 19,161 MiB buffer. It exited successfully at the token limit. The backend warned that Linux automatic NUMA balancing was enabled. I left this system-wide setting unchanged.
