@@ -345,6 +345,14 @@ Example deepseek_projection : forall r, 0 <= r < 32 ->
 Proof.
   intros r R. pose proof (balance 8 r 16 32 R ltac:(lia)). change (Z.of_nat 8) with 8 in H. change (8*2304/32) with 576. lia.
 Qed.
+
+Example deepseek_decode : forall r, 0 <= r < 16 ->
+  (8*9 + extras 8 r 0 16)*16 = 8*2304/16 /\
+  (8*20 + extras 8 r 0 16)*16 = 8*5120/16.
+Proof.
+  intros r R. pose proof (balance 8 r 0 16 R ltac:(lia)).
+  change (8*2304/16) with 1152. change (8*5120/16) with 2560. lia.
+Qed.
 End Rotation.
 
 Module Q2Rows.

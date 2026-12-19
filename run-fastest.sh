@@ -64,7 +64,7 @@ case ${1:-} in
         port=18282
         ;;
     deepseek)
-        # Provisional. The full model exceeds RAM on this host.
+        threads=16
         model=$(snapshot "$hub/models--ggml-org--DeepSeek-V4.1-Flash-1214-GGUF" DeepSeek-V4.1-Flash-1214-Q2_K_S-00001-of-00006.gguf)
         shards=6
         lookup=false
