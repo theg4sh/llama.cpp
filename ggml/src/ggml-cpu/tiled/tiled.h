@@ -8,6 +8,7 @@ extern "C" {
 #endif
 
 // Amount of wdata to reserve for tiled workspaces
+size_t ggml_tiled_ws_size(void);
 size_t ggml_tiled_wdata_size(int n_tasks, struct ggml_tensor * dst);
 
 bool ggml_tiled_matmul_forced(void);

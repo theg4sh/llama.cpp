@@ -369,3 +369,68 @@ Theorem q6_correction sum a b s t :
 Proof. nia. Qed.
 
 End IntegerLanes.
+
+Module ExpertLayout.
+
+(* One descriptor per observed expert projection shape. *)
+Inductive shape := QwenGateUp | QwenDown4 | QwenDown6 | GLMGateUp | GLMDown.
+Definition rows s := match s with
+| QwenGateUp => 512 | GLMDown => 4096 | _ => 2048 end.
+Definition inputs s := match s with
+| QwenDown4 | QwenDown6 => 512 | GLMGateUp => 4096 | _ => 2048 end.
+Definition bytes s := (inputs s / 256) * match s with QwenDown6 => 210 | _ => 144 end.
+Definition half s := rows s / 2.
+Definition pages s := match s with
+| QwenDown6 => 105 | GLMGateUp | GLMDown => 576 | _ => 72 end.
+
+Theorem layout s :
+  rows s = 2*half s /\ half s mod 16 = 0 /\
+  half s * bytes s = 4096 * pages s /\ pages s > 0.
+Proof. destruct s; vm_compute; repeat split; reflexivity. Qed.
+
+Theorem independent_halves s r : 0 <= r < rows s ->
+  exists! side, 0 <= side < 2 /\ side*half s <= r < (side+1)*half s.
+Proof.
+  intros R. pose proof (proj1 (layout s)) as H.
+  destruct (Z_lt_ge_dec r (half s)).
+  - exists 0. split; [lia|intros x [X Y]; nia].
+  - exists 1. split; [lia|intros x [X Y]; nia].
+Qed.
+
+(* The two arenas use disjoint page-aligned intervals. *)
+Theorem pages_disjoint s e f base :
+  0 <= e < f -> base mod 4096 = 0 ->
+  (base+e*half s*bytes s) mod 4096 = 0 /\
+  base + (e+1)*half s*bytes s <= base + f*half s*bytes s.
+Proof.
+  intros E B. destruct (layout s) as [_ [_ [S P]]].
+  rewrite <- !Z.mul_assoc. rewrite S. split.
+  - rewrite Z.add_mod by lia. rewrite B.
+    replace (e*(4096*pages s)) with ((e*pages s)*4096) by ring.
+    rewrite Z.mod_mul by lia. reflexivity.
+  - nia.
+Qed.
+
+(* For two or more workers, each local rank maps to one global worker. *)
+Theorem local_rank workers side rank :
+  2 <= workers -> 0 <= side < 2 ->
+  (0 <= rank < (workers + 1 - side) / 2 <-> 0 <= 2 * rank + side < workers).
+Proof.
+  intros W S.
+  pose proof (Z.div_mod (workers + 1 - side) 2 ltac:(lia)).
+  pose proof (Z.mod_pos_bound (workers + 1 - side) 2 ltac:(lia)).
+  lia.
+Qed.
+
+Theorem half_index experts side expert :
+  0 < experts -> 0 <= side < 2 -> 0 <= expert < experts ->
+  let index := side * experts + expert in
+  0 <= index < 2 * experts /\ index / experts = side /\ index mod experts = expert.
+Proof.
+  intros N S E index. unfold index.
+  split; [nia|]. split.
+  - symmetry. apply Z.div_unique with (r := expert); [left; lia|ring].
+  - symmetry. apply Z.mod_unique with (q := side); [left; lia|ring].
+Qed.
+
+End ExpertLayout.

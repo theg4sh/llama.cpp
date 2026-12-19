@@ -555,7 +555,7 @@ struct ggml_mmid_range {
 };
 
 // For a single token, store (slot, expert) for each active slot. Publish it with the converted inputs.
-static inline struct ggml_mmid_schedule ggml_mmid_prepare(const struct ggml_compute_params * params,
+static inline void ggml_mmid_prepare(const struct ggml_compute_params * params,
         struct ggml_tensor * dst, struct mmid_row_mapping * active, int64_t * count, struct ggml_tensor * pair) {
     if (params->ith == 0) {
         const struct ggml_tensor * ids = dst->src[2];
@@ -577,9 +577,12 @@ static inline struct ggml_mmid_schedule ggml_mmid_prepare(const struct ggml_comp
         }
     }
 
-    const int64_t groups = dst->ne[0] / 16;
-    struct ggml_mmid_schedule schedule = { groups / params->nth, groups % params->nth, params->ith, params->nth };
     ggml_barrier(params->threadpool);
+}
+
+static inline struct ggml_mmid_schedule ggml_mmid_schedule_init(int64_t rows, int ith, int nth) {
+    const int64_t groups = rows / 16;
+    struct ggml_mmid_schedule schedule = { groups / nth, groups % nth, ith, nth };
     return schedule;
 }
 

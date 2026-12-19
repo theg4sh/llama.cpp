@@ -567,6 +567,7 @@ struct ggml_numa_node {
 
 struct ggml_numa_nodes {
     enum ggml_numa_strategy numa_strategy;
+    bool split_experts;
     struct ggml_numa_node nodes[GGML_NUMA_MAX_NODES];
     uint32_t n_nodes;
     uint32_t total_cpus; // hardware threads on system
@@ -668,6 +669,23 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
 
     g_state.numa.cpuset = ggml_get_numa_affinity();
 
+#if defined(GGML_REPACK_NUMA_EXPERTS)
+    const char * opt = getenv("GGML_CPU_NUMA_EXPERTS");
+    const bool split = opt && strcmp(opt, "1") == 0 && numa_flag == GGML_NUMA_STRATEGY_DISTRIBUTE;
+    if (split) {
+        FILE * f = fopen("/sys/devices/system/node/online", "r");
+        char online[32];
+        const bool two_nodes = f && fgets(online, sizeof(online), f) && strcmp(online, "0-1\n") == 0;
+        if (f) {
+            fclose(f);
+        }
+        if (!two_nodes || !ggml_cpu_numa_probe()) {
+            GGML_LOG_WARN("CPU_REPACK: need two usable memory nodes and permission to bind and query pages, keeping default placement\n");
+            return;
+        }
+    }
+#endif
+
     // enumerate nodes
     while (g_state.numa.n_nodes < GGML_NUMA_MAX_NODES) {
         rv = snprintf(path, sizeof(path), "/sys/devices/system/node/node%u", g_state.numa.n_nodes);
@@ -711,6 +729,11 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
         GGML_PRINT_DEBUG("CPUs on node %u:", n);
         node->n_cpus = 0;
         for (uint32_t c = 0; c < g_state.numa.total_cpus; ++c) {
+#if defined(GGML_REPACK_NUMA_EXPERTS)
+            if (split && !CPU_ISSET(c, &g_state.numa.cpuset)) {
+                continue;
+            }
+#endif
             rv = snprintf(path, sizeof(path), "/sys/devices/system/node/node%u/cpu%u", n, c);
             GGML_ASSERT(rv > 0 && (unsigned)rv < sizeof(path));
             if (stat(path, &st) == 0) {
@@ -720,6 +743,18 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
         }
         GGML_PRINT_DEBUG("\n");
     }
+
+#if defined(GGML_REPACK_NUMA_EXPERTS)
+    if (split) {
+        if (g_state.numa.n_nodes != 2 || !g_state.numa.nodes[0].n_cpus || !g_state.numa.nodes[1].n_cpus) {
+            GGML_LOG_WARN("CPU_REPACK: need allowed CPUs on both nodes, keeping default placement\n");
+            g_state.numa.n_nodes = 0;
+            return;
+        }
+        g_state.numa.split_experts = true;
+        GGML_LOG_INFO("CPU_REPACK: split eligible Q4_K and Q6_K expert rows across NUMA nodes 0 and 1\n");
+    }
+#endif
 
     if (ggml_is_numa()) {
         FILE *fptr = fopen("/proc/sys/kernel/numa_balancing", "r");
@@ -740,6 +775,12 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
 bool ggml_is_numa(void) {
     return g_state.numa.n_nodes > 1;
 }
+
+#if defined(GGML_REPACK_NUMA_EXPERTS)
+bool ggml_cpu_numa_experts(void) {
+    return g_state.numa.split_experts;
+}
+#endif
 
 #if defined(__ARM_ARCH)
 #if defined(__aarch64__) && defined(__ARM_FEATURE_SVE)
@@ -1895,7 +1936,8 @@ static void ggml_compute_forward_mul_mat_id(
         const char * inputs = src1->type == vec_dot_type ? src1->data : params->wdata;
         const size_t stride = src1->type == vec_dot_type ? nb11 : ggml_row_size(vec_dot_type, ne10);
         const ggml_vec_dot_t vec_dot = type_traits_cpu[type].vec_dot;
-        struct ggml_mmid_schedule schedule = ggml_mmid_prepare(params, dst, matrix_rows, matrix_row_counts, NULL);
+        ggml_mmid_prepare(params, dst, matrix_rows, matrix_row_counts, NULL);
+        struct ggml_mmid_schedule schedule = ggml_mmid_schedule_init(dst->ne[0], params->ith, params->nth);
         for (int64_t i = 0; i < matrix_row_counts[0]; ++i) {
             const struct ggml_mmid_range range = ggml_mmid_next(&schedule);
             const int32_t slot = matrix_rows[i].i1;
@@ -2491,6 +2533,17 @@ static void set_numa_thread_affinity(int thread_n) {
 
     struct ggml_numa_node * node = &g_state.numa.nodes[node_num];
 
+    if (g_state.numa.split_experts) {
+        cpu_set_t cpu;
+        CPU_ZERO(&cpu);
+        CPU_SET(node->cpus[(thread_n / 2) % node->n_cpus], &cpu);
+        rv = pthread_setaffinity_np(pthread_self(), sizeof(cpu), &cpu);
+        if (rv) {
+            GGML_LOG_WARN("CPU_REPACK: worker affinity failed: %s\n", strerror(rv));
+        }
+        return;
+    }
+
     cpu_set_t * cpus = CPU_ALLOC(g_state.numa.total_cpus);
     CPU_ZERO_S(setsize, cpus);
     for (size_t i = 0; i < node->n_cpus; ++i) {
@@ -2507,6 +2560,14 @@ static void set_numa_thread_affinity(int thread_n) {
 
 static void clear_numa_thread_affinity(void) {
     if (!ggml_is_numa()) {
+        return;
+    }
+
+    if (g_state.numa.split_experts) {
+        int rv = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &g_state.numa.cpuset);
+        if (rv) {
+            GGML_LOG_WARN("CPU_REPACK: restoring affinity failed: %s\n", strerror(rv));
+        }
         return;
     }
 

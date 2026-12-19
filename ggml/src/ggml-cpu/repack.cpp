@@ -9,8 +9,18 @@
 #include "simd-mappings.h"
 #include "traits.h"
 
+#if defined(GGML_REPACK_NUMA_EXPERTS)
+#include "tiled/tiled.h"
+
+#include <linux/mempolicy.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 #include "arch-fallback.h"
 
+#include <algorithm>
 #include <cmath>
 #include <type_traits>
 #include <cstring>
@@ -25,6 +35,35 @@
 #endif
 
 #define UNUSED GGML_UNUSED
+
+#if defined(GGML_REPACK_NUMA_EXPERTS)
+static constexpr size_t numa_page_size = 4096;
+
+static bool bind_expert_rows(void * base, size_t size, int node) {
+    const unsigned long mask = 1UL << node;
+    return syscall(SYS_mbind, base, size, MPOL_BIND | MPOL_F_STATIC_NODES, &mask, 8 * sizeof(mask), 0) == 0;
+}
+
+bool ggml_cpu_numa_probe(void) {
+    if (sysconf(_SC_PAGESIZE) != numa_page_size) {
+        return false;
+    }
+    const size_t size = 2 * numa_page_size;
+    auto * p = (char *) mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        return false;
+    }
+    void * pages[] = {p, p + numa_page_size};
+    int nodes[2] = {-1, -1};
+    bool ok = bind_expert_rows(pages[0], numa_page_size, 0) && bind_expert_rows(pages[1], numa_page_size, 1);
+    if (ok) {
+        memset(p, 1, size);
+        ok = syscall(SYS_move_pages, 0, 2, pages, nullptr, nodes, 0) == 0 && nodes[0] == 0 && nodes[1] == 1;
+    }
+    munmap(p, size);
+    return ok;
+}
+#endif
 
 static inline int nearest_int(float fval) {
     assert(fabsf(fval) <= 4194303.f);
@@ -4596,14 +4635,61 @@ template <> void gemm<block_q2_K, 1, 16, GGML_TYPE_Q8_K>(int n, float * s, size_
 }
 #endif
 
+struct expert_slice {
+    size_t base;
+    size_t stride;
+    int64_t first;
+    int64_t rows;
+    int ith;
+    int nth;
+};
+
+template<typename F>
+static void for_expert_slices(const ggml_compute_params * params, const ggml_tensor * w, bool split, F compute) {
+    if (!split) {
+        compute(expert_slice{0, w->nb[2], 0, w->ne[1], params->ith, params->nth});
+        return;
+    }
+
+    // Distribute assigns even workers to node 0 and odd workers to node 1. A lone worker visits both.
+    const size_t stride = w->nb[2] / 2;
+    const int64_t rows = w->ne[1] / 2;
+    const int step = params->nth == 1 ? 1 : 2;
+    for (int side = params->ith % 2; side < 2; side += step) {
+        const int workers = std::max(1, (params->nth + 1 - side) / 2);
+        compute(expert_slice{side * stride * w->ne[2], stride, side * rows, rows, params->ith / 2, workers});
+    }
+}
+
+template<typename F>
+static void for_active_experts(const ggml_compute_params * params, const ggml_tensor * w, bool split,
+                               const mmid_row_mapping * active, int64_t count, F compute) {
+    for_expert_slices(params, w, split, [&](const expert_slice & slice) {
+        auto schedule = ggml_mmid_schedule_init(slice.rows, slice.ith, slice.nth);
+        for (int64_t i = 0; i < count; ++i) {
+            const auto range = ggml_mmid_next(&schedule);
+            if (range.rows != 0) {
+                const size_t offset = slice.base + active[i].i2 * slice.stride + range.first * w->nb[1];
+                compute(active[i].i1, slice.first + range.first, offset, range.rows);
+            }
+        }
+    });
+}
+
 class tensor_traits_base : public ggml::cpu::tensor_traits {
   public:
+    explicit tensor_traits_base(bool split_experts = false) : split(split_experts) {}
+    const bool split;
     virtual int repack(struct ggml_tensor * t, const void * data, size_t data_size) = 0;
 };
 
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
+  public:
+    using tensor_traits_base::tensor_traits_base;
 
-    bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
+  private:
+    bool work_size(int n_threads, const struct ggml_tensor * op, size_t & size) override {
+        UNUSED(n_threads);
         // not realy a GGML_TYPE_Q8_0 but same size.
         switch (op->op) {
             case GGML_OP_MUL_MAT:
@@ -4622,6 +4708,11 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                     const size_t sizeof_mmid_row_mapping = sizeof(int64_t);
 
                     size += 2*ne02*sizeof(int64_t) + n_rows*sizeof_mmid_row_mapping;
+#if defined(GGML_REPACK_NUMA_EXPERTS)
+                    if (split && op->src[0]->type == GGML_TYPE_Q6_K && op->src[1]->ne[2] > 1) {
+                        size += 64 + n_threads * ggml_tiled_ws_size();
+                    }
+#endif
 
                     return true;
                 }
@@ -4909,20 +5000,25 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             }
         }
 
-        if (ne12 == 1 && ne01 % 16 == 0 && 16 % NB_COLS == 0 && !params->use_ref) {
-            auto schedule = ggml_mmid_prepare(params, dst, matrix_rows, matrix_row_counts, NULL);
-            for (int64_t i = 0; i < matrix_row_counts[0]; ++i) {
-                const auto range = ggml_mmid_next(&schedule);
-                if (range.rows == 0) {
-                    continue;
+        auto multiply = [&](float * output, const char * weights, const char * input, int64_t rows) {
+#if defined(GGML_REPACK_NUMA_EXPERTS)
+            if constexpr (std::is_same_v<BLOC_TYPE, block_q6_K>) {
+                if (split) {
+                    ggml_gemv_q6_K_q8_K_avx2(ne00, output, weights, nb01, input, rows);
+                    return;
                 }
-                const int32_t slot = matrix_rows[i].i1;
-                const int32_t expert = matrix_rows[i].i2;
-                gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
-                    ne00, (float *) ((char *) dst->data + slot * nb1) + range.first, ne01,
-                    (const char *) src0->data + expert * nb02 + range.first * nb01,
-                    wdata + (slot % ne11) * nbw1, 1, range.rows);
             }
+#endif
+            gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(ne00, output, ne01, weights, input, 1, rows);
+        };
+
+        if (ne12 == 1 && ne01 % 16 == 0 && 16 % NB_COLS == 0 && !params->use_ref) {
+            ggml_mmid_prepare(params, dst, matrix_rows, matrix_row_counts, nullptr);
+            for_active_experts(params, src0, split, matrix_rows, matrix_row_counts[0],
+                    [&](int32_t slot, int64_t first, size_t offset, int64_t rows) {
+                multiply((float *) ((char *) dst->data + slot * nb1) + first, (const char *) src0->data + offset,
+                         wdata + (slot % ne11) * nbw1, rows);
+            });
             return;
         }
 
@@ -4962,57 +5058,97 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         // Publish the converted rows and the expert mapping.
         ggml_barrier(params->threadpool);
 
-        // compute each matrix multiplication in sequence
-        for (int cur_a = 0; cur_a < n_as; ++cur_a) {
-            const int64_t cne1 = matrix_row_counts[cur_a];
-
-            if (cne1 == 0) {
-                continue;
-            }
-
-            const auto * src0_cur = (const char *) src0->data + cur_a*nb02;
-
-            //const int64_t nr0 = ne01; // src0 rows
-            const int64_t nr1 = cne1; // src1 rows
-
-            int64_t src0_cur_start = (ith * ne01) / nth;
-            int64_t src0_cur_end   = ((ith + 1) * ne01) / nth;
-
-            // Align boundaries to NB_COLS - round up to ensure all data is included
-            src0_cur_start = (src0_cur_start % NB_COLS) ? src0_cur_start + NB_COLS - (src0_cur_start % NB_COLS) : src0_cur_start;
-            src0_cur_end   = (src0_cur_end   % NB_COLS) ? src0_cur_end   + NB_COLS - (src0_cur_end   % NB_COLS) : src0_cur_end;
-            if (src0_cur_end > ne01) {
-                src0_cur_end = ne01;
-            }
-
-            if (src0_cur_start >= src0_cur_end) {
+        for_expert_slices(params, src0, split, [&](const expert_slice & slice) {
+            const int64_t alignment = split ? 16 : NB_COLS;
+            const int64_t first = GGML_PAD(slice.ith * slice.rows / slice.nth, alignment);
+            const int64_t end = std::min(slice.rows, GGML_PAD((slice.ith + 1) * slice.rows / slice.nth, alignment));
+            if (first >= end) {
                 return;
             }
 
-            for (int ir1 = 0; ir1 < nr1; ir1++) {
-                struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
-
-                const int id = row_mapping.i1;  // selected expert index
-
-                const int64_t i11 = id % ne11;
-                const int64_t i12 = row_mapping.i2;  // row index in src1
-
-                const int64_t i1 = id;               // selected expert index
-                const int64_t i2 = i12;              // row
-
-                const auto * src1_col = (const char *) wdata + (i11 * nbw1 + i12 * nbw2);
-
-                gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
-                    ne00, (float *) ((char *) dst->data + (i1 * nb1 + i2 * nb2)) + src0_cur_start, ne01,
-                    src0_cur + src0_cur_start * nb01, src1_col, 1, src0_cur_end - src0_cur_start);
+            auto multiply_expert = [&](int cur_a) {
+                const auto * weights = (const char *) src0->data + slice.base + cur_a * slice.stride + first * nb01;
+                for (int64_t ir = 0; ir < matrix_row_counts[cur_a]; ++ir) {
+                    const auto row = MMID_MATRIX_ROW(cur_a, ir);
+                    const auto * input = wdata + (row.i1 % ne11) * nbw1 + row.i2 * nbw2;
+                    auto * output = (float *) ((char *) dst->data + row.i1 * nb1 + row.i2 * nb2);
+                    multiply(output + slice.first + first, weights, input, end - first);
+                }
+            };
+#if defined(GGML_REPACK_NUMA_EXPERTS)
+            if constexpr (std::is_same_v<BLOC_TYPE, block_q6_K>) {
+                if (split && ne12 > 1 && !params->use_ref && ggml_tiled_ws_size() > 0) {
+                    // The node-local Q6_K rows keep the original layout. Preserve tiled prefill's reduction order.
+                    ggml_tensor weights = *src0;
+                    weights.data = (char *) src0->data + slice.base + first * nb01;
+                    weights.ne[1] = end - first;
+                    weights.nb[2] = slice.stride;
+                    weights.nb[3] = slice.stride * n_as;
+                    weights.extra = nullptr;
+                    ggml_tensor output = *dst;
+                    output.src[0] = &weights;
+                    output.data = (float *) dst->data + slice.first + first;
+                    output.ne[0] = end - first;
+                    ggml_compute_params local = *params;
+                    local.ith = 0;
+                    local.nth = 1;
+                    auto * scratch = (char *) GGML_PAD((uintptr_t) (matrix_rows + ggml_nelements(ids)), 64) + ith * ggml_tiled_ws_size();
+                    for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+                        const int64_t count = matrix_row_counts[cur_a];
+                        if (count && !ggml_compute_forward_mul_mat_id_tiled(&local, &output, cur_a, count,
+                                    (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), scratch)) {
+                            multiply_expert(cur_a);
+                        }
+                    }
+                    return;
+                }
             }
-        }
+#endif
+            for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+                multiply_expert(cur_a);
+            }
+        });
 #undef MMID_MATRIX_ROW
     }
 
     int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
         GGML_LOG_DEBUG("%s: repack tensor %s with %s_%dx%d\n", __func__, t->name, ggml_type_name(t->type),
                        (int) NB_COLS, (int) INTER_SIZE);
+#if defined(GGML_REPACK_NUMA_EXPERTS)
+        if (split) {
+            // Store all lower halves together, then all upper halves. Bind before the first write.
+            ggml_tensor half = *t;
+            half.ne[1] /= 2;
+            half.ne[2] = 1;
+            half.nb[2] /= 2;
+            half.nb[3] = half.nb[2];
+            const size_t span = data_size / 2;
+            GGML_ASSERT((uintptr_t) t->data % numa_page_size == 0 && span == half.nb[2] * t->ne[2]);
+            for (int side = 0; side < 2; ++side) {
+                auto * base = (char *) t->data + side * span;
+                if (!bind_expert_rows(base, span, side)) {
+                    GGML_LOG_WARN("CPU_REPACK: failed to bind %s to node %d, using existing memory policy\n", t->name, side);
+                }
+            }
+            // An adjacent allocation can fault a huge page before mbind. Drop only the private destination.
+            if (madvise(t->data, data_size, MADV_DONTNEED) != 0) {
+                GGML_LOG_WARN("CPU_REPACK: existing pages of %s may be remote\n", t->name);
+            }
+            for (int side = 0; side < 2; ++side) {
+                auto * base = (char *) t->data + side * span;
+                for (int64_t e = 0; e < t->ne[2]; ++e) {
+                    half.data = base + e * half.nb[2];
+                    const char * src = (const char *) data + e * t->nb[2] + side * half.nb[2];
+                    if constexpr (std::is_same_v<BLOC_TYPE, block_q6_K>) {
+                        memcpy(half.data, src, half.nb[2]);
+                    } else if (ggml::cpu::repack::repack<BLOC_TYPE, INTER_SIZE, NB_COLS>(&half, src, half.nb[2]) != 0) {
+                        return -1;
+                    }
+                }
+            }
+            return 0;
+        }
+#endif
         return ggml::cpu::repack::repack<BLOC_TYPE, INTER_SIZE, NB_COLS>(t, data, data_size);
     }
 };
@@ -5020,6 +5156,22 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 }  // namespace ggml::cpu::repack
 
 static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
+#if defined(GGML_REPACK_NUMA_EXPERTS)
+    if (ggml_cpu_numa_experts() && cur->ne[3] == 1 && cur->ne[2] > 1 && cur->ne[2] <= INT32_MAX && ggml_is_contiguous(cur) &&
+            cur->ne[0] > 0 && cur->ne[0] <= INT32_MAX && cur->ne[0] % QK_K == 0 &&
+            cur->ne[1] > 0 && cur->ne[1] <= INT32_MAX && cur->ne[1] % 32 == 0 &&
+            cur->nb[2] % (2 * numa_page_size) == 0) {
+        if (cur->type == GGML_TYPE_Q4_K) {
+            static const ggml::cpu::repack::tensor_traits<block_q4_K, 8, 8, GGML_TYPE_Q8_K> q4(true);
+            return &q4;
+        }
+        if (cur->type == GGML_TYPE_Q6_K) {
+            static const ggml::cpu::repack::tensor_traits<block_q6_K, 8, 8, GGML_TYPE_Q8_K> q6(true);
+            return &q6;
+        }
+    }
+#endif
+
     // instance for Q1_0
     static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
@@ -5287,7 +5439,20 @@ static const char * ggml_backend_cpu_repack_buffer_type_get_name(ggml_backend_bu
 }
 
 static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
-    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    ggml_backend_buffer_t buffer;
+#if defined(GGML_REPACK_NUMA_EXPERTS)
+    if (ggml_cpu_numa_experts()) {
+        void * base = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) {
+            return nullptr;
+        }
+        buffer = ggml_backend_cpu_buffer_from_ptr(base, size);
+        buffer->iface.free_buffer = [](ggml_backend_buffer_t b) { munmap(b->context, b->size); };
+    } else
+#endif
+    {
+        buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    }
 
     if (buffer == nullptr) {
         return nullptr;
@@ -5302,6 +5467,11 @@ static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(gg
 }
 
 static size_t ggml_backend_cpu_repack_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
+#if defined(GGML_REPACK_NUMA_EXPERTS)
+    if (ggml_cpu_numa_experts()) {
+        return numa_page_size;
+    }
+#endif
     return TENSOR_ALIGNMENT;
 
     GGML_UNUSED(buft);
@@ -5323,7 +5493,7 @@ bool ggml_cpu_can_pair_projections(const ggml_tensor * a, const ggml_tensor * b)
     const bool packed = type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_K;
     if (experts) {
         if (type != GGML_TYPE_Q4_K || input->ne[1] != 1 || !ids || ids != b->src[2] || ids->ne[1] != 1 ||
-                a->ne[0] % 16 != 0 || a->src[3] || b->src[3] || !ggml_are_same_shape(a->src[0], b->src[0])) {
+                a->src[0]->extra != b->src[0]->extra || a->ne[0] % 16 != 0 || a->src[3] || b->src[3] || !ggml_are_same_shape(a->src[0], b->src[0])) {
             return false;
         }
     } else if (ids || b->src[2] || (input->ne[1] != 1 && !(type == GGML_TYPE_Q4_0 && input->ne[1] == 4)) ||
@@ -5405,18 +5575,16 @@ static void repack_expert_pair_q4_K(const ggml_compute_params * params, ggml_ten
         ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float((const float *) input->data, params->wdata, n);
     }
 
-    auto schedule = ggml_mmid_prepare(params, a, active, count, b);
-    for (int64_t i = 0; i < *count; ++i) {
-        const auto range = ggml_mmid_next(&schedule);
-        const int32_t slot = active[i].i1;
-        const int32_t expert = active[i].i2;
+    const auto * traits = (const ggml::cpu::repack::tensor_traits_base *) a->src[0]->extra;
+    ggml_mmid_prepare(params, a, active, count, b);
+    ggml::cpu::repack::for_active_experts(params, a->src[0], traits->split, active, *count,
+            [&](int32_t slot, int64_t first, size_t tile_offset, int64_t rows) {
         for (ggml_tensor * out : {a, b}) {
-            const ggml_tensor * w = out->src[0];
-            float * dst = (float *) ((char *) out->data + slot * out->nb[1]) + range.first;
-            const char * tile = (const char *) w->data + expert * w->nb[2] + range.first * w->nb[1];
-            ggml_gemv_q4_K_8x8_one(n, dst, tile, params->wdata, range.rows);
+            float * dst = (float *) ((char *) out->data + slot * out->nb[1]) + first;
+            const char * tile = (const char *) out->src[0]->data + tile_offset;
+            ggml_gemv_q4_K_8x8_one(n, dst, tile, params->wdata, rows);
         }
-    }
+    });
 }
 
 void ggml_cpu_compute_paired_projections(const ggml_compute_params * params, ggml_tensor * a, ggml_tensor * b) {
