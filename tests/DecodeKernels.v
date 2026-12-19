@@ -274,3 +274,52 @@ Proof.
 Qed.
 
 End StaticInput.
+
+Module PackedTiles.
+
+Definition size rows t :=
+  if rows <=? 8*t then 8 else Z.land ((rows+4*t-1)/(4*t) + 15) (-16).
+
+Lemma pad n : Z.land (n + 15) (-16) = (n+15)/16*16.
+Proof.
+  change (-16) with (Z.lnot (Z.ones 4)).
+  rewrite <- Z.ldiff_land, Z.ldiff_ones_r, Z.shiftl_mul_pow2, Z.shiftr_div_pow2 by lia.
+  reflexivity.
+Qed.
+
+Lemma shape rows t : 0 < t -> 0 < rows ->
+  0 < size rows t /\ exists groups, size rows t = 8*groups.
+Proof.
+  intros T R. unfold size. destruct (rows <=? 8*t).
+  - split; [lia|exists 1; lia].
+  - rewrite pad. set (k := (rows+4*t-1)/(4*t)).
+    assert (K : 1 <= k) by (unfold k; apply Z.div_le_lower_bound; nia).
+    assert (Q : 1 <= (k+15)/16) by (apply Z.div_le_lower_bound; lia).
+    split; [lia|exists (2*((k+15)/16)); lia].
+Qed.
+
+Theorem tiles_once rows t row :
+  0 < t -> 0 <= row < rows ->
+  exists! worker, SharedInput.valid t worker /\
+    DenseRows.covers (size rows t) rows (SharedInput.ticket t worker) row.
+Proof.
+  intros T R. destruct (shape rows t T ltac:(lia)) as [S _].
+  now apply DenseRows.dynamic_owner.
+Qed.
+
+Theorem whole_groups blocks t i :
+  0 < t -> 0 < blocks -> 0 <= i -> size (8*blocks) t * i < 8*blocks ->
+  let tile := size (8*blocks) t in
+  (tile*i) mod 8 = 0 /\
+  (Z.min tile (8*blocks - tile*i)) mod 8 = 0 /\
+  0 < Z.min tile (8*blocks - tile*i) <= 8*blocks - tile*i.
+Proof.
+  intros T B I A tile. destruct (shape (8*blocks) t T ltac:(lia)) as [S [g G]].
+  unfold tile. rewrite G in *. split.
+  - replace (8*g*i) with (g*i*8) by ring. apply Z.mod_mul; lia.
+  - split; [|lia]. destruct (Z.min_spec (8*g) (8*blocks-8*g*i)) as [[_ H]|[_ H]]; rewrite H.
+    + rewrite Z.mul_comm. apply Z.mod_mul; lia.
+    + replace (8*blocks-8*g*i) with ((blocks-g*i)*8) by ring. apply Z.mod_mul; lia.
+Qed.
+
+End PackedTiles.

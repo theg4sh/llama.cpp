@@ -786,6 +786,13 @@ int main(int argc, char ** argv) {
                 }
             }
         }
+        for (int64_t outputs : { 24, 72, 152 }) {
+            const bench_row row = bench_three_way(backend, 1, 512, outputs, type, false);
+            if (row.have_repack && (!isfinite(row.rmse_repack) || row.max_err_repack > 1e-3f)) {
+                fprintf(stderr, "%s repack mismatch outputs=%lld max_err=%g\n", row.name, (long long) outputs, row.max_err_repack);
+                ++n_failed;
+            }
+        }
         for (int64_t batch : repack_batches) {
             for (int routing = 0; routing < 4; ++routing) {
                 bench_row_mmid row = bench_mul_mat_id(backend, 256, 64, 8, 4, 4, batch, type, routing, false);
