@@ -19,7 +19,9 @@ Usage: ./run-fastest.sh [--dry-run] MODEL [serve|cli] [llama arguments...]
 Defaults to a single local text-only server.
 Gemma uses the Q4_0 MTP assistant when cached.
 GLM uses direct I/O on this host. Use --load-mode auto for automatic loading.
-Qwen4 uses one worker per core on the tested EPYC topology. Use --cpu-strict 0 to opt out.
+Qwen4 and GLM use one worker per core on the tested EPYC topology. Use --cpu-strict 0 to opt out.
+On two Linux memory nodes, set GGML_CPU_NUMA_EXPERTS=1 to split Qwen4 or GLM expert rows.
+For custom thread counts, also pass --numa distribute.
 Use --spec-type none to disable speculation or -c N to change the context size.
 
   ./run-fastest.sh qwen4 --port 8080
@@ -61,10 +63,10 @@ batch_threads=32
 lookup=true
 assistant=
 load_mode=
-pin=false
+place_experts=false
 case ${1:-} in
     qwen4)
-        pin=true
+        place_experts=true
         repo="$root/models/Qwen4-35B-A3B"
         if [[ ! -s "$repo/refs/main" ]]; then
             repo="$hub/models--OpenUncensored--Qwen4-35B-A3B-Uncensored-GGUF"
@@ -85,6 +87,7 @@ case ${1:-} in
         port=18284
         ;;
     glm)
+        place_experts=true
         model=$(snapshot "$hub/models--ggml-org--GLM-5.3-Flash-GGUF" GLM-5.3-Flash-Q4_K-00001-of-00002.gguf)
         shards=2
         lookup=false
@@ -124,7 +127,7 @@ if [[ -n ${LLAMA_ARG_MODEL:-}${LLAMA_ARG_MODEL_URL:-}${LLAMA_ARG_DOCKER_REPO:-} 
       -n ${LLAMA_ARG_HF_REPO:-}${LLAMA_ARG_HF_FILE:-} ]]; then
     load_mode=
     assistant=
-    pin=false
+    place_experts=false
 fi
 if [[ -n ${LLAMA_ARG_SPEC_DRAFT_MODEL:-}${LLAMA_ARG_SPEC_DRAFT_HF_REPO:-} ]]; then
     assistant=
@@ -134,19 +137,23 @@ fi
 for arg in "$@"; do
     arg=${arg//_/-}
     case ${arg%%=*} in
-        -t|-tb|--threads|--threads-batch|-C|-Cr|-Cb|-Crb|--cpu-*|--numa) pin=false ;;
+        -t|-tb|--threads|--threads-batch|-C|-Cr|-Cb|-Crb|--cpu-*|--numa|-nr|--no-repack) place_experts=false ;;
         --spec-type) lookup=false ;;
         -lm|--load-mode) load_mode= ;;
         -m|--model|-mu|--model-url|-hf|-hfr|--hf-repo|-hff|--hf-file|-dr|--docker-repo)
             load_mode=
             assistant=
-            pin=false
+            place_experts=false
             ;;
         -md|--model-draft|--spec-draft-model|-hfd|-hfrd|--hf-repo-draft|--spec-draft-hf) assistant= ;;
     esac
 done
-if "$pin" && [[ -z ${LLAMA_ARG_NUMA:-}${LLAMA_ARG_THREADS:-}${OMP_PLACES:-}${OMP_PROC_BIND:-}${GOMP_CPU_AFFINITY:-} ]] && epyc_physical_cores; then
-    args+=(--cpu-mask 0xffffffff --cpu-strict 1)
+if "$place_experts" && [[ -z ${LLAMA_ARG_NUMA:-}${LLAMA_ARG_THREADS:-}${LLAMA_ARG_REPACK:-}${OMP_PLACES:-}${OMP_PROC_BIND:-}${GOMP_CPU_AFFINITY:-} ]]; then
+    if [[ ${GGML_CPU_NUMA_EXPERTS:-} == 1 && -r /sys/devices/system/node/has_memory && $(</sys/devices/system/node/has_memory) == 0-1 ]]; then
+        args+=(--numa distribute)
+    elif epyc_physical_cores; then
+        args+=(--cpu-mask 0xffffffff --cpu-strict 1)
+    fi
 fi
 if [[ -n $load_mode && -z ${LLAMA_ARG_LOAD_MODE:-} ]]; then
     args+=(--load-mode "$load_mode")
