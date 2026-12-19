@@ -1457,6 +1457,80 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
 
 #endif // defined(__AVX2__) || defined(__AVX512F__)
 
+#if defined(GGML_REPACK_Q4_0_GROUPED)
+static inline __m256i broadcast_q8_4(const int8_t * p) {
+    int32_t value;
+    memcpy(&value, p, sizeof(value));
+    return _mm256_set1_epi32(value);
+}
+
+// Four weight bytes per lane put each dot product in its final output lane.
+template <int R, typename Q8>
+static inline void dot_q4_0_grouped(const block_q4_0x8x4 & group, int b, const Q8 & a, __m256 * acc) {
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_set_epi8(-1, -2, -3, -4, -5, -6, -7, -8, 7, 6, 5, 4, 3, 2, 1, 0));
+    const __m256i mask = _mm256_set1_epi8(15);
+    __m256i sums[R] = {};
+    for (int stripe = 0; stripe < 4; ++stripe) {
+        const __m256i bytes = _mm256_loadu_si256((const __m256i *) group.qs[b][stripe]);
+        const __m256i lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(bytes, mask));
+        const __m256i hi = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(bytes, 4), mask));
+        for (int r = 0; r < R; ++r) {
+            if constexpr (R == 1) {
+                const int8_t * q = a.qs + 4 * stripe;
+                sums[r] = mul_sum_i8_pairs_acc_int32x8(sums[r], lo, broadcast_q8_4(q));
+                sums[r] = mul_sum_i8_pairs_acc_int32x8(sums[r], hi, broadcast_q8_4(q + 16));
+            } else {
+                const int8_t * q = a.qs + (stripe / 2) * 32 + r * 8 + (stripe % 2) * 4;
+                sums[r] = mul_sum_i8_pairs_acc_int32x8(sums[r], broadcast_q8_4(q), lo);
+                sums[r] = mul_sum_i8_pairs_acc_int32x8(sums[r], broadcast_q8_4(q + 64), hi);
+            }
+        }
+    }
+
+    const __m256 scales = GGML_F32Cx8_LOAD(group.d[b]);
+    for (int r = 0; r < R; ++r) {
+        ggml_half d;
+        if constexpr (R == 1) {
+            d = a.d;
+        } else {
+            d = a.d[r];
+        }
+        const __m256 scale = _mm256_mul_ps(scales, _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(d)));
+        acc[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sums[r]), scale, acc[r]);
+    }
+}
+
+template <int R, typename Q8>
+static void mul_q4_0_grouped(int n, float * GGML_RESTRICT s, size_t bs, const block_q4_0x8x4 * GGML_RESTRICT weights,
+                             const Q8 * GGML_RESTRICT inputs, int nr, int nc) {
+    assert(n % (4 * QK4_0) == 0 && nc % 8 == 0 && nr % R == 0);
+    const int64_t groups = n / (4 * QK4_0);
+    for (int64_t y = 0; y < nr / R; ++y) {
+        const Q8 * a = inputs + y * groups * 4;
+        for (int64_t x = 0; x < nc / 8; ++x) {
+            const block_q4_0x8x4 * tile = weights + x * groups;
+            __m256 acc[R] = {};
+            for (int64_t g = 0; g < groups; ++g) {
+                for (int b = 0; b < 4; ++b) {
+                    dot_q4_0_grouped<R>(tile[g], b, a[g * 4 + b], acc);
+                }
+            }
+            for (int r = 0; r < R; ++r) {
+                _mm256_storeu_ps(s + (y * R + r) * bs + x * 8, acc[r]);
+            }
+        }
+    }
+}
+
+void ggml_gemv_q4_0_grouped(int n, float * s, const void * vx, const void * vy, int nc) {
+    mul_q4_0_grouped<1>(n, s, 0, (const block_q4_0x8x4 *) vx, (const block_q8_0 *) vy, 1, nc);
+}
+
+void ggml_gemm_q4_0_grouped(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    mul_q4_0_grouped<4>(n, s, bs, (const block_q4_0x8x4 *) vx, (const block_q8_0x4 *) vy, nr, nc);
+}
+#endif
+
 void ggml_gemv_q4_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
 #if defined(__AVX2__) || defined(__AVX512F__)
     {

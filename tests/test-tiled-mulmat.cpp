@@ -396,7 +396,7 @@ struct bench_row {
 // tiled kernel. std is timed in-process with use_ref=true (bypasses the tiled gate); tiled
 // and repack with use_ref=false (repack's tiled gate declines on the buffer's extra). repack
 // is n/a where no repack kernel exists for the type. Errors are vs the vec-only reference (use_ref).
-static bench_row bench_three_way(ggml_backend_t backend, int64_t M, int64_t N, int64_t K, ggml_type quant_type) {
+static bench_row bench_three_way(ggml_backend_t backend, int64_t M, int64_t N, int64_t K, ggml_type quant_type, bool benchmark = true) {
     bench_row row;
     row.name = ggml_type_name(quant_type);
     row.time_std = row.time_repack = row.time_tiled = 0.0;
@@ -442,9 +442,9 @@ static bench_row bench_three_way(ggml_backend_t backend, int64_t M, int64_t N, i
 
     // one warmup + N timings; best (min) wins. The flush buffer is larger than the
     // whole-chip cache, so its memset evicts L3 and each timed iteration streams DRAM.
-    const size_t flush_size = 256 * 1024 * 1024;
-    void * flush_buf = malloc(flush_size);
-    const int n_reps = 5;
+    const size_t flush_size = benchmark ? 256 * 1024 * 1024 : 0;
+    void * flush_buf = flush_size ? malloc(flush_size) : NULL;
+    const int n_reps = benchmark ? 5 : 1;
 
     // std in-process (use_ref bypasses the tiled gate; the vec_dot is the same optimized one)
     cpu_set_use_ref(backend, true);
@@ -693,6 +693,22 @@ int main(int argc, char ** argv) {
     const ggml_type repack_types[] = {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K};
     const int64_t repack_batches[] = {1, 9, 64};
     for (ggml_type type : repack_types) {
+        const int64_t widths[] = { 32, 96, 128, 256, 512, 768 };
+        const int64_t rows[] = { 1, 4, 5, 16 };
+        for (int64_t width : widths) {
+            if (width % ggml_blck_size(type) != 0) {
+                continue;
+            }
+            for (int64_t m : rows) {
+                const bench_row row = bench_three_way(backend, m, width, m == 5 ? 72 : 128, type, false);
+                if (row.have_repack) {
+                    printf("repack %s rows=%lld width=%lld max_err=%g\n", row.name, (long long) m, (long long) width, row.max_err_repack);
+                    if (!isfinite(row.rmse_repack) || row.max_err_repack > 1e-3f) {
+                        n_failed++;
+                    }
+                }
+            }
+        }
         for (int64_t batch : repack_batches) {
             for (int routing = 0; routing < 4; ++routing) {
                 bench_row_mmid row = bench_mul_mat_id(backend, 256, 64, 8, 4, 4, batch, type, routing, false);
