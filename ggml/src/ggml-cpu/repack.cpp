@@ -4257,6 +4257,33 @@ template <> int repack<block_q4_0, 8, 8>(struct ggml_tensor * t, const void * da
     return repack_q4_0_to_q4_0_8_bl(t, 8, data, data_size);
 }
 
+#if defined(GGML_REPACK_Q4_0_GROUPED)
+template <> int repack<block_q4_0x8x4, 8, 8>(ggml_tensor * t, const void * data, size_t data_size) {
+    const int64_t rows = ggml_nrows(t);
+    const int64_t nb = t->ne[0] / QK4_0;
+    GGML_ASSERT(t->type == GGML_TYPE_Q4_0 && t->ne[0] % (4 * QK4_0) == 0 && t->ne[1] % 8 == 0);
+    GGML_ASSERT(data_size == rows * nb * sizeof(block_q4_0));
+    const auto * src = (const block_q4_0 *) data;
+    auto * dst = (block_q4_0x8x4 *) t->data;
+    for (int64_t row = 0; row < rows; row += 8) {
+        for (int64_t g = 0; g < nb; g += 4, ++dst) {
+            for (int b = 0; b < 4; ++b) {
+                for (int lane = 0; lane < 8; ++lane) {
+                    const block_q4_0 & in = src[(row + lane) * nb + g + b];
+                    dst->d[b][lane] = in.d;
+                    for (int stripe = 0; stripe < 4; ++stripe) {
+                        uint32_t word;
+                        memcpy(&word, in.qs + 4 * stripe, sizeof(word));
+                        dst->qs[b][stripe][lane] = word ^ 0x88888888u;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+#endif
+
 template <> int repack<block_q4_K, 8, 8>(struct ggml_tensor * t, const void * data, size_t data_size) {
     return repack_q4_K_to_q4_K_8_bl(t, 8, data, data_size);
 }
@@ -4355,6 +4382,14 @@ template <> void gemv<block_q4_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t
 template <> void gemv<block_q4_0, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemv_q4_0_4x8_q8_0(n, s, bs, vx, vy, nr, nc);
 }
+
+#if defined(GGML_REPACK_Q4_0_GROUPED)
+template <> void gemv<block_q4_0x8x4, 8, 8, GGML_TYPE_Q8_0>(int n, float * s, size_t, const void * vx, const void * vy, int nr, int nc) {
+    assert(nr == 1);
+    UNUSED(nr);
+    ggml_gemv_q4_0_grouped(n, s, vx, vy, nc);
+}
+#endif
 
 template <> void gemv<block_q4_0, 8, 8, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemv_q4_0_8x8_q8_0(n, s, bs, vx, vy, nr, nc);
@@ -4460,6 +4495,12 @@ template <> void gemm<block_q4_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t
 template <> void gemm<block_q4_0, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemm_q4_0_4x8_q8_0(n, s, bs, vx, vy, nr, nc);
 }
+
+#if defined(GGML_REPACK_Q4_0_GROUPED)
+template <> void gemm<block_q4_0x8x4, 8, 8, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemm_q4_0_grouped(n, s, bs, vx, vy, nr, nc);
+}
+#endif
 
 template <>
 void gemm<block_q4_0, 8, 8, GGML_TYPE_Q8_0>(int          n,
@@ -4998,6 +5039,12 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     if (cur->type == GGML_TYPE_Q4_0) {
         if (ggml_cpu_has_avx2() || (ggml_cpu_has_sve() && ggml_cpu_has_matmul_int8() && ggml_cpu_get_sve_cnt() == QK8_0)) {
             if (cur->ne[1] % 8 == 0) {
+#if defined(GGML_REPACK_Q4_0_GROUPED)
+                if (cur->ne[0] % (4 * QK4_0) == 0) {
+                    static const ggml::cpu::repack::tensor_traits<block_q4_0x8x4, 8, 8, GGML_TYPE_Q8_0> grouped;
+                    return &grouped;
+                }
+#endif
                 return &q4_0_8x8_q8_0;
             }
         }

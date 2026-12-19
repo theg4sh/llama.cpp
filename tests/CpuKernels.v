@@ -129,3 +129,140 @@ Proof.
 Qed.
 End Dot.
 End BlockOrder.
+
+Module GroupedQ4.
+Local Open Scope bool_scope.
+(* Byte offsets in block_q4_0x8x4. One group holds 8 rows of 4 blocks of 18 bytes. *)
+Definition delta b lane := 16*b + 2*lane.
+Definition payload b stripe := 64 + 128*b + 32*stripe.
+Definition byte b stripe lane j := payload b stripe + 4*lane + j.
+
+Theorem group_size groups : groups * (8*4*18) = groups * (64 + 4*4*32).
+Proof. lia. Qed.
+
+Theorem offsets b s l j : 0 <= b < 4 -> 0 <= s < 4 -> 0 <= l < 8 -> 0 <= j < 4 ->
+  0 <= delta b l /\ delta b l + 2 <= 64 /\
+  64 <= byte b s l j < 576 /\ 0 <= s*4+j < 16.
+Proof. unfold delta, byte, payload. lia. Qed.
+
+Theorem no_alias b s l j b' s' l' j' :
+  0 <= s < 4 -> 0 <= s' < 4 -> 0 <= l < 8 -> 0 <= l' < 8 ->
+  0 <= j < 4 -> 0 <= j' < 4 -> byte b s l j = byte b' s' l' j' ->
+  b = b' /\ s = s' /\ l = l' /\ j = j'.
+Proof. unfold byte, payload. lia. Qed.
+
+Theorem one_cache_line base group b stripe :
+  (32 | base) -> let p := base + 576*group + payload b stripe in
+  p / 64 = (p+31) / 64.
+Proof.
+  intros [q ->] p. unfold p, payload.
+  pose proof (Z.div_mod (q+stripe) 2 ltac:(lia)).
+  pose proof (Z.mod_pos_bound (q+stripe) 2 ltac:(lia)).
+  transitivity ((q+stripe)/2 + 9*group + 1 + 2*b).
+  - symmetry. apply (Z.div_unique _ _ _ (32*((q+stripe) mod 2))); lia.
+  - apply (Z.div_unique _ _ _ (32*((q+stripe) mod 2)+31)); lia.
+Qed.
+
+(* Signed nibble lookup after the packer's XOR, including both halves of each byte. *)
+Definition signed4 n := if n <? 8 then n else n-16.
+Definition lo x := Z.land x 15.
+Definition hi x := Z.land (Z.shiftr x 4) 15.
+Definition pack x := Z.lxor x 136.
+
+Theorem decode_byte x : 0 <= x < 256 ->
+  signed4 (lo (pack x)) = x mod 16 - 8 /\ signed4 (hi (pack x)) = x / 16 - 8.
+Proof.
+  intros X.
+  assert (table : forallb (fun i =>
+    let v := Z.of_nat i in
+    (signed4 (lo (pack v)) =? v mod 16 - 8) &&
+    (signed4 (hi (pack v)) =? v / 16 - 8)) (seq 0 256) = true) by (vm_compute; reflexivity).
+  rewrite forallb_forall in table.
+  specialize (table (Z.to_nat x) ltac:(apply in_seq; lia)).
+  rewrite Z2Nat.id in table by lia.
+  now rewrite Bool.andb_true_iff, !Z.eqb_eq in table.
+Qed.
+
+(* The Q8_0x4 input interleaves eight consecutive bytes from each of four rows. *)
+Definition q8_index row k := (k/8)*32 + row*8 + k mod 8.
+Definition broadcast row stripe half j :=
+  (stripe/2)*32 + row*8 + (stripe mod 2)*4 + half*64 + j.
+
+Theorem four_rows row stripe half j :
+  0 <= row < 4 -> 0 <= stripe < 4 -> 0 <= half < 2 -> 0 <= j < 4 ->
+  broadcast row stripe half j = q8_index row (4*stripe + 16*half + j) /\
+  0 <= broadcast row stripe half j < 128.
+Proof.
+  intros R S H J. unfold broadcast, q8_index.
+  pose proof (Z.div_mod stripe 2 ltac:(lia)).
+  pose proof (Z.mod_pos_bound stripe 2 ltac:(lia)).
+  assert (D : (4*stripe + 16*half + j)/8 = stripe/2 + 2*half).
+  { symmetry. apply (Z.div_unique _ _ _ (4*(stripe mod 2)+j)); lia. }
+  rewrite (Z.mod_eq (4*stripe + 16*half + j) 8) by lia. rewrite D. lia.
+Qed.
+
+Theorem no_saturation x y a b :
+  -8 <= x <= 7 -> -8 <= y <= 7 -> -128 <= a <= 127 -> -128 <= b <= 127 ->
+  -32768 <= x*a + y*b <= 32767.
+Proof. nia. Qed.
+
+Theorem partial_sum count total x a :
+  0 <= count < 32 -> -1024*count <= total <= 1024*count ->
+  -8 <= x <= 7 -> -128 <= a <= 127 ->
+  -1024*(count+1) <= total+x*a <= 1024*(count+1) /\
+  -2147483648 <= total+x*a <= 2147483647.
+Proof. nia. Qed.
+
+(* VPSIGNB takes an absolute value in its unsigned operand. Its signed operand must be safe to negate. *)
+Definition sign_byte x y := if x <? 0 then -y else if x =? 0 then 0 else y.
+Theorem signed_product x y : -128 <= x <= 127 -> -127 <= y <= 127 ->
+  0 <= Z.abs x <= 255 /\ -128 <= sign_byte x y <= 127 /\ Z.abs x * sign_byte x y = x*y.
+Proof.
+  intros X Y. unfold sign_byte. destruct (x <? 0) eqn:E.
+  - apply Z.ltb_lt in E. rewrite Z.abs_neq by lia. nia.
+  - apply Z.ltb_ge in E. rewrite Z.abs_eq by lia. destruct (x =? 0) eqn:H.
+    + apply Z.eqb_eq in H. nia.
+    + nia.
+Qed.
+
+Definition four (f : Z -> Z) i := f i + f (i+1) + f (i+2) + f (i+3).
+Definition sixteen f := four f 0 + four f 4 + four f 8 + four f 12.
+Definition stripe_sum (f g : Z -> Z) s := four f (4*s) + four g (4*s).
+Definition striped f g := four (stripe_sum f g) 0.
+
+Theorem stripe_order f g : striped f g = sixteen f + sixteen g.
+Proof. unfold striped, sixteen, stripe_sum, four. cbn. lia. Qed.
+
+Theorem sixteen_ext f g : (forall i, 0 <= i < 16 -> f i = g i) -> sixteen f = sixteen g.
+Proof.
+  intros E. unfold sixteen, four. repeat (rewrite E by lia). reflexivity.
+Qed.
+
+(* For each lane, recover the original 32-term dot from the signed bytes in the four loads. *)
+Theorem grouped_dot (w a : Z -> Z) : (forall i, 0 <= i < 16 -> 0 <= w i < 256) ->
+  striped (fun i => signed4 (lo (pack (w i))) * a i)
+          (fun i => signed4 (hi (pack (w i))) * a (16+i)) =
+  sixteen (fun i => (w i mod 16 - 8) * a i) + sixteen (fun i => (w i / 16 - 8) * a (16+i)).
+Proof.
+  intros W. rewrite stripe_order. f_equal.
+  - apply sixteen_ext. intros i I. rewrite (proj1 (decode_byte _ (W i I))). reflexivity.
+  - apply sixteen_ext. intros i I. rewrite (proj2 (decode_byte _ (W i I))). reflexivity.
+Qed.
+
+Section ScaleOrder.
+Context {A B : Type} (step : A -> B -> A).
+
+Definition group4 (a : A) (q : B * B * B * B) :=
+  let '(b0,b1,b2,b3) := q in step (step (step (step a b0) b1) b2) b3.
+Definition unpack (q : B * B * B * B) :=
+  let '(b0,b1,b2,b3) := q in b0 :: b1 :: b2 :: b3 :: nil.
+
+Theorem group_order blocks a :
+  fold_left group4 blocks a = fold_left step (flat_map unpack blocks) a.
+Proof.
+  revert a. induction blocks as [|[[[x y] z] w] rest IH]; intros a; cbn.
+  - reflexivity.
+  - apply IH.
+Qed.
+End ScaleOrder.
+End GroupedQ4.
