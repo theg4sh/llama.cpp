@@ -815,12 +815,13 @@ llama_model_loader::llama_model_loader(
     LLAMA_LOG_INFO("%s: loaded meta data with %d key-value pairs and %d tensors from %s (version %s)\n",
             __func__, n_kv, n_tensors, fname.empty() ? "(file*)" : fname.c_str(), llama_file_version_name(fver));
 
-    // determine file type based on the number of tensors for each quantization and print meta data
+    // Infer the file type by weight count. Small tensors can outnumber large expert stacks.
     // TODO: make optional
     {
         std::map<enum ggml_type, uint32_t> n_type;
 
-        uint32_t n_type_max = 0;
+        std::array<uint64_t, GGML_TYPE_COUNT> elements_by_type = {};
+        uint64_t max_elements = 0;
         enum ggml_type type_max = GGML_TYPE_F32;
 
         for (const auto & it : weights_map) {
@@ -831,9 +832,10 @@ llama_model_loader::llama_model_loader(
 
             n_type[type]++;
 
-            if (n_type_max < n_type[type]) {
-                n_type_max = n_type[type];
-                type_max   = type;
+            elements_by_type[type] += ggml_nelements(tensor);
+            if (max_elements < elements_by_type[type]) {
+                max_elements = elements_by_type[type];
+                type_max     = type;
             }
 
             if (trace > 0) {
