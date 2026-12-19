@@ -4879,7 +4879,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         }
 
         if (ne12 == 1 && ne01 % 16 == 0 && 16 % NB_COLS == 0 && !params->use_ref) {
-            auto schedule = ggml_mmid_prepare(params, dst, matrix_rows, matrix_row_counts);
+            auto schedule = ggml_mmid_prepare(params, dst, matrix_rows, matrix_row_counts, NULL);
             for (int64_t i = 0; i < matrix_row_counts[0]; ++i) {
                 const auto range = ggml_mmid_next(&schedule);
                 if (range.rows == 0) {
@@ -5277,19 +5277,32 @@ static size_t ggml_backend_cpu_repack_buffer_type_get_alignment(ggml_backend_buf
 }
 
 #if defined(GGML_REPACK_Q4_0_GROUPED)
-bool ggml_cpu_can_pair_q4_0(const ggml_tensor * a, const ggml_tensor * b) {
+bool ggml_cpu_can_pair_projections(const ggml_tensor * a, const ggml_tensor * b) {
     const ggml_tensor * input = a->src[1];
-    if (b->op != GGML_OP_MUL_MAT || !(b->flags & GGML_TENSOR_FLAG_COMPUTE) || b->src[1] != input ||
-            input->type != GGML_TYPE_F32 || (input->ne[1] != 1 && input->ne[1] != 4) || input->ne[2] != 1 || input->ne[3] != 1 ||
-            input->ne[0] == 0 || input->ne[0] > INT32_MAX || input->ne[0] % (4 * QK4_0) != 0 || !ggml_is_contiguous(input) ||
-            a->ne[0] == 0 || a->ne[0] > INT32_MAX || a->ne[0] % 128 != 0 || !ggml_are_same_shape(a, b)) {
+    if (b->op != a->op || !(b->flags & GGML_TENSOR_FLAG_COMPUTE) || b->src[1] != input ||
+            input->type != GGML_TYPE_F32 || input->ne[2] != 1 || input->ne[3] != 1 ||
+            input->ne[0] == 0 || input->ne[0] > INT32_MAX || !ggml_is_contiguous(input) ||
+            a->ne[0] == 0 || a->ne[0] > INT32_MAX || !ggml_are_same_shape(a, b)) {
+        return false;
+    }
+
+    const bool experts = a->op == GGML_OP_MUL_MAT_ID;
+    const ggml_tensor * ids = a->src[2];
+    if (experts) {
+        if (input->ne[1] != 1 || !ids || ids != b->src[2] || ids->ne[1] != 1 || a->ne[0] % 16 != 0 ||
+                a->src[3] || b->src[3] || !ggml_are_same_shape(a->src[0], b->src[0])) {
+            return false;
+        }
+    } else if (ids || b->src[2] || (input->ne[1] != 1 && input->ne[1] != 4) ||
+               input->ne[0] % (4 * QK4_0) != 0 || a->ne[0] % 128 != 0) {
         return false;
     }
 
     for (const ggml_tensor * out : {a, b}) {
         const ggml_tensor * w = out->src[0];
-        if (out->type != GGML_TYPE_F32 || w->type != GGML_TYPE_Q4_0 || !w->buffer || w->buffer->buft != ggml_backend_cpu_repack_buffer_type() ||
-                !w->extra || ggml_n_dims(w) != 2 || !ggml_is_contiguous(w) || !ggml_is_contiguous(out) || out->src[2]) {
+        if (out->type != GGML_TYPE_F32 || w->type != (experts ? GGML_TYPE_Q4_K : GGML_TYPE_Q4_0) ||
+                !w->buffer || w->buffer->buft != ggml_backend_cpu_repack_buffer_type() ||
+                !w->extra || ggml_n_dims(w) != (experts ? 3 : 2) || !ggml_is_contiguous(w) || !ggml_is_contiguous(out)) {
             return false;
         }
     }
@@ -5300,7 +5313,7 @@ bool ggml_cpu_can_pair_q4_0(const ggml_tensor * a, const ggml_tensor * b) {
         const uintptr_t q = (uintptr_t) y->data;
         return p < q ? q - p >= ggml_nbytes(x) : p - q >= ggml_nbytes(y);
     };
-    return disjoint(a, b) && disjoint(a, input) && disjoint(b, input) &&
+    return (!ids || (disjoint(a, ids) && disjoint(b, ids))) && disjoint(a, b) && disjoint(a, input) && disjoint(b, input) &&
            disjoint(a, a->src[0]) && disjoint(b, b->src[0]) && disjoint(a, b->src[0]) && disjoint(b, a->src[0]);
 }
 
@@ -5337,8 +5350,35 @@ static void repack_pair_q4_0(const ggml_compute_params * params, ggml_tensor * a
     }
 }
 
-void ggml_cpu_compute_pair_q4_0(const ggml_compute_params * params, ggml_tensor * a, ggml_tensor * b) {
-    if (a->src[1]->ne[1] == 1) {
+static void repack_expert_pair_q4_K(const ggml_compute_params * params, ggml_tensor * a, ggml_tensor * b) {
+    const ggml_tensor * input = a->src[1];
+    const int64_t n = input->ne[0];
+    const size_t offset = GGML_PAD(ggml_row_size(GGML_TYPE_Q8_K, n), sizeof(int64_t));
+    GGML_ASSERT(params->wsize >= offset + sizeof(int64_t) + a->src[2]->ne[0] * sizeof(mmid_row_mapping));
+    auto * count = (int64_t *) ((char *) params->wdata + offset);
+    auto * active = (mmid_row_mapping *) (count + 1);
+    if (params->ith == 0) {
+        ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float((const float *) input->data, params->wdata, n);
+    }
+
+    auto schedule = ggml_mmid_prepare(params, a, active, count, b);
+    for (int64_t i = 0; i < *count; ++i) {
+        const auto range = ggml_mmid_next(&schedule);
+        const int32_t slot = active[i].i1;
+        const int32_t expert = active[i].i2;
+        for (ggml_tensor * out : {a, b}) {
+            const ggml_tensor * w = out->src[0];
+            float * dst = (float *) ((char *) out->data + slot * out->nb[1]) + range.first;
+            const char * tile = (const char *) w->data + expert * w->nb[2] + range.first * w->nb[1];
+            ggml_gemv_q4_K_8x8_q8_K(n, dst, out->ne[0], tile, params->wdata, 1, range.rows);
+        }
+    }
+}
+
+void ggml_cpu_compute_paired_projections(const ggml_compute_params * params, ggml_tensor * a, ggml_tensor * b) {
+    if (a->op == GGML_OP_MUL_MAT_ID) {
+        repack_expert_pair_q4_K(params, a, b);
+    } else if (a->src[1]->ne[1] == 1) {
         repack_pair_q4_0<1>(params, a, b);
     } else {
         repack_pair_q4_0<4>(params, a, b);

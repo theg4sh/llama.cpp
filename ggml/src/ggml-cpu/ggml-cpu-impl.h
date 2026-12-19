@@ -556,7 +556,7 @@ struct ggml_mmid_range {
 
 // For a single token, store (slot, expert) for each active slot. Publish it with the converted inputs.
 static inline struct ggml_mmid_schedule ggml_mmid_prepare(const struct ggml_compute_params * params,
-        struct ggml_tensor * dst, struct mmid_row_mapping * active, int64_t * count) {
+        struct ggml_tensor * dst, struct mmid_row_mapping * active, int64_t * count, struct ggml_tensor * pair) {
     if (params->ith == 0) {
         const struct ggml_tensor * ids = dst->src[2];
         GGML_ASSERT(ids->ne[0] <= INT32_MAX);
@@ -565,6 +565,9 @@ static inline struct ggml_mmid_schedule ggml_mmid_prepare(const struct ggml_comp
             const int32_t expert = *(const int32_t *) ((const char *) ids->data + slot * ids->nb[0]);
             if (expert == -1) {
                 memset((char *) dst->data + slot * dst->nb[1], 0, dst->ne[0] * sizeof(float));
+                if (pair) {
+                    memset((char *) pair->data + slot * pair->nb[1], 0, pair->ne[0] * sizeof(float));
+                }
                 continue;
             }
             GGML_ASSERT(expert >= 0 && expert < dst->src[0]->ne[2]);
