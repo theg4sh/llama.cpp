@@ -115,3 +115,38 @@ Proof.
   exists (r * 36 * blocks). ring.
 Qed.
 End ExpertPair.
+
+Module PackedVector.
+
+Definition index r stride group lane := r*stride + group*8 + lane.
+
+Theorem covers_row r stride nc col :
+  0 <= col < nc -> nc mod 8 = 0 ->
+  exists g l, 0 <= g < nc/8 /\ 0 <= l < 8 /\ index r stride g l = r*stride + col.
+Proof.
+  intros C M. exists (col/8), (col mod 8). unfold index.
+  pose proof (Z.div_mod col 8 ltac:(lia)).
+  pose proof (Z.div_mod nc 8 ltac:(lia)).
+  pose proof (Z.mod_pos_bound col 8 ltac:(lia)). lia.
+Qed.
+
+Theorem inside_row r stride groups g lane :
+  8*groups <= stride -> 0 <= g < groups -> 0 <= lane < 8 ->
+  r*stride <= index r stride g lane < (r+1)*stride.
+Proof. unfold index. nia. Qed.
+
+Theorem disjoint_rows r s stride groups g h i j :
+  r < s -> 8*groups <= stride ->
+  0 <= g < groups -> 0 <= i < 8 -> 0 <= h < groups -> 0 <= j < 8 ->
+  index r stride g i < index s stride h j.
+Proof. unfold index. nia. Qed.
+
+Theorem first_row stride g l : index 0 stride g l = g*8+l.
+Proof. reflexivity. Qed.
+
+Theorem input_block r rows blocks b :
+  0 <= r < rows -> 0 <= b < blocks ->
+  0 <= r*blocks+b < rows*blocks.
+Proof. nia. Qed.
+
+End PackedVector.

@@ -4411,7 +4411,14 @@ template <> void gemv<block_q4_K, 4, 8, GGML_TYPE_Q8_K>(int n, float * s, size_t
 }
 
 template <> void gemv<block_q4_K, 8, 8, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+#if defined(__AVX2__)
+    assert(nr == 1);
+    UNUSED(bs);
+    UNUSED(nr);
+    ggml_gemv_q4_K_8x8_one(n, s, vx, vy, nc);
+#else
     ggml_gemv_q4_K_8x8_q8_K(n, s, bs, vx, vy, nr, nc);
+#endif
 }
 
 template <> void gemv<block_q5_K, 4, 8, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
@@ -5370,7 +5377,7 @@ static void repack_expert_pair_q4_K(const ggml_compute_params * params, ggml_ten
             const ggml_tensor * w = out->src[0];
             float * dst = (float *) ((char *) out->data + slot * out->nb[1]) + range.first;
             const char * tile = (const char *) w->data + expert * w->nb[2] + range.first * w->nb[1];
-            ggml_gemv_q4_K_8x8_q8_K(n, dst, out->ne[0], tile, params->wdata, 1, range.rows);
+            ggml_gemv_q4_K_8x8_one(n, dst, tile, params->wdata, range.rows);
         }
     }
 }

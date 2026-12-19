@@ -1696,55 +1696,36 @@ static inline void gemv_q4_K_8x8_block_avx2(const block_q4_Kx8 * GGML_RESTRICT b
 
 #endif // defined(__AVX2__)
 
-void ggml_gemv_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
-    const int qk = QK_K;
-    const int nb = n / qk;
-    const int ncols_interleaved = 8;
-    const int blocklen = 8;
-
-    assert (n % qk == 0);
-    assert (nc % ncols_interleaved == 0);
-
-    UNUSED(s);
-    UNUSED(bs);
-    UNUSED(vx);
-    UNUSED(vy);
-    UNUSED(nr);
-    UNUSED(nc);
-    UNUSED(nb);
-    UNUSED(ncols_interleaved);
-    UNUSED(blocklen);
-
 #if defined(__AVX2__)
+void ggml_gemv_q4_K_8x8_one(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nc) {
+    assert(n % QK_K == 0 && nc % 8 == 0);
+    const int64_t nb = n / QK_K;
+    const auto * a = (const block_q8_K *) vy;
+    const auto * weights = (const block_q4_Kx8 *) vx;
     // shuffle mask to rearrange the 8 fp16 deltas of block_q4_Kx8 into lane order
     const __m128i deltamask = _mm_set_epi8(15, 14, 7, 6, 13, 12, 5, 4, 11, 10, 3, 2, 9, 8, 1, 0);
     // permute mask to put the accumulated lanes back into output order
     const __m256i finalpermutemask = _mm256_set_epi32(7, 5, 3, 1, 6, 4, 2, 0);
 
-    const int64_t b_nb = n / QK_K;
-
-    const block_q4_Kx8 * b_ptr_start = (const block_q4_Kx8 *) vx;
-    const block_q8_K *   a_ptr_start = (const block_q8_K *)   vy;
-
-    for (int64_t y = 0; y < nr; y++) {
-        const block_q8_K * a_ptr = a_ptr_start + (y * nb);
-
-        // process eight interleaved block_q4_K at a time
-        for (int64_t x = 0; x < nc / 8; x++) {
-            const block_q4_Kx8 * b_ptr = b_ptr_start + (x * b_nb);
-
-            // master FP accumulators
-            __m256 acc_row      = _mm256_setzero_ps();
-            __m256 acc_min_rows = _mm256_setzero_ps();
-
-            for (int64_t b = 0; b < nb; ++b) {
-                gemv_q4_K_8x8_block_avx2(b_ptr + b, a_ptr + b, deltamask, &acc_row, &acc_min_rows);
-            }
-
-            // permute the accumulated values into output order and store
-            acc_row = _mm256_permutevar8x32_ps(acc_row, finalpermutemask);
-            _mm256_storeu_ps(s + (y * nr + x * 8), _mm256_sub_ps(acc_row, acc_min_rows));
+    for (int64_t x = 0; x < nc / 8; ++x) {
+        const auto * tile = weights + x * nb;
+        __m256 acc = _mm256_setzero_ps();
+        __m256 mins = _mm256_setzero_ps();
+        for (int64_t b = 0; b < nb; ++b) {
+            gemv_q4_K_8x8_block_avx2(tile + b, a + b, deltamask, &acc, &mins);
         }
+        acc = _mm256_permutevar8x32_ps(acc, finalpermutemask);
+        _mm256_storeu_ps(s + x * 8, _mm256_sub_ps(acc, mins));
+    }
+}
+#endif
+
+void ggml_gemv_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__)
+    const int64_t nb = n / QK_K;
+    const auto * input = (const block_q8_K *) vy;
+    for (int64_t y = 0; y < nr; ++y) {
+        ggml_gemv_q4_K_8x8_one(n, s + y * bs, vx, input + y * nb, nc);
     }
 #else
     ggml_gemv_q4_K_8x8_q8_K_generic(n, s, bs, vx, vy, nr, nc);
