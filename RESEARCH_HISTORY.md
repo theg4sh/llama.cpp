@@ -571,3 +571,72 @@ GGML_CPU_DISABLE_FUSION=0 build/bin/test-tiled-mulmat --fuzz
 nm -S --size-sort "$cpu_dir/libggml-cpu.so" | grep ggml_gemv
 objdump -d -C "$cpu_dir/libggml-cpu.so"
 ```
+
+## EPYC 7D12 memory channels and expert placement, 2026-12-19
+
+I tested the native CPU build from `bda710b` on a single-socket GIGABYTE MZ32-AR1 with an AMD EPYC 7D12. No firmware settings, memory policies for other processes or launcher defaults changed.
+
+### What can be placed manually
+
+Linux reports one memory-bearing NUMA node. Node 0 includes CPUs 0-63. The 32 physical cores occupy logical CPUs 0-31, and their SMT siblings occupy 32-63. Each 16 MiB L3 cache serves four physical cores. The groups start at CPU 0, 4, 8, 12, 16, 20, 24 and 28. EDAC reports four 16 GiB ranks on each of controller channels 2, 3, 4 and 5, totalling 256 GiB. EDAC channel numbers do not identify a particular motherboard slot or DRAM bank.
+
+The cores reach memory through the socket's I/O die. The [AMD SP3 NUMA topology specification, pages 7-9](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/specifications/56338-socket-sp3-platform-numa-topology-family-17h-models-30h-3fh.pdf#page=7) lists this channel population as the preferred four-channel arrangement under NPS1. The observed single node is consistent with that arrangement. Linux node counts alone do not prove the active hardware interleave. The [MZ32-AR1 manual, Memory Addressing](https://download.gigabyte.com/FileList/Manual/server_manual_MZ32-AR1_3001.pdf#page=73) lists NPS choices. AMD's public model table omits the OEM 7D12, so support for NPS2 or NPS4 on this specific processor remains unverified.
+
+Linux can assign threads to CPUs and bind anonymous pages to an existing node. It cannot pick a physical channel for an expert here. The running kernel has `CONFIG_NUMA=y` and `CONFIG_NUMA_EMU` disabled. [NUMA emulation](https://docs.kernel.org/6.2/x86/x86_64/boot-options.html) would split memory logically without reprogramming the controller. [L3-as-NUMA](https://www.amd.com/content/dam/amd/en/documents/epyc-technical-docs/tuning-guides/2020-amd-epyc-7002-tg-rdbms-56949_1_0.pdf#page=8) changes how caches appear to the OS while NPS still controls channel grouping.
+
+### First-touch experiment
+
+A temporary local probe first wrote eight separate 512 MiB regions, one per L3 group. It queried one page per 2 MiB via `move_pages` with a null destinations array. All 2,048 samples were on node 0 in each run. I tested all 64 writer/reader group pairs in random order five times. Each pair used a randomized dependent pointer chain with 131,072 measured hops on one core and a sequential 512 MiB read across four cores in the reader group. For each reader I compared the median for its own writer with the median of the seven other writer medians. The table shows medians across readers.
+
+| Page advice | Same group ns/hop | Other groups ns/hop | Same group GB/s | Other groups GB/s |
+| --- | ---: | ---: | ---: | ---: |
+| MADV_HUGEPAGE | 127.74 | 127.82 | 33.52 | 33.55 |
+| MADV_NOHUGEPAGE | 154.62 | 154.63 | 33.30 | 33.34 |
+
+Changing the first writer produced no consistent locality advantage. The page size comparison concerns the synthetic access pattern. It does not establish a model speedup from huge pages.
+
+### CPU placement on Qwen4 35B-A3B Q4_K_M
+
+I ran each case once in the order shown and once in reverse, with three 40-token decode repetitions per invocation. I checked the worker masks via `/proc/PID/task/*/status`. The table shows the mean and sample standard deviation over six repetitions. The results combine cache sharing, worker placement and memory traffic. They do not measure throughput per DRAM channel.
+
+| Workers | CPU placement | Mask | Tokens/s |
+| ---: | --- | --- | ---: |
+| 32 | Scheduler default | unset | 16.81 +/- 0.16 |
+| 32 | One per physical core | 0xffffffff | 17.59 +/- 0.12 |
+| 16 | Two per L3 | 0x33333333 | 16.53 +/- 0.09 |
+| 16 | Four per L3 on four groups | 0xffff | 15.25 +/- 0.08 |
+| 8 | One per L3 | 0x11111111 | 15.26 +/- 0.10 |
+| 8 | Four per L3 on two groups | 0xff | 9.90 +/- 0.03 |
+
+Strict placement on physical cores improved 32-thread decode by 4.67%. I also ran four uncached requests through the Qwen4 server with the default n-gram settings, in both orders. Outputs, finish reasons and draft counts matched for 209 generated tokens per run. Total request time excluding startup went from 14.186 to 13.450 seconds in the first comparison and from 13.889 to 13.441 seconds in the reverse comparison.
+
+Use the CPU mask only on a host with this CPU numbering and the corresponding allowed CPU set. Set `model` to the GGUF path from `./run-fastest.sh --dry-run qwen4`. For the other rows, change the worker count and mask together.
+
+```bash
+numactl --hardware
+lscpu -e=CPU,NODE,SOCKET,CORE,CACHE
+grep -H . /sys/devices/system/edac/mc/mc0/rank*/{dimm_location,size}
+build/bin/llama-bench -m "$model" --offline -ngl 0 -t 32 -p 0 -n 40 -r 3 -o jsonl
+build/bin/llama-bench -m "$model" --offline -ngl 0 -t 32 -p 0 -n 40 -r 3 -o jsonl -C 0xffffffff --cpu-strict 1
+./run-fastest.sh qwen4 serve --cpu-mask 0xffffffff --cpu-strict 1
+```
+
+### Expert allocation and a two-node design to test
+
+The Qwen4 process had about 17.2 GiB of resident mapped GGUF data and 14.8 GiB of anonymous memory on node 0 during a sampled run. These figures include other weights and runtime buffers. In `src/llama-mmap.cpp`, the file mapping is read-only and shared. [Linux NUMA policy](https://docs.kernel.org/admin-guide/mm/numa_memory_policy.html) ignores a VMA binding on those shared regular-file pages. In `ggml/src/ggml-cpu/repack.cpp`, `ggml_backend_cpu_repack_buffer_type_alloc_buffer` uses the ordinary CPU allocator and the Q4_K repacker writes the destination sequentially. The CPU allocator normally requests 64-byte alignment. The decode scheduler in `ggml-cpu-impl.h` divides each selected expert into 16-output groups. Pinning workers alone leaves page ownership unchanged.
+
+I would keep the present firmware configuration as the baseline. If the installed firmware offers NPS2 for this CPU, test it as a separate maintenance experiment with memory interleaving on Auto. First confirm two nodes with both CPUs and usable RAM, then measure local versus cross-node access. A firmware menu option or two software node IDs alone do not establish physical locality. Avoid assuming that NPS4 gives four useful memory domains with this population.
+
+If two real memory domains show a local advantage, split each selected projection by output rows across both domains. The current scheduler uses all workers on every active expert. Placing whole experts round-robin while keeping this scheduler would send one worker group across the fabric for every selected expert. With row splitting, each node reads its own weights and writes its part of the output. Both nodes can reuse the small activation vector. Preserve the active ID list, repeated IDs and skipped outputs. Keep load balancing within each node.
+
+| Local projection | Weight size per expert | Output rows per half | 4 KiB pages per half |
+| --- | ---: | ---: | ---: |
+| Qwen4 gate or up Q4_K | 576 KiB | 256 | 72 |
+| Qwen4 down Q4_K | 576 KiB | 1,024 | 72 |
+| Qwen4 down Q6_K | 840 KiB | 1,024 | 105 |
+| GLM gate or up Q4_K | 4,608 KiB | 1,024 | 576 |
+| GLM down Q4_K | 4,608 KiB | 2,048 | 576 |
+
+Each half ends on a 16-row boundary. Its byte size is a multiple of 4 KiB, assuming full quantization blocks. A separate local Rocq check verified these identities and non-overlap for page-aligned ranges. Use one page-aligned anonymous arena per node and a single-node `mbind(MPOL_BIND)` before any writes. Place each half at a node-local offset. Separate arenas avoid mixing node owners within a 2 MiB transparent huge page. Verify residency with `move_pages`, compare logits and benchmark before enabling this path. GLM's routed weights alone total 159.47 GiB, so duplicating the full set would exceed this host's memory.
+
+This is a design proposal. No two-node execution was tested. [Upstream PR 32461](https://github.com/ggml-org/llama.cpp/pull/32461) already explores node-local tensor parallelism and should be evaluated before building a separate implementation.
