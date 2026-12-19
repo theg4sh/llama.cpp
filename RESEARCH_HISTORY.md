@@ -640,3 +640,28 @@ If two real memory domains show a local advantage, split each selected projectio
 Each half ends on a 16-row boundary. Its byte size is a multiple of 4 KiB, assuming full quantization blocks. A separate local Rocq check verified these identities and non-overlap for page-aligned ranges. Use one page-aligned anonymous arena per node and a single-node `mbind(MPOL_BIND)` before any writes. Place each half at a node-local offset. Separate arenas avoid mixing node owners within a 2 MiB transparent huge page. Verify residency with `move_pages`, compare logits and benchmark before enabling this path. GLM's routed weights alone total 159.47 GiB, so duplicating the full set would exceed this host's memory.
 
 This is a design proposal. No two-node execution was tested. [Upstream PR 32461](https://github.com/ggml-org/llama.cpp/pull/32461) already explores node-local tensor parallelism and should be evaluated before building a separate implementation.
+
+## Arch Linux kernel comparison for CPU inference in KVM, 2026-12-19
+
+I would keep the installed Arch kernel for generation throughput. [PREEMPT_RT](https://docs.kernel.org/core-api/real-time/theory.html) improves the scheduler's ability to interrupt kernel work by changing locking and interrupt handling. That helps applications with deadlines. [Red Hat's guidance](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux_for_real_time/8/html/installing_rhel_8_for_real_time/assembly_installing-rhel-for-real-time_installing-rhel8-for-real-time) discusses the potential cost in throughput. On this board the firmware and memory controller still determine the physical channel mapping.
+
+I booted the installed kernel and verified Arch packages for [RT](https://archlinux.org/packages/extra/x86_64/linux-rt/), [Zen](https://archlinux.org/packages/extra/x86_64/linux-zen/), [LTS](https://archlinux.org/packages/core/x86_64/linux-lts/) and [RT-LTS](https://archlinux.org/packages/extra/x86_64/linux-rt-lts/) in disposable KVM guests. The installed kernel, boot configuration and BIOS stayed unchanged. Each guest used 4 GiB, two four-core virtual nodes, the host CPU model and the same CPU build from `bda710b`. I copied the read-only Qwen2.5 1.5B Q4_K_M image into guest RAM before each run. I pinned vCPUs 0-7 individually to host CPUs 0-7 before starting the guest, with QEMU management on CPU 8. Early runs that allowed vCPU migration varied widely and are excluded.
+
+The table reports mean tokens/s with sample standard deviation in parentheses. Each kernel ran four repetitions per boot across two boots. I reversed the order on the second pass. I tested lazy preemption separately in two further boots.
+
+| Guest kernel | Active preemption | Prompt 128 | Generate 64 |
+| --- | --- | ---: | ---: |
+| 7.3.8-arch1-1 | full | 189.82 (3.28) | 31.71 (0.10) |
+| 7.3.10-rt2-arch1-1-rt | RT, lazy | 193.20 (0.97) | 31.28 (0.11) |
+| 7.3.9-zen1-1-zen | full | 188.87 (4.07) | 31.75 (0.13) |
+| 6.18.68-2-lts | voluntary | 192.16 (3.69) | 32.01 (0.08) |
+| 6.18.69-rt10-arch1-1-rt-lts | RT, lazy | 192.51 (0.98) | 31.39 (0.08) |
+| 7.3.8-arch1-1 with `preempt=lazy` | lazy | 190.77 (3.81) | 31.68 (0.10) |
+
+```sh
+llama-bench -m /model.gguf --offline -ngl 0 -t 8 -C 0xff --cpu-strict 1 -p 128 -n 64 -r 4 -o jsonl
+```
+
+The [kernel parameter documentation](https://docs.kernel.org/admin-guide/kernel-parameters.html) describes dynamic preemption. The 7.3.8 guest exposed only full and lazy in `/sys/kernel/debug/sched/preempt`. Its boot log rejected `preempt=none` and `preempt=voluntary` and retained full preemption. I excluded those attempts from the table.
+
+RT processed prompts about 1.8% faster and generated about 1.3% slower than the installed kernel in this test. LTS had the highest generation rate, about 1% ahead. These small differences are specific to this guest, workload and kernel builds. The host scheduler still controls vCPU execution. The test does not isolate preemption from other build differences or measure tail latency under interrupt load. A bare-metal comparison with a representative MoE workload would be needed before switching kernels.
