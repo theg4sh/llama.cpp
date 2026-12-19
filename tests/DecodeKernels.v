@@ -433,4 +433,25 @@ Proof.
   - symmetry. apply Z.mod_unique with (q := side); [left; lia|ring].
 Qed.
 
+(* Q6_K decode assigns one team to each active slot. Each team starts at rotation zero. *)
+Theorem team_owner threads slots slot groups row :
+  0 < threads -> 0 < slots -> threads mod slots = 0 ->
+  0 <= slot < slots -> 0 <= row < 16 * groups ->
+  let workers := threads / slots in
+  exists! i, 0 <= i < threads /\ i / workers = slot /\ Rotation.owns O groups workers (i mod workers) row.
+Proof.
+  intros T S D L R workers.
+  assert (E : threads = slots * workers) by (unfold workers; pose proof (Z.div_mod threads slots ltac:(lia)); lia).
+  assert (W : 0 < workers) by nia.
+  destruct (Rotation.unique_owner O groups workers row W R) as [rank [H U]].
+  assert (K : 0 <= rank < workers) by (unfold Rotation.owns in H; tauto).
+  exists (slot * workers + rank). split.
+  - split; [nia|]. split.
+    + symmetry. apply Z.div_unique with (r := rank); [left; lia|ring].
+    + replace ((slot * workers + rank) mod workers) with rank; [exact H|].
+      apply Z.mod_unique with (q := slot); [left; lia|ring].
+  - intros i [_ [Q A]]. specialize (U _ A).
+    pose proof (Z.div_mod i workers ltac:(lia)). nia.
+Qed.
+
 End ExpertLayout.
