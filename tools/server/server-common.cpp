@@ -1704,10 +1704,12 @@ json oaicompat_chat_params_parse(
     }
 
     // Parse the OAI "reasoning_effort" field; "none" (or "off") disables reasoning.
+    bool disable_reasoning = false;
     if (body.contains("reasoning_effort")) {
         auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
         const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
         if (reasoning_effort == "none" || reasoning_effort == "off") {
+            disable_reasoning = true;
             inputs.enable_thinking = false;
             // Some models use reasoning_effort = none and some throw an exception, so check the model's list of effort levels first
             if (std::find(levels.begin(), levels.end(), reasoning_effort) != levels.end()) {
@@ -1732,14 +1734,28 @@ json oaicompat_chat_params_parse(
     session_params.media_marker = media_marker;
     out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
 
-    llama_params["prompt"] = out_session.prompt().str();
-
     // Reasoning budget: pass parameters through to sampling layer
     {
         int reasoning_budget = json_value(body, "reasoning_budget_tokens",
                                json_value(body, "thinking_budget_tokens", -1));
         if (reasoning_budget == -1) {
             reasoning_budget = opt.reasoning_budget;
+            const auto & start = out_session.thinking_start_tag();
+            // Some templates always open a thinking block and default to maximum effort for unknown levels.
+            if (disable_reasoning && !start.empty() && !out_session.thinking_end_tags().empty() &&
+                    string_ends_with(string_strip(out_session.generation_prompt()), start)) {
+                reasoning_budget = 0;
+                if (!inputs.chat_template_kwargs.count("reasoning_effort")) {
+                    const auto & levels = caps.at("reasoning_effort_levels");
+                    for (const char * effort : { "none", "minimal", "low" }) {
+                        if (std::find(levels.begin(), levels.end(), effort) != levels.end()) {
+                            inputs.chat_template_kwargs["reasoning_effort"] = json(effort).dump();
+                            out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
+                            break;
+                        }
+                    }
+                }
+            }
         }
 
         if (!out_session.thinking_end_tags().empty()) {
@@ -1750,6 +1766,8 @@ json oaicompat_chat_params_parse(
             llama_params["reasoning_control"] = json_value(body, "reasoning_control", false);
         }
     }
+
+    llama_params["prompt"] = out_session.prompt().str();
 
     // Handle "logprobs" field
     // TODO: The response format of this option is not yet OAI-compatible, but seems like no one really using it; We may need to fix it in the future
