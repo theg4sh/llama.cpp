@@ -4,6 +4,7 @@
 
 #if defined(__gnu_linux__) && defined(__x86_64__)
 #include "ggml-cpu.h"
+#include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -766,9 +767,54 @@ static void print_mmid_table(int64_t K, int64_t R, int64_t n_experts, int64_t k,
     }
 }
 
+#if defined(__gnu_linux__) && defined(__x86_64__)
+// Run with at least eight physical cores on one node.
+static void test_expert_affinity(ggml_backend_t backend) {
+    constexpr int threads = 8;
+    cpu_set_t allowed, masks[threads] = {};
+    GGML_ASSERT(sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+    cpu_set_n_threads(backend, threads);
+    auto capture = [](ggml_tensor *, const ggml_tensor *, int ith, int nth, void * data) {
+        GGML_ASSERT(nth == threads);
+        GGML_ASSERT(sched_getaffinity(0, sizeof(cpu_set_t), &static_cast<cpu_set_t *>(data)[ith]) == 0);
+    };
+
+    for (bool moe : { true, false, true }) {
+        ggml_context * ctx = ggml_init({ 1024*1024, nullptr, true });
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 1);
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 32, moe ? 2 : 1);
+        ggml_tensor * y = moe ? ggml_mul_mat_id(ctx, w, x, ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1)) : ggml_mul_mat(ctx, w, x);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, ggml_map_custom1_inplace(ctx, y, capture, GGML_N_TASKS_MAX, masks));
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_buffer_clear(buf, 0);
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        cpu_set_t after, used;
+        GGML_ASSERT(sched_getaffinity(0, sizeof(after), &after) == 0 && CPU_EQUAL(&after, &allowed));
+        CPU_ZERO(&used);
+        for (const auto & mask : masks) {
+            if (moe) {
+                GGML_ASSERT(CPU_COUNT(&mask) == 1);
+                CPU_OR(&used, &used, &mask);
+            } else {
+                GGML_ASSERT(CPU_EQUAL(&mask, &allowed));
+            }
+        }
+        if (moe) {
+            GGML_ASSERT(CPU_COUNT(&used) == threads);
+            CPU_AND(&used, &used, &allowed);
+            GGML_ASSERT(CPU_COUNT(&used) == threads);
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+}
+#endif
+
 int main(int argc, char ** argv) {
 #if defined(__gnu_linux__) && defined(__x86_64__)
     bool run_numa = false;
+    bool run_affinity = false;
 #endif
     bool run_bench = false;
     bool run_fuzz = false;
@@ -780,6 +826,8 @@ int main(int argc, char ** argv) {
 #if defined(__gnu_linux__) && defined(__x86_64__)
         } else if (strcmp(argv[i], "--numa") == 0) {
             run_numa = true;
+        } else if (strcmp(argv[i], "--affinity") == 0) {
+            run_affinity = true;
 #endif
         } else {
             fprintf(stderr, "error: unknown argument: %s\n", argv[i]);
@@ -805,6 +853,11 @@ int main(int argc, char ** argv) {
     const int32_t repeated[] = { 7, -1, 2, 7 };
     const int32_t skipped[] = { -1, -1, -1, -1 };
 #if defined(__gnu_linux__) && defined(__x86_64__)
+    if (run_affinity) {
+        test_expert_affinity(backend);
+        ggml_backend_free(backend);
+        return 0;
+    }
     if (run_numa) {
         setenv("GGML_CPU_NUMA_EXPERTS", "1", 1);
         auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));

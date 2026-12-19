@@ -23,6 +23,11 @@ void ggml_cpu_compute_paired_projections(const struct ggml_compute_params * para
 bool ggml_cpu_extra_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op);
 bool ggml_cpu_extra_work_size(int n_threads, const struct ggml_tensor * op, size_t * size);
 
+#if defined(__gnu_linux__) && defined(__x86_64__)
+#define GGML_CPU_HAVE_MOE_AFFINITY
+bool ggml_cpu_moe_cores(int * cpus, int n_threads);
+#endif
+
 #ifdef __cplusplus
 }
 
