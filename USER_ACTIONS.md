@@ -5,7 +5,7 @@
 1. Keep the current Arch kernel, automatic worker placement and the default transparent huge page policy for normal service. Use `./run-fastest.sh qwen4`. No privileged changes are needed.
 2. Before maintenance, save a baseline using the commands below. Allow a quiet window with console or BMC access for each boot test. Keep other inference jobs, VMs and builds off the test cores and their SMT siblings.
 3. Test scheduler ticks first, then physical NUMA if the firmware supports it. Test 1 GiB pages last. Return to the ordinary boot between experiments.
-4. Save the results directory printed by each run. Keep a setting only when repeated runs improve the workload you actually serve, with stable output and acceptable load time. See [measurements and limitations](RESEARCH_HISTORY.md#automatic-moe-worker-placement-on-linux-x86-64-2026-12-19).
+4. Save the results directory printed by each run. Keep a setting only when repeated runs improve the workload you actually serve, with stable output and acceptable load time. See [measurements and limitations](RESEARCH_HISTORY.md#active-moe-weights-and-worker-scheduling-2026-12-19).
 
 This host has a GIGABYTE MZ32-AR1-00, firmware R50, 32 physical cores, 64 logical CPUs and about 251 GiB usable RAM. On the original boot, CPU `i` and `i+32` share a core for `i=0..31`. Linux sees one memory node. Recheck CPU numbering and available RAM after each firmware change.
 
@@ -138,12 +138,16 @@ Use normal one-node firmware. Check that at least 16 GiB can be removed from gen
 pool=/sys/kernel/mm/hugepages/hugepages-1048576kB
 cat "$pool"/{nr,free}_hugepages
 build/bin/test-tiled-mulmat --pages
-GGML_CPU_REPACK_PAGES=2M run_epyc_case thp -t 32
-GGML_CPU_REPACK_PAGES=1G run_epyc_case huge -t 32
-GGML_CPU_REPACK_PAGES=1G run_epyc_case huge2 -t 32
-GGML_CPU_REPACK_PAGES=2M run_epyc_case thp2 -t 32
+GGML_CPU_MOE_AFFINITY=1 GGML_CPU_REPACK_PAGES=2M run_epyc_case thp -t 32
+GGML_CPU_MOE_AFFINITY=1 GGML_CPU_REPACK_PAGES=1G run_epyc_case huge -t 32
+GGML_CPU_MOE_AFFINITY=1 GGML_CPU_REPACK_PAGES=1G run_epyc_case huge2 -t 32
+GGML_CPU_MOE_AFFINITY=1 GGML_CPU_REPACK_PAGES=2M run_epyc_case thp2 -t 32
 grep -iE 'huge|failed|fallback' "$out"/huge*.log
 awk '/^KernelPageSize:/{k=$2} /^Private_Hugetlb:/ && $2 {print k,$2}' "$out/huge.smaps"
 awk '/^AnonHugePages:/{s+=$2} END{print s}' "$out/thp.smaps"
 cat "$pool/free_hugepages"
 ```
+
+## What to keep
+
+Label the directories by boot and record the firmware setting alongside the NUMA results. Keep `host.txt`, the JSONL samples and the matching logs, CPU lists, memory maps and interrupt counts. These files can contain local paths and kernel arguments. Keep them private. For review on this machine, send just the directory paths and boot labels.

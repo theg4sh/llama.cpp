@@ -43,6 +43,8 @@ Checkpoint 3 claimed gemm_q4_b32_8x8_q8_0_lut_avx lacks an AVX2 path. Wrong: the
 
 ## Checkpoint 5: real 35B MoE validation (Qwen4-35B-A3B-Uncensored-Q4_K_M) (2026-12-14T22:33:36Z)
 
+Update on 2026-12-19. The [operation trace](#qwen4-bandwidth-correction) replaces the 1.7 GB estimate below with 2.73 GB per token.
+
 Ran the sweep on the real 35B (models/Qwen4-35B-A3B, 33.52 GiB Q4_K_M) with the current build (q4_K + q4_0 GEMV rewrites, vocab changes). vs user baseline 06e5baa: t=8 pp512 46.04/52.06 (noisy first run), tg128 14.99/15.02; t=16 pp512 85.20/85.39, tg128 16.42/16.41; t=32 pp512 113.04/114.48, tg128 16.80/16.87. All within noise: the GEMV rewrites are neutral on the MoE path, as expected (bandwidth-bound). t=32 remains the peak. MoE bandwidth gap persists: 16.8 t/s x ~1.7 GB active = ~28.5 GB/s vs dense ~48-52 GB/s (~60%). Candidate causes: scattered expert rows (TLB/DRAM page pressure), per-op thread sync (~64 layers x barrier), small per-thread nc slices in forward_mul_mat_id. Not resolved - needs op-level profiling to attribute.
 
 
@@ -841,3 +843,76 @@ grep LOC /proc/interrupts
 Suppressing worker ticks increased stock throughput by 1.29% and LTS throughput by 0.58%. The stock deficit of 0.52% disappeared. An interrupted worker can delay the rest of the team at graph barriers. Linux documents the [conditions for tick suppression](https://docs.kernel.org/timers/no_hz.html) and the [costs of CPU isolation](https://docs.kernel.org/admin-guide/cpu-isolation.html). A worker needs a CPU with no other runnable tasks for effective tick suppression.
 
 These results isolate a runtime effect in KVM. Interrupt delivery overhead can differ on bare metal, and this experiment did not rebuild the same kernel with two different HZ settings. Keep the current host kernel and boot settings unless the same benefit is demonstrated on the host's actual workload.
+
+## Active MoE weights and worker scheduling, 2026-12-19
+
+### Qwen4 bandwidth correction
+
+The 1.7 GB per token estimate in checkpoint 5 missed part of the active matrix payload. A one-token graph trace of Qwen4 35B-A3B Q4_K_M on the EPYC 7D12 contained 635 matrix operations. I counted both projections of each fused pair, each ordinary matrix once and eight selected expert slots for each routed projection. The record for a fused second projection has zero separate elapsed time but still contributes weights.
+
+| Format | Active weights | Packed bytes |
+| --- | ---: | ---: |
+| Q4_K | 1,885,339,648 | 1,060,503,552 |
+| Q6_K | 1,055,916,032 | 866,181,120 |
+| BF16 | 359,399,424 | 718,798,848 |
+| F32 | 21,053,440 | 84,213,760 |
+| Total | 3,321,708,544 | 2,729,697,280 |
+
+The matrix payload times the original 16.8 tokens/s gives 45.9 GB/s. At the new 18.04 tokens/s it gives 49.2 GB/s. These are logical bytes. They exclude KV, activations, cache hits, read amplification and page walks. The earlier comparison to a 52 GB/s dense run overstated the gap. Direct DRAM traffic would require memory controller counters.
+
+I timed worker zero before each operation, after computation and after the graph barrier. The entries below sum the 20 or 40 matching operations per token and average 15 decode steps after warmup. Wait time includes imbalance and runtime overhead. The profiler ran in a separate build.
+
+| Selected projection | Bytes per token | Before compute + wait (ms) | After compute + wait (ms) | Before / after logical GB/s |
+| --- | ---: | ---: | ---: | ---: |
+| Q4_K gate and up | 377,487,360 | 5.430 + 0.335 | 5.448 + 0.295 | 65.5 / 65.7 |
+| Q4_K down | 94,371,840 | 1.362 + 0.104 | 1.365 + 0.091 | 64.4 / 64.9 |
+| Q6_K down | 137,625,600 | 3.186 + 0.969 | 2.086 + 0.581 | 33.1 / 51.6 |
+
+In the compact single-token Q6_K path, four consecutive workers now share one active slot on this 32-worker, eight-slot workload. Each worker gets a larger contiguous span of rows. The previous loop split all eight slots over all 32 workers. Other worker counts retain the original schedule when the slots do not divide the workers evenly. Repeated expert IDs retain their separate output slots. Applying the same strategy to the paired Q4_K path increased the time there, so it was left unchanged.
+
+For uninstrumented timing, I used two fresh processes per build in old, new, new, old order. The four means were 17.7949, 18.0369, 18.0475 and 17.8275 tokens/s. Across eight samples per version the means and sample deviations were 17.8112 (0.0757) and 18.0422 (0.0173), a 1.30% difference. Qwen4 produced byte-identical logits across the two builds for a 128-token prompt and 24 generation steps.
+
+Use the Qwen4 model path from [the host setup](USER_ACTIONS.md) and the same release flags on revisions `eb001f7` and `acf0207`. Leave affinity variables unset.
+
+```bash
+build/bin/llama-bench -m "$model" --offline -ngl 0 -t 32 -p 0 -n 64 -r 4 -o jsonl
+build/bin/test-backend-ops test -b CPU -o MUL_MAT_ID -p 'n_mats=13'
+```
+
+### Sharing cores with other processes
+
+The automatic policy samples [per-thread resource usage](https://man7.org/linux/man-pages/man2/getrusage.2.html) on eligible Linux x86-64 MoE graphs. It backs off if a pinned worker experienced involuntary preemption and missed more than both 2 ms and one quarter of the graph duration. Subsequent graphs on that submitting thread use the scheduler for five seconds before retrying. The retry deadline survives temporary worker pools. Explicit masks, OpenMP placement and NUMA policy still take precedence. Set `GGML_CPU_MOE_AFFINITY=1` for fixed automatic placement or `0` for the scheduler.
+
+I restricted Qwen4 to CPUs 0-15 with eight workers so the scheduler had spare physical cores. The competing process ran `yes` with output redirected to /dev/null on CPU 0 from worker startup until that benchmark exited. Each cell covers two fresh processes in opposite order, three 16-token samples each. A graph callback saw eight one-CPU masks, then eight 16-CPU masks, then one-CPU masks again after 5.2 seconds. With fixed binding it observed one-CPU masks throughout.
+
+| Workload | Fixed tokens/s | Automatic tokens/s | Scheduler tokens/s |
+| --- | ---: | ---: | ---: |
+| Quiet | 14.6264 | 14.5773 | Unmeasured |
+| One competing task | 7.7337 | 14.3377 | 14.5567 |
+
+The first automatic run includes the cost of detecting contention. The test only covers competition on a pinned CPU with spare cores available. A fully saturated machine or a busy SMT sibling can behave differently.
+
+```bash
+taskset -c 0-15 build/bin/llama-bench --offline -m "$model" -ngl 0 -t 8 -p 0 -n 16 -r 3 -o jsonl
+taskset -c 0-15 build/bin/test-tiled-mulmat --affinity
+```
+
+### Grouped Q4_0 on AVX2
+
+The grouped AVX2 vector kernel can accumulate eight pairs per 16-bit lane before widening once. With the full Q4_0 range the magnitude is at most 16 * 8 * 128 = 16,384. The `q4_0_pair_step` proof in `tests/DecodeKernels.v` covers the signed product and intermediate integer bounds. Scale application and floating-point reduction order stay the same.
+
+On Gemma 4 12B QAT, the logits for 24 steps after a 128-token prompt were byte-identical to the previous backend on the same weights.
+
+Gemma's end-to-end process means in old, new, new, old order were 9.176, 9.205, 9.204 and 9.022 tokens/s. The last baseline included an 8.852 sample. The six-sample means were 9.099 and 9.205 tokens/s with sample deviations 0.126 and 0.007. The variation in the baseline limits the precision of the whole-model comparison.
+
+```bash
+gem=$(./run-fastest.sh --dry-run gemma | python3 -c 'import shlex,sys; a=shlex.split(sys.stdin.read()); print(a[a.index("-m")+1])')
+build/bin/test-tiled-mulmat
+build/bin/llama-bench -m "$gem" --offline -ngl 0 -t 32 -p 0 -n 48 -r 3 -o jsonl
+```
+
+### Software checks
+
+The release build passed all 80 CTest cases, 15 targeted MUL_MAT and 46 targeted MUL_MAT_ID cases, and the tiled matrix fuzz test. The additional builds covered native AddressSanitizer and UndefinedBehaviorSanitizer, portable CPU without AVX, and pthread affinity without OpenMP. Rocq 9.3 compiled and checked `CpuKernels.v`, `ReasoningBudget.v` and `DecodeKernels.v` without additional axioms. The proofs cover the integer bounds and team partition, with implementation and floating-point behavior checked separately by the tests above.
+
+The host still had one memory node, an empty `nohz_full` worker list and no reserved 1 GiB pages. The [maintenance checklist](USER_ACTIONS.md) gives independent boot comparisons and rollback steps. The earlier guest results do not establish physical NUMA, tick suppression or 1 GiB page gains on the host.
