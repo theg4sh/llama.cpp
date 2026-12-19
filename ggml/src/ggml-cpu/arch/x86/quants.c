@@ -1700,20 +1700,8 @@ void ggml_vec_dot_tq2_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #endif
 }
 
-void ggml_vec_dot_q2_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(nrc == 1);
-    UNUSED(nrc);
-    UNUSED(bx);
-    UNUSED(by);
-    UNUSED(bs);
-
-    const block_q2_K * GGML_RESTRICT x = vx;
-    const block_q8_K * GGML_RESTRICT y = vy;
-
-    const int nb = n / QK_K;
-
-#if defined __AVX2__
-
+#if defined(__AVX2__)
+static inline float dot_q2_K_q8_K_avx2(int nb, const block_q2_K * GGML_RESTRICT x, const block_q8_K * GGML_RESTRICT y) {
     const __m256i m3 = _mm256_set1_epi8(3);
     const __m128i m4 = _mm_set1_epi8(0xF);
 
@@ -1776,7 +1764,32 @@ void ggml_vec_dot_q2_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     }
 
-    *s = hsum_float_8(acc);
+    return hsum_float_8(acc);
+}
+
+void ggml_gemv_q2_K_q8_K_avx2(int n, float * GGML_RESTRICT s, const char * GGML_RESTRICT vx, size_t stride,
+                              const void * GGML_RESTRICT vy, int64_t rows) {
+    const int nb = n / QK_K;
+    for (int64_t row = 0; row < rows; ++row) {
+        s[row] = dot_q2_K_q8_K_avx2(nb, (const block_q2_K *) (vx + row * stride), vy);
+    }
+}
+#endif
+
+void ggml_vec_dot_q2_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_q2_K * GGML_RESTRICT x = vx;
+    const block_q8_K * GGML_RESTRICT y = vy;
+
+    const int nb = n / QK_K;
+
+#if defined __AVX2__
+    *s = dot_q2_K_q8_K_avx2(nb, x, y);
 
 #elif defined __AVX__
 
