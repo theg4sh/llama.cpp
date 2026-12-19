@@ -340,6 +340,55 @@ Proof.
   pose proof (balance n s e t S E). nia.
 Qed.
 
+(* The worker ID is fixed, but its rank changes after each active slot. *)
+Definition owns n g t worker row :=
+  let rank := final_rank n worker (g mod t) t in
+  let first := 16 * Routing.cut g t rank in
+  0 <= worker < t /\ first <= row < first + 16 * (g/t + longer rank (g mod t)).
+
+Theorem unique_owner n g t row : 0 < t -> 0 <= row < 16*g ->
+  exists! worker, owns n g t worker row.
+Proof.
+  intros T R. pose proof (Z.mod_pos_bound g t T) as E.
+  destruct (Routing.unique_worker g t row T R) as [rank [[K B] U]].
+  destruct (rank_permutation n (g mod t) t rank E K) as [w [[W F] V]].
+  exists w. unfold owns, longer. split.
+  - rewrite F. rewrite Routing.cut_step in B. lia.
+  - intros j [J H]. apply V. split; [exact J|]. symmetry. apply U. split.
+    + clear H. revert j J. clear F V. induction n as [|n IH]; cbn; intros j J.
+      * exact J.
+      * apply IH. now apply next_rank.
+    + rewrite Routing.cut_step. lia.
+Qed.
+
+Section Decode.
+Context {A : Type} (dot : Z -> Z -> Z -> A) (zero : A) (ids : Z -> Z).
+
+(* Thread zero clears skipped slots. Every active slot uses the input row selected by its slot index. *)
+Definition writes slots n g t slot inputs row (result : Z * A) :=
+  if ids slot =? -1 then result = (0, zero)
+  else exists expert, In (slot, expert) (Routing.active ids slots) /\
+         owns n g t (fst result) row /\ snd result = dot expert (slot mod inputs) row.
+
+Theorem decoded_row slots n g t slot inputs row :
+  In slot slots -> 0 < t -> 0 <= row < 16*g ->
+  let reference := if ids slot =? -1 then zero else dot (ids slot) (slot mod inputs) row in
+  exists worker, 0 <= worker < t /\
+    (forall result, writes slots n g t slot inputs row result <-> result = (worker, reference)).
+Proof.
+  intros S T R. unfold writes. destruct (ids slot =? -1) eqn:E.
+  - exists 0. split; [lia|tauto].
+  - apply Z.eqb_neq in E.
+    destruct (unique_owner n g t row T R) as [w [W U]].
+    exists w. split; [exact (proj1 W)|].
+    intros [j v]. cbn [fst snd]. split.
+    + intros [e [M [O D]]]. apply Routing.membership in M.
+      destruct M as [_ [<- _]]. now rewrite <- (U j O), D.
+    + intros H. inversion H; subst. exists (ids slot).
+      split; [rewrite Routing.membership; tauto|]. tauto.
+Qed.
+End Decode.
+
 Example deepseek_projection : forall r, 0 <= r < 32 ->
   (8*4 + extras 8 r 16 32)*16 = 8*2304/32.
 Proof.
