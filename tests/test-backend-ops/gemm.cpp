@@ -1832,6 +1832,14 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 128, 8, false, 1024, 1, 2048));
 
+    for (ggml_type ta : {GGML_TYPE_Q2_K, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K}) {
+        for (bool broadcast : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 13, 5, broadcast, 112, 1, 512));
+            test_cases.emplace_back(new test_mul_mat_id(ta, GGML_TYPE_F32, 13, 5, broadcast, 112, 1, 512, 0, false, true));
+            test_cases.emplace_back(new test_mul_mat_id_skip_all(ta, GGML_TYPE_F32, 13, 5, broadcast, 16, 1, 512, 0, false, true));
+        }
+    }
+
     // repeated expert ids within a row
     for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
         for (int n : {9, 16, 33, 64}) {

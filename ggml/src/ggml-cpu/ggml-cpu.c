@@ -1597,11 +1597,6 @@ UseGgmlGemm2:;
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id)*ids->ne[0]*ids->ne[1] + (i1)]
 
-struct mmid_row_mapping {
-    int32_t i1;
-    int32_t i2;
-};
-
 static void ggml_compute_forward_mul_mat_id_one_chunk(
     struct ggml_tensor * dst,
     const struct ggml_tensor * src0,
@@ -1828,6 +1823,26 @@ static void ggml_compute_forward_mul_mat_id(
             }
         }
 #endif
+    }
+
+    if (ne12 == 1 && ne01 % 16 == 0 && !params->use_ref &&
+            (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q4_0) && !ggml_tiled_matmul_forced()) {
+        const char * inputs = src1->type == vec_dot_type ? src1->data : params->wdata;
+        const size_t stride = src1->type == vec_dot_type ? nb11 : ggml_row_size(vec_dot_type, ne10);
+        const ggml_vec_dot_t vec_dot = type_traits_cpu[type].vec_dot;
+        const struct ggml_mmid_range range = ggml_mmid_decode_range(params, dst, matrix_rows, matrix_row_counts);
+        for (int64_t i = 0; i < matrix_row_counts[0]; ++i) {
+            const int32_t slot = matrix_rows[i].i1;
+            const int32_t expert = matrix_rows[i].i2;
+            const char * weights = (const char *) src0->data + expert * nb02 + range.first * nb01;
+            const char * input = inputs + (slot % ne11) * stride;
+            float * output = (float *) ((char *) dst->data + slot * nb1) + range.first;
+            for (int64_t row = 0; row < range.rows; ++row) {
+                vec_dot(ne00, output + row, 0, weights + row * nb01, 0, input, 0, 1);
+            }
+        }
+        ggml_compute_forward_mul_mat_id_scale(params, dst);
+        return;
     }
 
     if (ith == 0) {
