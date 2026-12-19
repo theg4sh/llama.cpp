@@ -427,3 +427,77 @@ The two files at revision `93ae818df1f051c6ae901ca798baf5e13be654b3` hold 181.37
 | Direct I/O | 105.29 | 181.37 | 170.42 | 3.96 |
 
 Both servers produced the same token IDs for two uncached greedy completions of 64 tokens from a 128-token prompt. Both also returned the same arithmetic and Python answers with a zero reasoning budget. The main gain was in startup. The automatic load filled system swap while the loader held mapped weights and repacked copies. The direct I/O run started with more free memory after clean file pages were released. These are single starts with different cache pressure. Direct I/O keeps the weights in RAM on this host. The GLM preset uses it by default and respects `--load-mode` and `LLAMA_ARG_LOAD_MODE`.
+
+## CPU decode, packed weights and request controls, 2026-12-19
+
+I compared the CPU library from `2aee09a` with the changes through `1eeab25` on an AMD EPYC 7D12 (32 cores, 64 hardware threads, 251 GiB RAM). Both builds used GCC 16.2.1, Release, native AVX2, OpenMP and CPU repacking. I used the same GGUF files and benchmark executable and selected each CPU library with `LD_LIBRARY_PATH`. The build identifier printed by the executable can stay the same.
+
+### Gemma 4 12B QAT Q4_0
+
+The AVX2 path with F16C and without AVX-512 groups four 144-byte blocks into 576 bytes. Each group starts with 64 bytes of scales. Each 32-byte weight load then covers four consecutive quant bytes from each of eight rows. A 32-byte-aligned base keeps those loads within one 64-byte cache line. There is no padding or GGUF format change. The grouped layout requires input widths divisible by 128 and row counts divisible by eight. Other shapes retain their existing paths.
+
+The one-row and four-row products have separate compiled loops. Two independent, consecutive products with the same input can share one Q8_0 conversion. Pairing requires disjoint outputs, compatible shapes and repacked weights. The compute barrier after the pair protects both results. With `GGML_BENCH_SPIN=1`, pairing reduced the barrier count per decode graph from 862 to 814. Median worker time at barriers went from 8.82 to 7.64 ms over 1,936 observations per build at 16 threads. Those two measurements compare grouped weights with and without pairing.
+
+Each cell below gives mean tokens/s over three runs. Prompt processing used 128 tokens and generation used 40. These measurements used no speculative decoding.
+
+| Threads | Prompt before | Prompt after | Decode before | Decode after |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 36.565 | 40.964 | 9.306 | 9.388 |
+| 32 | 52.152 | 58.038 | 8.986 | 9.123 |
+
+A second 16-thread run measured 40.616 and 9.345 tokens/s. The four uncached chat requests from the Gemma section above (CPU locality, Python grouping, train station and copying) used `./run-fastest.sh gemma serve`, temperature zero, seed 1234, MTP and a 64-token limit. Each run generated identical text and 250 tokens. The table gives total request time, excluding server startup. I reversed the build order after package installation finished and kept the prompt order fixed.
+
+| Run | Baseline seconds | Optimized seconds | Time saved |
+| --- | ---: | ---: | ---: |
+| Baseline first, package installation active | 19.78 | 18.62 | 5.84% |
+| Optimized first, quiet host | 19.44 | 17.21 | 11.47% |
+
+### Sparse experts and thread counts
+
+The single-token path publishes a compact list of active slots alongside the converted inputs. Workers take cache-line-sized groups of 16 float outputs. Workers rotate the extra groups after each active slot. This retains repeated expert IDs, handles skipped slots and avoids an expert-count scan in the decode loop. The per-worker difference is at most one group over any number of active slots.
+
+- Q4_K GEMV uses one ordered block loop. The previous pair loop and tail compiled to 15,244 bytes with 10 conditional jumps. The new function is 5,104 bytes with 7 conditional jumps. These are static counts from `objdump`. They do not measure branch misses. Qwen4 35B-A3B at 32 threads measured 16.759 tokens/s before and 16.869 with the routing change. A second comparison including the shorter loop measured 16.874 versus 16.795 for routing alone. This is too close to establish a repeatable gain. The earlier Q4_K GEMM unroll that increased instruction-cache pressure remains excluded.
+- DeepSeek V4.1 Flash Q2_K_S uses the existing AVX2 dot product directly across a range of rows. A pinned synthetic test with 32 experts, eight selected slots and one token gave median times of 196 and 199 us before, 193 and 192 us after for 5120 inputs and 2304 outputs. The reverse projection gave 211 and 211 us before, 205 and 205 us after. The test used `OMP_PLACES='{0}:32:1'` and `OMP_PROC_BIND=close`. End-to-end results varied with placement, so the launcher leaves affinity unchanged.
+- The DeepSeek thread sweep with rotating groups measured 22.391 prompt and 5.037 generation tokens/s at 32 threads. At 16 threads it measured 17.558 and 5.258. A two-row experiment reduced 16-thread generation to 4.935 and was dropped. With the direct row kernel, two 64-token server completions measured 5.15 and 5.05 tokens/s with 16 decode threads, 4.90 and 4.96 with 32. Both used 32 prompt threads. The DeepSeek preset now sets `-t 16 -tb 32`. Thread count can change the greedy token sequence.
+
+### Correctness and proof scope
+
+ASan and UBSan exposed misaligned word loads in IQ1_S and tiled IQ3_XXS, plus overflowing signed shifts in IQ3_S. The affected code and similar Q1_0, Q3_K and IQ fields now use fixed-size byte copies into native words. The compiler inlined those copies in the inspected x86 dot products. The tiled test passed with both sanitizers on native AVX2 and on AVX without AVX2. A separate release build with AVX and AVX2 disabled passed too.
+
+All 80 CTest cases passed, including the tokenizer fixtures, Python conversion tests and context tests. The dedicated backend run passed 22/22 cases. The extended tiled test passed 89 cases plus the repacking comparisons. The Qwen2.5 CLI completed a local single-turn request.
+
+Full float logits matched byte for byte for 24 greedy steps per model on Gemma, Qwen4 and Qwen2.5. The comparison used 32 threads, a 512-token context and FP16 KV. The prompt asked for the capital of France and an explanation of contiguous memory access. Two 64-token completions matched the baseline on GLM and on DeepSeek at each fixed thread count. DeepSeek gave 20 for a Python sum of even squares whose answer was 84 on both CPU versions with reasoning disabled. The earlier run with a 128-token thinking budget gave 84.
+
+For templates that still open a thinking block after a request disables reasoning, the server now sets the inherited budget to zero and uses a supported low effort level when needed. Explicit budgets take precedence. GLM-5.3 Flash returned 84 with both `reasoning_effort=none` and `off`, with no reasoning text. It also passed JSON arithmetic and sorting with duplicates.
+
+`tests/CpuKernels.v` covers the routing and rotation arithmetic, block order, byte layout, sign decoding, integer dot bounds, row strides, shared conversion and queue ownership. `tests/ReasoningBudget.v` covers budget precedence and fallback selection. Rocq 9.3 checked both modules without added axioms. The decoded-row theorem connects the physical worker rotation to one output per row and to the value expected for skipped slots. The proofs model the algorithms with explicit preconditions such as valid sizes, a suitably aligned buffer and deterministic dot products. Compiler lowering, C/C++ pointer validity, actual thread synchronization, floating-point implementation and performance still require independent checks.
+
+### Reproduction
+
+For the full suite, install the conversion dependencies from `requirements/requirements-convert_hf_to_gguf.txt` and Jinja2 for the Python interpreter used by CTest. Include the local `gguf-py` in `PYTHONPATH`. The external tokenizer fixtures require Git LFS. The successful run used Python 3.14, CPU PyTorch 2.11.0, Transformers 4.57.6 and Jinja2 3.1.6.
+
+Set `gemma`, `qwen4` and `deepseek` to the GGUF paths printed by the corresponding `./run-fastest.sh --dry-run MODEL` command. Run the benchmarks one at a time for each library. The DeepSeek sweep uses the same thread count for both phases at each setting.
+
+```bash
+build/bin/llama-bench -m "$gemma" --offline -ngl 0 -t 16,32 -p 128 -n 40 -r 3 -o jsonl
+GGML_BENCH_SPIN=1 build/bin/llama-bench -m "$gemma" --offline -ngl 0 -t 16 -p 0 -n 40 -r 3 -o jsonl
+build/bin/llama-bench -m "$qwen4" --offline -ngl 0 -t 32 -p 0 -n 64 -r 4 -o jsonl
+build/bin/llama-bench -m "$deepseek" --offline -ngl 0 -t 32,16 -p 64 -n 48 -r 3 -o jsonl
+objdump -d --disassemble=ggml_gemv_q4_K_8x8_q8_K build/bin/libggml-cpu.so
+build/bin/test-backend-ops test -b CPU -o MUL_MAT_ID -p 'n_mats=13'
+build/bin/test-tiled-mulmat --fuzz
+ctest --test-dir build --output-on-failure -j 4
+```
+
+With Rocq and Stdlib on the load path, compile and independently check the modules in a temporary directory.
+
+```bash
+proof_dir=$(mktemp -d)
+cp tests/CpuKernels.v tests/ReasoningBudget.v "$proof_dir/"
+(
+    cd "$proof_dir" &&
+    rocq compile -q CpuKernels.v &&
+    rocq compile -q ReasoningBudget.v &&
+    rocq check -silent -o CpuKernels ReasoningBudget
+)
+```
