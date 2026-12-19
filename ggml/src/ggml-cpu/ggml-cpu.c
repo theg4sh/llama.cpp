@@ -1830,8 +1830,9 @@ static void ggml_compute_forward_mul_mat_id(
         const char * inputs = src1->type == vec_dot_type ? src1->data : params->wdata;
         const size_t stride = src1->type == vec_dot_type ? nb11 : ggml_row_size(vec_dot_type, ne10);
         const ggml_vec_dot_t vec_dot = type_traits_cpu[type].vec_dot;
-        const struct ggml_mmid_range range = ggml_mmid_decode_range(params, dst, matrix_rows, matrix_row_counts);
+        struct ggml_mmid_schedule schedule = ggml_mmid_prepare(params, dst, matrix_rows, matrix_row_counts);
         for (int64_t i = 0; i < matrix_row_counts[0]; ++i) {
+            const struct ggml_mmid_range range = ggml_mmid_next(&schedule);
             const int32_t slot = matrix_rows[i].i1;
             const int32_t expert = matrix_rows[i].i2;
             const char * weights = (const char *) src0->data + expert * nb02 + range.first * nb01;

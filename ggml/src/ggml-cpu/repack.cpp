@@ -4879,11 +4879,12 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         }
 
         if (ne12 == 1 && ne01 % 16 == 0 && 16 % NB_COLS == 0 && !params->use_ref) {
-            const auto range = ggml_mmid_decode_range(params, dst, matrix_rows, matrix_row_counts);
-            if (range.rows == 0) {
-                return;
-            }
+            auto schedule = ggml_mmid_prepare(params, dst, matrix_rows, matrix_row_counts);
             for (int64_t i = 0; i < matrix_row_counts[0]; ++i) {
+                const auto range = ggml_mmid_next(&schedule);
+                if (range.rows == 0) {
+                    continue;
+                }
                 const int32_t slot = matrix_rows[i].i1;
                 const int32_t expert = matrix_rows[i].i2;
                 gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
