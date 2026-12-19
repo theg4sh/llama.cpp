@@ -973,3 +973,25 @@ To repeat, use the [host setup](USER_ACTIONS.md) and the command below. For fixe
 ```bash
 build/bin/llama-bench --offline -m "$model" -ngl 0 -t 32 -p 0 -n 16 -r 3 -o jsonl
 ```
+
+## GGUF alignment control
+
+I copied the Qwen2.5 source to tmpfs, then rewrote the header with the Python GGUF writer to make a control. It dropped the file type and old importance matrix metadata. I verified the 338 tensor payloads against the source. The tensor data started 288 bytes earlier, at byte 5,950,944 instead of 5,951,232. Both satisfy the declared 32-byte alignment. Their positions within a 64-byte cache line differ by 32 bytes. The backend repacked 596.53 MiB for each file.
+
+I ran each file on the same tmpfs in forward and reverse order. Each process used four samples of 96 tokens at 16 threads.
+
+| GGUF | First process | Second process | Mean tokens/s (sample deviation) |
+| --- | ---: | ---: | ---: |
+| Source copy | 59.750 | 59.785 | 59.768 (0.349) |
+| Rewritten control | 60.112 | 60.170 | 60.141 (0.098) |
+To isolate header length I extended only the control's `general.name` string with trailing spaces. All five files kept identical tensor bytes. Their logits matched across all 24 steps. I varied the length in ascending order, then reversed it with the same benchmark settings.
+
+| Added bytes | Payload offset modulo 64 | First process | Second process | Mean tokens/s (sample deviation) |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 32 | 59.968 | 60.183 | 60.075 (0.142) |
+| 32 | 0 | 59.761 | 59.730 | 59.745 (0.058) |
+| 64 | 32 | 59.966 | 60.080 | 60.023 (0.108) |
+| 96 | 0 | 60.154 | 60.100 | 60.127 (0.043) |
+| 288 | 0 | 60.239 | 60.077 | 60.158 (0.137) |
+
+The fastest and slowest of these five copies both had a 64-byte-aligned payload. Even placing the payload at the original file offset by adding 288 bytes gave a different mean from the earlier source copy. A simple 64-byte padding rule is unsupported by these measurements. The experiment leaves physical page placement and CPU scheduling uncontrolled. I kept the original GGUF layout and Qwen2.5 launcher settings.
