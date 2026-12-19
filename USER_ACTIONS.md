@@ -5,16 +5,16 @@
 1. Keep the current Arch kernel, automatic worker placement and the default transparent huge page policy for normal service. Use `./run-fastest.sh qwen4`. No privileged changes are needed.
 2. The table below records the normal boot baseline. Repeat it if the binary, model or machine setup changes. Allow a quiet window with console or BMC access for each boot test. Keep other inference jobs, VMs and builds off the test cores and their SMT siblings.
 3. Test scheduler ticks first, then physical NUMA if the firmware supports it. Test 1 GiB pages last. Return to the ordinary boot between experiments.
-4. Record the numbers before each reboot. The raw logs live on tmpfs and disappear on reboot. Keep a setting only when repeated runs improve the workload you actually serve, with stable output and acceptable load time. See [measurements and limitations](RESEARCH_HISTORY.md#active-moe-weights-and-worker-scheduling-2026-12-19).
+4. Record the numbers before each reboot. The raw logs live on tmpfs and disappear on reboot. Keep a setting only when repeated runs improve the workload you actually serve, with stable output and acceptable load time. See the [CPU measurements](RESEARCH_HISTORY.md#dividing-moe-activation-conversion-across-workers-2026-12-19) and [model comparison](RESEARCH_HISTORY.md#comparing-the-pair-with-the-source).
 
 This host has a GIGABYTE MZ32-AR1-00, firmware R50, 32 physical cores, 64 logical CPUs and about 251 GiB usable RAM. On the original boot, CPU `i` and `i+32` share a core for `i=0..31`. Linux sees one memory node. Recheck CPU numbering and available RAM after each firmware change.
 
-On the normal boot the Qwen4 CPU benchmark gave the following five-run averages. Both memory snapshots showed 15,476,736 kB of anonymous huge pages. The scheduler experiment still needs its own control boot with the housekeeping parameters below.
+On the normal boot with CPU revision `99094f0`, I measured the original Qwen4 Q4_K_M model with ten samples for automatic placement and five for pinned workers. The largest mapping used 15,431,680 kB of anonymous huge pages in each snapshot. The scheduler experiment still needs its own control boot with the housekeeping parameters below.
 
 | Placement | Prompt, 128 tokens (tokens/s) | Generation, 64 tokens (tokens/s) |
 | --- | ---: | ---: |
-| 32 automatic workers | 114.41 | 18.02 |
-| 28 pinned workers on CPUs 4-31 | 106.88 | 17.49 |
+| 32 automatic workers | 116.07 | 18.06 |
+| 28 pinned workers on CPUs 4-31 | 108.09 | 17.48 |
 
 ## Set up the same benchmark after each boot
 
