@@ -432,9 +432,13 @@ static void test_projection_pair(ggml_backend_t backend, ggml_type type, int64_t
         }
         const size_t size = ggml_nbytes(out[0]);
         char * expected = (char *) malloc(2 * size);
-        cpu_set_use_ref(backend, true);
-        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        // A multi-row fallback can use a GEMM with a different reduction order. Compare separate calls.
+        ggml_cgraph * single = ggml_new_graph_custom(ctx, 8, false);
+        cpu_set_use_ref(backend, packed || rows == 1);
         for (int i = 0; i < 2; ++i) {
+            ggml_graph_clear(single);
+            ggml_build_forward_expand(single, out[i]);
+            GGML_ASSERT(ggml_backend_graph_compute(backend, single) == GGML_STATUS_SUCCESS);
             ggml_backend_tensor_get(out[i], expected + i * size, 0, size);
             memset(out[i]->data, 0xff, size);
         }
@@ -794,6 +798,8 @@ int main(int argc, char ** argv) {
             }
         }
     }
+    test_matmul(backend, 4, 512, 1152, GGML_TYPE_Q8_0);
+    test_matmul(backend, 5, 512, 384, GGML_TYPE_Q8_0);
     // base case, smoke each quant type
     test_matmul(backend, 8, 512, 64, GGML_TYPE_Q1_0);
     test_matmul(backend, 256, 512, 256, GGML_TYPE_Q6_K);
