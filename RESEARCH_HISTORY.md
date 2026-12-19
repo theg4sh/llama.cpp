@@ -416,3 +416,14 @@ curl -fsS http://127.0.0.1:18284/v1/chat/completions -H 'Content-Type: applicati
   "temperature":0, "seed":1234, "stream":false, "cache_prompt":false, "max_tokens":64, "reasoning_effort":"none"
 }'
 ```
+
+## GLM-5.3 Flash Q4_K startup on local NVMe, 2026-12-19
+
+The two files at revision `93ae818df1f051c6ae901ca798baf5e13be654b3` hold 181.37 GB. I started one CPU server at a time on the same EPYC host with 32 threads, repacking enabled and one slot. To compare the modes, run `./run-fastest.sh glm serve --load-mode auto` and `./run-fastest.sh glm serve --load-mode dio` separately. Startup ends when the server starts listening. Disk reads cover the life of each process. Peak resident memory includes mapped file pages.
+
+| Loading | Startup seconds | Disk reads GB | Peak RSS GiB | Generation tokens/s |
+| --- | ---: | ---: | ---: | ---: |
+| Automatic | 383.23 | 271.92 | 237.95 | 3.88 |
+| Direct I/O | 105.29 | 181.37 | 170.42 | 3.96 |
+
+Both servers produced the same token IDs for two uncached greedy completions of 64 tokens from a 128-token prompt. Both also returned the same arithmetic and Python answers with a zero reasoning budget. The main gain was in startup. The automatic load filled system swap while the loader held mapped weights and repacked copies. The direct I/O run started with more free memory after clean file pages were released. These are single starts with different cache pressure. Direct I/O keeps the weights in RAM on this host. The GLM preset uses it by default and respects `--load-mode` and `LLAMA_ARG_LOAD_MODE`.

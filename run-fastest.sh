@@ -19,6 +19,7 @@ Usage: ./run-fastest.sh [--dry-run] MODEL [serve|cli] [llama arguments...]
 
 Defaults to a single local text-only server.
 Gemma uses the Q4_0 MTP assistant when cached.
+GLM uses direct I/O on this host. Use --load-mode auto for automatic loading.
 Use --spec-type none to disable speculation or -c N to change the context size.
 
   ./run-fastest.sh qwen4 --port 8080
@@ -46,6 +47,7 @@ threads=32
 batch_threads=32
 lookup=true
 assistant=
+load_mode=
 case ${1:-} in
     qwen4)
         repo="$root/models/Qwen4-35B-A3B"
@@ -78,6 +80,7 @@ case ${1:-} in
         model=$(snapshot "$hub/models--ggml-org--GLM-5.3-Flash-GGUF" GLM-5.3-Flash-Q4_K-00001-of-00002.gguf)
         shards=2
         lookup=false
+        load_mode=dio
         port=18285
         ;;
     ''|-h|--help) usage; exit 0 ;;
@@ -109,9 +112,12 @@ if [[ $mode == serve ]]; then
     args+=(--host 127.0.0.1 --port "$port" -np 1)
 fi
 
-if [[ -n ${LLAMA_ARG_SPEC_DRAFT_MODEL:-}${LLAMA_ARG_SPEC_DRAFT_HF_REPO:-} ||
-      -n ${LLAMA_ARG_MODEL:-}${LLAMA_ARG_MODEL_URL:-}${LLAMA_ARG_DOCKER_REPO:-} ||
+if [[ -n ${LLAMA_ARG_MODEL:-}${LLAMA_ARG_MODEL_URL:-}${LLAMA_ARG_DOCKER_REPO:-} ||
       -n ${LLAMA_ARG_HF_REPO:-}${LLAMA_ARG_HF_FILE:-} ]]; then
+    load_mode=
+    assistant=
+fi
+if [[ -n ${LLAMA_ARG_SPEC_DRAFT_MODEL:-}${LLAMA_ARG_SPEC_DRAFT_HF_REPO:-} ]]; then
     assistant=
 fi
 
@@ -120,10 +126,17 @@ for arg in "$@"; do
     arg=${arg//_/-}
     case ${arg%%=*} in
         --spec-type) lookup=false ;;
-        -m|--model|-mu|--model-url|-hf|-hfr|--hf-repo|-hff|--hf-file|-dr|--docker-repo) assistant= ;;
+        -lm|--load-mode) load_mode= ;;
+        -m|--model|-mu|--model-url|-hf|-hfr|--hf-repo|-hff|--hf-file|-dr|--docker-repo)
+            load_mode=
+            assistant=
+            ;;
         -md|--model-draft|--spec-draft-model|-hfd|-hfrd|--hf-repo-draft|--spec-draft-hf) assistant= ;;
     esac
 done
+if [[ -n $load_mode && -z ${LLAMA_ARG_LOAD_MODE:-} ]]; then
+    args+=(--load-mode "$load_mode")
+fi
 if "$lookup" && [[ -z ${LLAMA_ARG_SPEC_TYPE:-} ]]; then
     spec=ngram-map-k
     ngram_n=4
