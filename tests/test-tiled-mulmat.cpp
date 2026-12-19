@@ -395,7 +395,8 @@ struct bench_row {
 
 static void test_projection_pair(ggml_backend_t backend, ggml_type type, int64_t rows, bool shared,
                                  const int32_t * ids_a = nullptr, const int32_t * ids_b = nullptr) {
-    auto buft = get_cpu_repack_buft();
+    const bool packed = type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_K;
+    auto buft = packed ? get_cpu_repack_buft() : ggml_backend_cpu_buffer_type();
     if (!buft) {
         return;
     }
@@ -406,7 +407,7 @@ static void test_projection_pair(ggml_backend_t backend, ggml_type type, int64_t
     ggml_tensor * w[] = { ggml_new_tensor_3d(ctx, type, k, width, experts),
                           ggml_new_tensor_3d(ctx, type, k, width, experts) };
     ggml_backend_buffer_t weights = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
-    if (weights && w[0]->extra && w[1]->extra) {
+    if (weights && (!packed || (w[0]->extra && w[1]->extra))) {
         srand(0xBEEF);
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
         ggml_tensor * y = shared ? x : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
@@ -750,9 +751,11 @@ int main(int argc, char ** argv) {
         return 1;
     }
     cpu_set_n_threads(backend, 8);
-    for (int64_t rows : { 1, 4, 5 }) {
-        test_projection_pair(backend, GGML_TYPE_Q4_0, rows, true);
-        test_projection_pair(backend, GGML_TYPE_Q4_0, rows, false);
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
+        for (int64_t rows : { 1, 4, 5 }) {
+            test_projection_pair(backend, type, rows, true);
+            test_projection_pair(backend, type, rows, false);
+        }
     }
     const int32_t repeated[] = { 7, -1, 2, 7 };
     const int32_t skipped[] = { -1, -1, -1, -1 };

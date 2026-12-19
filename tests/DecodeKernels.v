@@ -150,3 +150,66 @@ Theorem input_block r rows blocks b :
 Proof. nia. Qed.
 
 End PackedVector.
+
+Module DensePair.
+
+Definition second chunks i := if i <? chunks then 0 else 1.
+Definition local chunks i := i - second chunks i * chunks.
+
+Theorem dispatch chunks i :
+  0 < chunks -> 0 <= i < 2*chunks ->
+  second chunks i = i/chunks /\ local chunks i = i mod chunks.
+Proof.
+  intros C I. unfold local, second. destruct (i <? chunks) eqn:B.
+  - apply Z.ltb_lt in B. rewrite Z.div_small, Z.mod_small by lia. lia.
+  - apply Z.ltb_ge in B. assert (E: i/chunks = 1).
+    { symmetry. apply (Z.div_unique _ _ _ (i-chunks)); lia. }
+    rewrite Z.mod_eq by lia. rewrite E. lia.
+Qed.
+
+Theorem alignment width tile i :
+  width mod 128 = 0 -> (tile = 128 \/ tile = 64 \/ tile = 16) ->
+  (width/tile)*tile = width /\ (4*(i*tile)) mod 64 = 0.
+Proof.
+  intros M T. pose proof (Z.div_mod width 128 ltac:(lia)) as D.
+  destruct T as [T|[T|T]]; subst tile; split;
+    [pose proof (Z.div_mod width 128 ltac:(lia)); lia|
+     replace (4*(i*128)) with (i*8*64) by ring; apply Z.mod_mul; lia|
+     pose proof (Z.div_mod width 64 ltac:(lia)); pose proof (Z.mod_pos_bound width 64 ltac:(lia)); lia|
+     replace (4*(i*64)) with (i*4*64) by ring; apply Z.mod_mul; lia|
+     pose proof (Z.div_mod width 16 ltac:(lia)); pose proof (Z.mod_pos_bound width 16 ltac:(lia)); lia|
+     replace (4*(i*16)) with (i*64) by ring; apply Z.mod_mul; lia].
+Qed.
+
+Theorem covers_twice tile chunks out col :
+  0 < tile -> 0 < chunks -> 0 <= out < 2 -> 0 <= col < tile*chunks ->
+  exists! pair : Z*Z, 0 <= fst pair < 2*chunks /\ 0 <= snd pair < tile /\
+    second chunks (fst pair) = out /\ local chunks (fst pair)*tile + snd pair = col.
+Proof.
+  intros T C O P. pose proof (Z.div_mod col tile ltac:(lia)).
+  pose proof (Z.mod_pos_bound col tile T).
+  assert (Q : 0 <= col/tile < chunks).
+  { split; [apply Z.div_pos; lia|apply Z.div_lt_upper_bound; nia]. }
+  exists (out*chunks + col/tile, col mod tile). split.
+  - cbn [fst snd]. assert (I : 0 <= out*chunks + col/tile < 2*chunks) by nia.
+    assert (D : (out*chunks + col/tile)/chunks = out).
+    { symmetry. apply (Z.div_unique _ _ _ (col/tile)); nia. }
+    destruct (dispatch chunks _ C I) as [E _]. unfold local. rewrite E, D. nia.
+  - intros [i j]. cbn [fst snd]. intros [I [J [D F]]].
+    unfold local in F. rewrite D in F.
+    assert (E : col/tile = i-out*chunks) by (symmetry; apply (Z.div_unique _ _ _ j); nia).
+    f_equal; nia.
+Qed.
+
+Theorem conversion {X Q W Y : Type} (quantize : X -> Q) (gem : W -> Q -> Z -> Y)
+    (w : Z -> W) input tile chunks out col :
+  0 < tile -> 0 < chunks -> 0 <= out < 2 -> 0 <= col < tile*chunks ->
+  exists i j, 0 <= i < 2*chunks /\ 0 <= j < tile /\
+    gem (w (second chunks i)) (quantize input) (local chunks i * tile + j) =
+    gem (w out) (quantize input) col.
+Proof.
+  intros T C O P. destruct (covers_twice tile chunks out col T C O P) as [[i j] [B _]].
+  cbn [fst snd] in B. destruct B as [I [J [D F]]]. exists i, j. now rewrite D, F.
+Qed.
+
+End DensePair.

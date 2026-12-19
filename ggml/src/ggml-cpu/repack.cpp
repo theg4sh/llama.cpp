@@ -17,6 +17,7 @@
 #include <cstdio>  // for GGML_ASSERT
 
 #include "repack.h"
+#include "quants.h"
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Woverlength-strings"
@@ -5295,21 +5296,27 @@ bool ggml_cpu_can_pair_projections(const ggml_tensor * a, const ggml_tensor * b)
 
     const bool experts = a->op == GGML_OP_MUL_MAT_ID;
     const ggml_tensor * ids = a->src[2];
+    const ggml_type type = a->src[0]->type;
+    const bool packed = type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_K;
     if (experts) {
-        if (input->ne[1] != 1 || !ids || ids != b->src[2] || ids->ne[1] != 1 || a->ne[0] % 16 != 0 ||
-                a->src[3] || b->src[3] || !ggml_are_same_shape(a->src[0], b->src[0])) {
+        if (type != GGML_TYPE_Q4_K || input->ne[1] != 1 || !ids || ids != b->src[2] || ids->ne[1] != 1 ||
+                a->ne[0] % 16 != 0 || a->src[3] || b->src[3] || !ggml_are_same_shape(a->src[0], b->src[0])) {
             return false;
         }
-    } else if (ids || b->src[2] || (input->ne[1] != 1 && input->ne[1] != 4) ||
+    } else if (ids || b->src[2] || (input->ne[1] != 1 && !(type == GGML_TYPE_Q4_0 && input->ne[1] == 4)) ||
+               (!packed && type != GGML_TYPE_Q8_0) ||
                input->ne[0] % (4 * QK4_0) != 0 || a->ne[0] % 128 != 0) {
         return false;
     }
 
     for (const ggml_tensor * out : {a, b}) {
         const ggml_tensor * w = out->src[0];
-        if (out->type != GGML_TYPE_F32 || w->type != (experts ? GGML_TYPE_Q4_K : GGML_TYPE_Q4_0) ||
-                !w->buffer || w->buffer->buft != ggml_backend_cpu_repack_buffer_type() ||
-                !w->extra || ggml_n_dims(w) != (experts ? 3 : 2) || !ggml_is_contiguous(w) || !ggml_is_contiguous(out)) {
+        if (out->type != GGML_TYPE_F32 || w->type != type || !w->buffer ||
+                ggml_n_dims(w) != (experts ? 3 : 2) || !ggml_is_contiguous(w) || !ggml_is_contiguous(out)) {
+            return false;
+        }
+        if (packed ? (!w->extra || w->buffer->buft != ggml_backend_cpu_repack_buffer_type())
+                   : (w->extra || w->buffer->buft != ggml_backend_cpu_buffer_type())) {
             return false;
         }
     }
@@ -5324,18 +5331,20 @@ bool ggml_cpu_can_pair_projections(const ggml_tensor * a, const ggml_tensor * b)
            disjoint(a, a->src[0]) && disjoint(b, b->src[0]) && disjoint(a, b->src[0]) && disjoint(b, a->src[0]);
 }
 
-template <int R>
-static void repack_pair_q4_0(const ggml_compute_params * params, ggml_tensor * a, ggml_tensor * b) {
+template <ggml_type T, int R = 1>
+static void compute_dense_pair(const ggml_compute_params * params, ggml_tensor * a, ggml_tensor * b) {
+    constexpr ggml_type input_type = T == GGML_TYPE_Q4_K ? GGML_TYPE_Q8_K : GGML_TYPE_Q8_0;
     const int64_t n = a->src[1]->ne[0];
     const int64_t width = a->ne[0];
-    const int chunks = width / 128;
+    const int rows = width >= 128LL * params->nth ? 128 : (width >= 64LL * params->nth ? 64 : 16);
+    const int chunks = width / rows;
     ggml_tensor * outputs[] = { a, b };
 
     if (params->ith == 0) {
         const float * src = (const float *) a->src[1]->data;
-        GGML_ASSERT(params->wsize >= R * ggml_row_size(GGML_TYPE_Q8_0, n));
+        GGML_ASSERT(params->wsize >= R * ggml_row_size(input_type, n));
         if constexpr (R == 1) {
-            ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(src, params->wdata, n);
+            ggml_get_type_traits_cpu(input_type)->from_float(src, params->wdata, n);
         } else {
             ggml_quantize_mat_q8_0_4x8(src, params->wdata, n);
         }
@@ -5344,15 +5353,20 @@ static void repack_pair_q4_0(const ggml_compute_params * params, ggml_tensor * a
     ggml_barrier(params->threadpool);
 
     for (int i = params->ith; i < 2 * chunks; i = ggml_threadpool_chunk_add(params->threadpool, 1)) {
-        ggml_tensor * out = outputs[i / chunks];
+        const int second = i >= chunks;
+        ggml_tensor * out = outputs[second];
         const ggml_tensor * w = out->src[0];
-        const int64_t first = (i % chunks) * 128;
+        const int64_t first = (i - second * chunks) * rows;
         const char * tile = (const char *) w->data + first * w->nb[1];
         float * dst = (float *) out->data + first;
-        if constexpr (R == 1) {
-            ggml_gemv_q4_0_grouped(n, dst, tile, params->wdata, 128);
+        if constexpr (T == GGML_TYPE_Q4_K) {
+            ggml_gemv_q4_K_8x8_one(n, dst, tile, params->wdata, rows);
+        } else if constexpr (T == GGML_TYPE_Q8_0) {
+            ggml_gemv_q8_0_q8_0_avx2(n, dst, tile, w->nb[1], params->wdata, rows);
+        } else if constexpr (R == 1) {
+            ggml_gemv_q4_0_grouped(n, dst, tile, params->wdata, rows);
         } else {
-            ggml_gemm_q4_0_grouped(n, dst, width, tile, params->wdata, 4, 128);
+            ggml_gemm_q4_0_grouped(n, dst, width, tile, params->wdata, 4, rows);
         }
     }
 }
@@ -5385,10 +5399,15 @@ static void repack_expert_pair_q4_K(const ggml_compute_params * params, ggml_ten
 void ggml_cpu_compute_paired_projections(const ggml_compute_params * params, ggml_tensor * a, ggml_tensor * b) {
     if (a->op == GGML_OP_MUL_MAT_ID) {
         repack_expert_pair_q4_K(params, a, b);
-    } else if (a->src[1]->ne[1] == 1) {
-        repack_pair_q4_0<1>(params, a, b);
+    } else if (a->src[1]->ne[1] == 4) {
+        compute_dense_pair<GGML_TYPE_Q4_0, 4>(params, a, b);
     } else {
-        repack_pair_q4_0<4>(params, a, b);
+        switch (a->src[0]->type) {
+            case GGML_TYPE_Q4_0:  compute_dense_pair<GGML_TYPE_Q4_0 >(params, a, b); break;
+            case GGML_TYPE_Q4_K:  compute_dense_pair<GGML_TYPE_Q4_K >(params, a, b); break;
+            case GGML_TYPE_Q8_0:  compute_dense_pair<GGML_TYPE_Q8_0 >(params, a, b); break;
+            default: GGML_ABORT("unsupported projection pair");
+        }
     }
 }
 #endif
