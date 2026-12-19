@@ -476,13 +476,12 @@ For templates that still open a thinking block after a request disables reasonin
 
 For the full suite, install the conversion dependencies from `requirements/requirements-convert_hf_to_gguf.txt` and Jinja2 for the Python interpreter used by CTest. Include the local `gguf-py` in `PYTHONPATH`. The external tokenizer fixtures require Git LFS. The successful run used Python 3.14, CPU PyTorch 2.11.0, Transformers 4.57.6 and Jinja2 3.1.6.
 
-Set `gemma`, `qwen4` and `deepseek` to the GGUF paths printed by the corresponding `./run-fastest.sh --dry-run MODEL` command. Run the benchmarks one at a time for each library. The DeepSeek sweep uses the same thread count for both phases at each setting.
+Set `gemma` and `qwen4` to the GGUF paths printed by the corresponding `./run-fastest.sh --dry-run MODEL` command. Run the benchmarks one at a time for each library. The historical DeepSeek preset was retired after `344c6a7`.
 
 ```bash
 build/bin/llama-bench -m "$gemma" --offline -ngl 0 -t 16,32 -p 128 -n 40 -r 3 -o jsonl
 GGML_BENCH_SPIN=1 build/bin/llama-bench -m "$gemma" --offline -ngl 0 -t 16 -p 0 -n 40 -r 3 -o jsonl
 build/bin/llama-bench -m "$qwen4" --offline -ngl 0 -t 32 -p 0 -n 64 -r 4 -o jsonl
-build/bin/llama-bench -m "$deepseek" --offline -ngl 0 -t 32,16 -p 64 -n 48 -r 3 -o jsonl
 objdump -d --disassemble=ggml_gemv_q4_K_8x8_q8_K build/bin/libggml-cpu.so
 build/bin/test-backend-ops test -b CPU -o MUL_MAT_ID -p 'n_mats=13'
 build/bin/test-tiled-mulmat --fuzz
@@ -493,11 +492,82 @@ With Rocq and Stdlib on the load path, compile and independently check the modul
 
 ```bash
 proof_dir=$(mktemp -d)
-cp tests/CpuKernels.v tests/ReasoningBudget.v "$proof_dir/"
+cp tests/CpuKernels.v tests/ReasoningBudget.v tests/DecodeKernels.v "$proof_dir/"
 (
     cd "$proof_dir" &&
     rocq compile -q CpuKernels.v &&
     rocq compile -q ReasoningBudget.v &&
-    rocq check -silent -o CpuKernels ReasoningBudget
+    rocq compile -q DecodeKernels.v &&
+    rocq check -silent -o CpuKernels ReasoningBudget DecodeKernels
 )
+```
+
+## Single-token CPU projections on four local presets, 2026-12-19
+
+I compared the CPU library from `344c6a7` with `bda710b` on an AMD EPYC 7D12 (32 cores, 64 hardware threads). Both used the same Release configuration, GCC 16.2.1, native AVX2, FMA, F16C, OpenMP and CPU repacking. I selected the library with `LD_LIBRARY_PATH` and kept the executable fixed. The executable's build ID alone does not identify the CPU library for these comparisons.
+
+Each kernel is selected by weight format, layout and shape. A model can call several kernels per layer. Qwen2.5 uses Q4_K and Q6_K. Qwen4 uses repacked Q4_K experts, Q6_K, BF16 and F32. Gemma uses grouped Q4_0 and Q6_K. GLM uses Q4_K experts, Q8_0, BF16 and F32.
+
+The direct row kernels keep the original SIMD reduction order. Full blocks avoid the scalar tail for BF16 and F32. The repacked Q4_K GEMV accepts a single activation row. Its general wrapper now advances by the output stride. With 512 inputs, 24 outputs, three rows and a stride of 32 floats, the old wrapper overwrote element 3 of the first row. The revised wrapper matched three separate calls and preserved all 24 padding floats.
+
+Independent dense projections can share one conversion. Q4_K expert pairs also share the active slots for a single broadcast row. A repeated ID still writes each requested slot, and a skipped ID zeros both results. A 32-thread Qwen4 trace went from 2,485 to 2,405 graph barriers per decode step. The single-row repack scheduler rounds whole groups once per worker. The fallback handles other layouts, unsupported CPUs and reference execution.
+
+### Branches and arithmetic
+
+Static counts from `nm -S` and `objdump -d` on the optimized library include bounds checks, loop back edges and compiler guards. None of these six functions contained an indirect call or an integer division. These counts do not measure branch mispredictions.
+
+| Row kernel | Code bytes | Conditional jumps |
+| --- | ---: | ---: |
+| Q4_K single activation | 5005 | 5 |
+| Q4_0 grouped | 706 | 6 |
+| Q6_K | 917 | 5 |
+| Q8_0 | 263 | 4 |
+| BF16 | 278 | 4 |
+| F32 | 251 | 4 |
+
+The earlier general Q4_K kernel occupied 5104 bytes and had seven conditional jumps. The grouped Q4_0 arithmetic stayed the same. Routing and shape checks still guard the specialized loops.
+
+### Verification
+
+The full CTest suite passed 80/80. The focused backend runs passed 15 single-vector and 42 routed cases. The tiled fuzz run passed 91 cases. Projection tests passed with fusion on and off, with ASan and UBSan on AVX2 and AVX, and in a Release build with AVX disabled. For multi-row Q8_0 on AVX, two GEMM reduction orders differed by at most 0.000031. The pair test compares independent calls byte for byte, and the numerical tests use the existing 0.001 tolerance.
+
+At 32 threads, a 512-token context and FP16 KV, all vocabulary logits matched byte for byte at each of 24 greedy steps for Qwen2.5, Gemma and Qwen4. GLM used the local server with direct I/O. Two uncached requests with 128 prompt tokens each produced identical sequences of 64 tokens across libraries. The arithmetic, sorting and two Python output requests matched as well.
+
+Rocq 9.3 compiled and independently checked `CpuKernels.v`, `ReasoningBudget.v` and `DecodeKernels.v` with no axioms or unsafe fixpoints. The new proofs cover row ownership, workspace bounds, padding, group and lane offsets, shared conversion, static inputs, tail elimination and integer accumulator bounds. The Q8_0 sign proof assumes activations in [-127,127]. The proofs model a deterministic SIMD step and an already published graph input. They do not verify the C/C++ compiler, hardware synchronization, floating-point instructions or speed. The proof commands appear in the preceding section.
+
+### Preset comparison
+
+I ran the optimized library on Qwen2.5, Gemma and Qwen4 in that order, then ran the original library in reverse order. Each benchmark used one CPU model at a time, no speculative decoding and a 64-token prompt test. The generation tests used 64 tokens and four repetitions for Qwen2.5, 40 tokens and three repetitions for Gemma, and 48 tokens and three repetitions for Qwen4. Speeds are tokens/s. Generation shows the reported mean and standard deviation. Percent changes use unrounded means.
+
+| Preset | Threads | Prompt before | Prompt after | Decode before | Decode after | Decode change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5 1.5B | 16 | 302.626 | 306.125 | 59.185 +/- 0.127 | 60.819 +/- 0.201 | +2.76% |
+| Gemma 4 12B | 16 | 40.634 | 40.930 | 9.398 +/- 0.004 | 9.402 +/- 0.007 | +0.05% |
+| Qwen4 35B-A3B | 32 | 96.301 | 97.589 | 16.881 +/- 0.080 | 17.226 +/- 0.032 | +2.04% |
+
+Qwen2.5 and Qwen4 improved in this comparison. Gemma decode changes were smaller than the variation between repetitions. I saw considerable contention when running other CPU jobs alongside these models. In one earlier Qwen4 run the tile change appeared to reduce decode from 17.19 to 16.46 tokens/s. An isolated comparison with and without that change measured 17.09 and 17.08 tokens/s.
+
+GLM-5.3-Flash Q4_K used 32 threads and the default `./run-fastest.sh glm serve` settings. The two completions measured 3.973 and 3.817 tokens/s before, then 3.972 and 3.977 after. Two samples are too few to establish a GLM speedup. Startup took 107 and 112 seconds respectively. The second load overlapped the test suite.
+
+### Speculative decoding checks
+
+I compared the default `serve` settings at temperature 0, seed 1234 and `cache_prompt=false`. Gemma combined n-gram lookup with MTP. It returned the same text and accepted 167 of 270 draft tokens in both runs. Four requests took 17.147 seconds before and 17.031 after, excluding startup. The copy and arithmetic requests matched on each n-gram-only preset. Qwen2.5 accepted 50 of 53 draft tokens and Qwen4 accepted 48 of 52.
+
+The initial Qwen4 server checks overlapped proof verification. The two requests took 5.180 seconds before and 5.688 after on Qwen4. With verification finished, I ran the baseline first and repeated the same two requests. Qwen4 measured 4.971 and 4.903 seconds. These are individual wall times for the pair of requests, excluding model loading.
+
+### Repeating the six-preset checks
+
+For each revision, keep a separate copy of the CPU shared library, including the versioned symlinks. Set `cpu_dir` to that directory. Set `qwen25`, `gemma` and `qwen4` to the GGUF paths from `./run-fastest.sh --dry-run MODEL`. Run each benchmark separately. For the proof commands above, set `ROCQPATH` to the directory containing `Stdlib` if it is installed outside Rocq's default search path. Keep the temporary proof directory outside that path.
+
+```bash
+export LD_LIBRARY_PATH="$cpu_dir:$PWD/build/bin"
+build/bin/llama-bench -m "$qwen25" --offline -ngl 0 -t 16 -p 64 -n 64 -r 4 -o jsonl
+build/bin/llama-bench -m "$gemma" --offline -ngl 0 -t 16 -p 64 -n 40 -r 3 -o jsonl
+build/bin/llama-bench -m "$qwen4" --offline -ngl 0 -t 32 -p 64 -n 48 -r 3 -o jsonl
+build/bin/test-backend-ops test -b CPU -o MUL_MAT -p 'm=(19|273|16401),n=1,'
+build/bin/test-backend-ops test -b CPU -o MUL_MAT_ID -p 'n_mats=13'
+GGML_CPU_DISABLE_FUSION=1 build/bin/test-tiled-mulmat
+GGML_CPU_DISABLE_FUSION=0 build/bin/test-tiled-mulmat --fuzz
+nm -S --size-sort "$cpu_dir/libggml-cpu.so" | grep ggml_gemv
+objdump -d -C "$cpu_dir/libggml-cpu.so"
 ```
