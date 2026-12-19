@@ -58,9 +58,9 @@ Theorem scheduler_fits_int64 rows t i :
   0 <= rows*i <= rows*(i+1) /\ rows*(i+1) <= 9223372036854775807.
 Proof. nia. Qed.
 
-Inductive format := Q6K | Q8.
-Definition block_bytes f := match f with Q6K => 210 | Q8 => 34 end.
-Definition block_width f := match f with Q6K => 256 | Q8 => 32 end.
+Inductive format := Q6K | Q8 | BF16 | F32.
+Definition block_bytes f := match f with Q6K => 210 | Q8 => 34 | BF16 => 64 | F32 => 128 end.
+Definition block_width f := match f with Q6K => 256 | Q8 | BF16 | F32 => 32 end.
 
 Theorem byte_range f rows stride n r b :
   0 <= r < rows -> 0 <= b < n / block_width f ->
@@ -213,3 +213,64 @@ Proof.
 Qed.
 
 End DensePair.
+
+Module FloatBlocks.
+
+Theorem no_tail n : n mod 32 = 0 -> Z.land n (-32) = n.
+Proof.
+  intros M. pose proof (Z.lor_ldiff_and n (Z.ones 5)) as E.
+  rewrite Z.land_ones in E by lia. change (2^5) with 32 in E.
+  rewrite M, Z.lor_0_r, Z.ldiff_land in E. exact E.
+Qed.
+
+Definition index b v lane := 32*b + 8*v + lane.
+
+Theorem covers n i : 0 <= i < n -> n mod 32 = 0 ->
+  exists! coord : Z * Z * Z, let '(b,v,l) := coord in
+    0 <= b < n/32 /\ 0 <= v < 4 /\ 0 <= l < 8 /\ index b v l = i.
+Proof.
+  intros I M. pose proof (Z.div_mod n 32 ltac:(lia)).
+  pose proof (Z.div_mod i 32 ltac:(lia)).
+  pose proof (Z.mod_pos_bound i 32 ltac:(lia)).
+  pose proof (Z.div_mod (i mod 32) 8 ltac:(lia)).
+  pose proof (Z.mod_pos_bound (i mod 32) 8 ltac:(lia)).
+  exists (i/32, (i mod 32)/8, (i mod 32) mod 8). split.
+  - unfold index. lia.
+  - intros [[b v] l]. unfold index. intros Hc. f_equal; [f_equal|]; lia.
+Qed.
+
+(* step includes the four vector accumulators. No reordering or associativity is assumed. *)
+Theorem same_reduction {A B : Type} (step : A -> nat -> A) (reduce : A -> B) zero n :
+  n mod 32 = 0 ->
+  reduce (fold_left step (seq 0 (Z.to_nat (Z.land n (-32) / 32))) zero) =
+  reduce (fold_left step (seq 0 (Z.to_nat (n / 32))) zero).
+Proof. intros M. now rewrite no_tail. Qed.
+
+End FloatBlocks.
+
+Module StaticInput.
+
+Definition sync (dynamic converted internal : bool) := orb dynamic (orb converted internal).
+
+(* A direct graph input has been published by its producer. A conversion or a queue needs synchronization. *)
+Theorem synchronized {X Y : Type} (dot : X -> Z -> Y) before after rows t row dynamic converted internal :
+  (converted = false -> internal = false -> before = after) ->
+  0 < t -> 0 <= row < rows ->
+  let wait := sync dynamic converted internal in
+  (dynamic = true -> wait = true) /\
+  (dynamic = false ->
+    exists! worker, 0 <= worker < t /\
+      DenseRows.split rows t worker <= row < DenseRows.split rows t (worker+1) /\
+      dot (if wait then after else before) row = dot after row).
+Proof.
+  intros P T R wait. split.
+  - intros D. unfold wait, sync. now rewrite D.
+  - intros D. destruct (DenseRows.static_owner rows t row T R) as [w [[W O] U]].
+    exists w. split.
+    + split; [exact W|]. split; [exact O|].
+      unfold wait, sync. rewrite D. destruct converted, internal; try reflexivity.
+      now rewrite (P eq_refl eq_refl).
+    + intros j [J [B _]]. apply U. now split.
+Qed.
+
+End StaticInput.
