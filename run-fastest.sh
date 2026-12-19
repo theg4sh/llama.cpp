@@ -19,6 +19,7 @@ Usage: ./run-fastest.sh [--dry-run] MODEL [serve|cli] [llama arguments...]
 Defaults to a single local text-only server.
 Gemma uses the Q4_0 MTP assistant when cached.
 GLM uses direct I/O on this host. Use --load-mode auto for automatic loading.
+Qwen4 uses one worker per core on the tested EPYC topology. Use --cpu-strict 0 to opt out.
 Use --spec-type none to disable speculation or -c N to change the context size.
 
   ./run-fastest.sh qwen4 --port 8080
@@ -35,6 +36,19 @@ snapshot() {
     printf '%s/snapshots/%s/%s' "$repo" "$(<"$repo/refs/main")" "$file"
 }
 
+epyc_physical_cores() {
+    local cpu base path
+    [[ -r /sys/devices/system/node/online && $(</sys/devices/system/node/online) == 0 ]] || return 1
+    grep -q '^Cpus_allowed_list:[[:space:]]*0-63$' /proc/self/status || return 1
+    grep -q '^model name.*AMD EPYC 7D12 ' /proc/cpuinfo || return 1
+    for ((cpu = 0; cpu < 32; ++cpu)); do
+        path=/sys/devices/system/cpu/cpu$cpu
+        base=$((cpu / 4 * 4))
+        [[ -r $path/topology/thread_siblings_list && $(<"$path/topology/thread_siblings_list") == "$cpu,$((cpu+32))" ]] || return 1
+        [[ -r $path/cache/index3/shared_cpu_list && $(<"$path/cache/index3/shared_cpu_list") == "$base-$((base+3)),$((base+32))-$((base+35))" ]] || return 1
+    done
+}
+
 dry_run=false
 if [[ ${1:-} == --dry-run ]]; then
     dry_run=true
@@ -47,8 +61,10 @@ batch_threads=32
 lookup=true
 assistant=
 load_mode=
+pin=false
 case ${1:-} in
     qwen4)
+        pin=true
         repo="$root/models/Qwen4-35B-A3B"
         if [[ ! -s "$repo/refs/main" ]]; then
             repo="$hub/models--OpenUncensored--Qwen4-35B-A3B-Uncensored-GGUF"
@@ -108,6 +124,7 @@ if [[ -n ${LLAMA_ARG_MODEL:-}${LLAMA_ARG_MODEL_URL:-}${LLAMA_ARG_DOCKER_REPO:-} 
       -n ${LLAMA_ARG_HF_REPO:-}${LLAMA_ARG_HF_FILE:-} ]]; then
     load_mode=
     assistant=
+    pin=false
 fi
 if [[ -n ${LLAMA_ARG_SPEC_DRAFT_MODEL:-}${LLAMA_ARG_SPEC_DRAFT_HF_REPO:-} ]]; then
     assistant=
@@ -117,15 +134,20 @@ fi
 for arg in "$@"; do
     arg=${arg//_/-}
     case ${arg%%=*} in
+        -t|-tb|--threads|--threads-batch|-C|-Cr|-Cb|-Crb|--cpu-*|--numa) pin=false ;;
         --spec-type) lookup=false ;;
         -lm|--load-mode) load_mode= ;;
         -m|--model|-mu|--model-url|-hf|-hfr|--hf-repo|-hff|--hf-file|-dr|--docker-repo)
             load_mode=
             assistant=
+            pin=false
             ;;
         -md|--model-draft|--spec-draft-model|-hfd|-hfrd|--hf-repo-draft|--spec-draft-hf) assistant= ;;
     esac
 done
+if "$pin" && [[ -z ${LLAMA_ARG_NUMA:-}${LLAMA_ARG_THREADS:-}${OMP_PLACES:-}${OMP_PROC_BIND:-}${GOMP_CPU_AFFINITY:-} ]] && epyc_physical_cores; then
+    args+=(--cpu-mask 0xffffffff --cpu-strict 1)
+fi
 if [[ -n $load_mode && -z ${LLAMA_ARG_LOAD_MODE:-} ]]; then
     args+=(--load-mode "$load_mode")
 fi
