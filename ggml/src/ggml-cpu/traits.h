@@ -10,8 +10,8 @@ extern "C" {
 
 #if defined(GGML_USE_CPU_REPACK) && defined(__AVX2__) && defined(__F16C__) && !defined(__AVX512F__)
 #define GGML_REPACK_Q4_0_GROUPED
-bool ggml_cpu_can_pair_q4_0(const struct ggml_tensor * a, const struct ggml_tensor * b);
-void ggml_cpu_compute_pair_q4_0(const struct ggml_compute_params * params, struct ggml_tensor * a, struct ggml_tensor * b);
+bool ggml_cpu_can_pair_projections(const struct ggml_tensor * a, const struct ggml_tensor * b);
+void ggml_cpu_compute_paired_projections(const struct ggml_compute_params * params, struct ggml_tensor * a, struct ggml_tensor * b);
 #endif
 
 // return true if op part of extra "accelerator"

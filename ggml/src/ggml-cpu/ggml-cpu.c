@@ -1880,7 +1880,7 @@ static void ggml_compute_forward_mul_mat_id(
         const char * inputs = src1->type == vec_dot_type ? src1->data : params->wdata;
         const size_t stride = src1->type == vec_dot_type ? nb11 : ggml_row_size(vec_dot_type, ne10);
         const ggml_vec_dot_t vec_dot = type_traits_cpu[type].vec_dot;
-        struct ggml_mmid_schedule schedule = ggml_mmid_prepare(params, dst, matrix_rows, matrix_row_counts);
+        struct ggml_mmid_schedule schedule = ggml_mmid_prepare(params, dst, matrix_rows, matrix_row_counts, NULL);
         for (int64_t i = 0; i < matrix_row_counts[0]; ++i) {
             const struct ggml_mmid_range range = ggml_mmid_next(&schedule);
             const int32_t slot = matrix_rows[i].i1;
@@ -3460,8 +3460,8 @@ static int ggml_cpu_find_fused_ops(
     struct ggml_tensor * node = cgraph->nodes[node_n];
 
 #if defined(GGML_REPACK_Q4_0_GROUPED)
-    if (node->op == GGML_OP_MUL_MAT && !cplan->abort_callback && node_n + 1 < cgraph->n_nodes &&
-            ggml_cpu_can_pair_q4_0(node, cgraph->nodes[node_n + 1])) {
+    if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && !cplan->abort_callback && node_n + 1 < cgraph->n_nodes &&
+            ggml_cpu_can_pair_projections(node, cgraph->nodes[node_n + 1])) {
         return 1;
     }
 #endif
@@ -3565,7 +3565,8 @@ static void ggml_cpu_compute_fused_ops(
     switch (node->op) {
 #if defined(GGML_REPACK_Q4_0_GROUPED)
         case GGML_OP_MUL_MAT:
-            ggml_cpu_compute_pair_q4_0(params, node, dst);
+        case GGML_OP_MUL_MAT_ID:
+            ggml_cpu_compute_paired_projections(params, node, dst);
             break;
 #endif
         case GGML_OP_RMS_NORM:
@@ -3696,7 +3697,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         if (n_fused > 0) {
             ggml_cpu_compute_fused_ops(cgraph, node_n, n_fused, &params);
             produced       = cgraph->nodes[node_n + n_fused];
-            produced_split = node->op == GGML_OP_MUL_MAT ? GGML_ROW_SPLIT_NONE : GGML_ROW_SPLIT_CONTIG;
+            produced_split = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) ? GGML_ROW_SPLIT_NONE : GGML_ROW_SPLIT_CONTIG;
             node_n += n_fused;
         } else {
             ggml_compute_forward(&params, node);

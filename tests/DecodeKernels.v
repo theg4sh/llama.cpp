@@ -76,3 +76,42 @@ Theorem row_results {A : Type} (dot : Z -> Z -> A) base stride input first count
 Proof. apply Q2Rows.same_outputs. Qed.
 
 End DenseRows.
+
+Module ExpertPair.
+(* The input has one broadcast row. A skipped slot clears both outputs. *)
+Section Outputs.
+Context {X Q A : Type} (quantize : X -> Q) (gate up : Q -> Z -> Z -> A) (zero : A) (ids : Z -> Z).
+Definition separate (dot : Q -> Z -> Z -> A) x slot row :=
+  if ids slot =? -1 then zero else dot (quantize x) (ids slot) row.
+Definition fused (q : Q) expert (_ : Z) row := (gate q expert row, up q expert row).
+
+Theorem pair_equivalent x slots n groups t slot row :
+  In slot slots -> 0 < t -> 0 <= row < 16*groups ->
+  exists worker, 0 <= worker < t /\
+    (forall result,
+      Rotation.writes (fused (quantize x)) (zero, zero) ids slots n groups t slot 1 row result <->
+      result = (worker, (separate gate x slot row, separate up x slot row))).
+Proof.
+  intros S T R.
+  pose proof (Rotation.decoded_row (fused (quantize x)) (zero, zero) ids slots n groups t slot 1 row S T R) as H.
+  unfold fused, separate in *. destruct (ids slot =? -1); exact H.
+Qed.
+End Outputs.
+
+(* The paired call uses a count and one mapping per active slot from the existing workspace. *)
+Theorem fits_workspace bytes experts slots index :
+  0 <= bytes -> 0 < experts -> 0 <= index < slots ->
+  let start := bytes + 8 + 8*index in
+  bytes + 8 <= start /\ start + 8 <= bytes + 2*experts*8 + slots*8.
+Proof. lia. Qed.
+
+Theorem interleaved rows r blocks :
+  0 <= r < rows -> 0 < blocks ->
+  let addr := r * 16 * (144 * blocks) in
+  0 <= addr /\ addr + 2*(1152*blocks) <= 16*rows*(144*blocks) /\
+  (64 | addr).
+Proof.
+  intros R B. split; [nia|]. split; [nia|].
+  exists (r * 36 * blocks). ring.
+Qed.
+End ExpertPair.
