@@ -1442,7 +1442,23 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
 }
 
 #if defined(__AVX2__)
-static inline float dot_q8_0_q8_0_avx2(int nb, const block_q8_0 * GGML_RESTRICT x, const block_q8_0 * GGML_RESTRICT y) {
+static inline float dot_q8_0_q8_0_full(int nb, const block_q8_0 * GGML_RESTRICT x, const block_q8_0 * GGML_RESTRICT y) {
+    // x = (x & 127) - (x & 128). Subtract after widening because two products can sum to +32768.
+    const __m256i sign = _mm256_set1_epi8(-128);
+    __m256 acc = _mm256_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        const __m256 d = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d));
+        const __m256i qx = _mm256_loadu_si256((const __m256i *) x[ib].qs);
+        const __m256i qy = _mm256_loadu_si256((const __m256i *) y[ib].qs);
+        const __m256 lo = mul_sum_us8_pairs_float(_mm256_andnot_si256(sign, qx), qy);
+        const __m256 hi = mul_sum_us8_pairs_float(_mm256_and_si256(sign, qx), qy);
+        acc = _mm256_fmadd_ps(d, _mm256_sub_ps(lo, hi), acc);
+    }
+    return hsum_float_8(acc);
+}
+
+static inline float dot_q8_0_q8_0_avx2(int nb, const block_q8_0 * GGML_RESTRICT x, const block_q8_0 * GGML_RESTRICT y, bool * full_range) {
+    __m256i lowest = _mm256_setzero_si256();
     __m256 acc = _mm256_setzero_ps();
     for (int ib = 0; ib < nb; ++ib) {
         const __m256 d = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d));
@@ -1450,18 +1466,38 @@ static inline float dot_q8_0_q8_0_avx2(int nb, const block_q8_0 * GGML_RESTRICT 
         __m256i qy = _mm256_loadu_si256((const __m256i *)y[ib].qs);
 
         const __m256 q = mul_sum_i8_pairs_float(qx, qy);
+        if (full_range) {
+            lowest = _mm256_min_epi8(lowest, qy);
+        }
 
         acc = _mm256_fmadd_ps(d, q, acc);
     }
 
+#if !__AVXVNNIINT8__
+    // Only -128 retains its sign bit after byte-wise absolute value.
+    if (full_range) {
+        *full_range = _mm256_movemask_epi8(_mm256_abs_epi8(lowest)) != 0;
+        if (*full_range) {
+            return dot_q8_0_q8_0_full(nb, x, y);
+        }
+    }
+#endif
     return hsum_float_8(acc);
 }
 
 void ggml_gemv_q8_0_q8_0_avx2(int n, float * GGML_RESTRICT s, const char * GGML_RESTRICT vx, size_t stride,
                               const void * GGML_RESTRICT vy, int64_t rows) {
     const int nb = n / QK8_0;
-    for (int64_t row = 0; row < rows; ++row) {
-        s[row] = dot_q8_0_q8_0_avx2(nb, (const block_q8_0 *) (vx + row * stride), vy);
+    if (rows <= 0) {
+        return;
+    }
+
+    // All rows share the activation bytes. Check them while computing the first row.
+    bool full_range = false;
+    s[0] = dot_q8_0_q8_0_avx2(nb, (const block_q8_0 *) vx, vy, &full_range);
+    for (int64_t row = 1; row < rows; ++row) {
+        const block_q8_0 * x = (const block_q8_0 *) (vx + row * stride);
+        s[row] = full_range ? dot_q8_0_q8_0_full(nb, x, vy) : dot_q8_0_q8_0_avx2(nb, x, vy, NULL);
     }
 }
 #endif
@@ -1481,7 +1517,8 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     const block_q8_0 * GGML_RESTRICT y = vy;
 
 #if defined(__AVX2__)
-    *s = dot_q8_0_q8_0_avx2(nb, x, y);
+    bool full_range = false;
+    *s = dot_q8_0_q8_0_avx2(nb, x, y, &full_range);
 #else
     int ib = 0;
     float sumf = 0;
@@ -1498,6 +1535,12 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
         const __m128i qy_1_1 = _mm_loadu_si128((const __m128i *)y[ib].qs + 1);
         const __m128i qy_2_0 = _mm_loadu_si128((const __m128i *)y[ib + 1].qs);
         const __m128i qy_2_1 = _mm_loadu_si128((const __m128i *)y[ib + 1].qs + 1);
+
+        const __m128i y_min = _mm_min_epi8(_mm_min_epi8(qy_1_0, qy_1_1), _mm_min_epi8(qy_2_0, qy_2_1));
+        if (_mm_movemask_epi8(_mm_abs_epi8(y_min))) {
+            ggml_vec_dot_q8_0_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+            return;
+        }
 
         const __m256 p = mul_sum_i8_quad_float(qx_1_0, qx_1_1, qx_2_0, qx_2_1, qy_1_0, qy_1_1, qy_2_0, qy_2_1);
         const __m256 deltas = quad_fp16_delta_float(x[ib].d, y[ib].d, x[ib + 1].d, y[ib + 1].d);

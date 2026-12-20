@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <math.h>
 #include <stdio.h>
@@ -338,6 +339,36 @@ static int test_vec_dot_q2_K() {
     return 0;
 }
 
+static int test_vec_dot_q8_0_endpoints() {
+    const auto * traits = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+    const int n = ggml_blck_size(GGML_TYPE_Q8_0);
+    const size_t size = ggml_type_size(GGML_TYPE_Q8_0);
+    const ggml_fp16_t d = ggml_fp32_to_fp16(1.0f);
+    std::vector<uint8_t> x(2 * size), y(2 * size);
+
+    // Supply raw bytes because the activation quantizer normally avoids -128.
+    for (int i = 0; i < 2; ++i) {
+        std::memcpy(x.data() + i * size, &d, sizeof(d));
+        std::memcpy(y.data() + i * size, &d, sizeof(d));
+    }
+    for (int a : { -128, -127, -1, 0, 1, 127 }) {
+        for (int b : { -128, -127, 0, 127 }) {
+            for (int i = 0; i < 2; ++i) {
+                std::memset(x.data() + i * size + sizeof(d), a, n);
+                std::memset(y.data() + i * size + sizeof(d), b, n);
+            }
+            float actual = INFINITY;
+            traits->vec_dot(2 * n, &actual, 0, x.data(), 0, y.data(), 0, 1);
+            const float expected = float(2 * n * a * b);
+            if (actual != expected) {
+                printf("Q8_0 dot product failed for %d and %d: %g vs %g\n", a, b, actual, expected);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static int test_vec_dot_q(bool verbose) {
     int num_failed = 0;
 
@@ -619,6 +650,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);
     num_failed += test_vec_dot_q2_K();
+    num_failed += test_vec_dot_q8_0_endpoints();
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
 
