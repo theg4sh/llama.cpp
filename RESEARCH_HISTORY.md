@@ -2246,3 +2246,26 @@ With N nodes, thread i starts on node i mod N with local rank floor(i/N). A team
 | One or three nodes, or CPUs restricted to node 0 | Backend kept default placement. The placement-specific test returned failure as expected. |
 
 I used the host kernel, QEMU with KVM and `-cpu host`, two cores per virtual socket in the four-node guest, one RAM backend per node and a read-only GGUF disk. The small test guest had 4 GiB. The full model guest had 70 GiB, read the 36,007,915,520-byte file into tmpfs and compared the prompt `The capital of France is` plus 12 greedy steps at eight threads. [test-tiled-mulmat --numa](tests/test-tiled-mulmat.cpp) uses 1, 2, 3, 5 and 8 workers, Q4_K and Q6_K, batches 1 and 9 and four routing patterns. The virtual runs validate mapping and outputs. Only the physical boot can establish a four-node performance result.
+
+### NPS2 control for the next boot
+
+This is the physical control for the [NPS4 continuation](NPS4_CONTINUATION.md). The machine has 32 cores and 64 hardware threads, Linux 7.3.8-arch1-1, `nohz_full=4-31`, NUMA balancing enabled and no reserved 1 GiB pages. The Qwen4 35B-A3B Q4_K_M file is the 36,007,915,520-byte snapshot named in the continuation. The Release executable included the changes in `90fe2cd`. The control and split runs used new processes, `OMP_NUM_THREADS=32`, `numactl --interleave=all`, `-ngl 0 -lm none -t 32 --numa distribute --poll 100 -fa on -p 512 -n 64 -r 3 -o jsonl` and the normal warmup. Each row gives the individual samples and their mean in tokens/s. `GGML_CPU_NUMA_EXPERTS` was 0 or 1. This changes both placement and worker binding.
+
+| Split | Prompt samples | Mean | Generation samples | Mean |
+| --- | --- | ---: | --- | ---: |
+| 0 | 98.878, 95.023, 98.776 | 97.559 | 15.790, 15.757, 15.733 | 15.760 |
+| 1 | 127.216, 127.150, 127.521 | 127.296 | 17.542, 17.608, 17.606 | 17.586 |
+| 1 | 127.410, 127.419, 127.282 | 127.371 | 17.739, 17.696, 17.692 | 17.709 |
+| 0 | 98.935, 99.471, 99.436 | 99.281 | 15.674, 15.662, 15.548 | 15.628 |
+
+Across the two process means, prompt processing changed from 98.420 to 127.333 t/s (+29.38%). Generation changed from 15.694 to 17.647 (+12.44%). The two paired changes were +30.48% and +28.29% on prompts and +11.58% and +13.31% on generation. These compare an opt-in feature to ordinary distribution on the same build. They do not measure a gain from adding four-node support.
+
+I also varied the number of tokens already in the KV cache using `llama-bench -d`. Split placement was enabled throughout. The 4,096 and zero-depth repeat used the preceding two-node implementation, then the 12,288-depth repeat used the extended implementation. At zero depth the rate of the previous implementation was within 0.3% on prompt processing and 0.7% on generation of the new split mean.
+
+| Existing tokens | Next 512 prompt tokens/s | Next 64 generated tokens/s |
+| ---: | ---: | ---: |
+| 0 | 127.607 | 17.538 |
+| 4,096 | 109.892 | 15.062 |
+| 12,288 | 102.182 | 14.497 |
+
+Preliminary trials overlapped solver work and gave 94.67 and 98.19 prompt t/s at the two longer depths. The table uses repeats without competing compute during the measured samples. The cost of reading a longer KV history and changing CPU placement can both move the prompt rate through 99 t/s. A stable displayed rate alone cannot distinguish them. Compare the same request depth, model, phase, concurrency and worker settings. Server averages include other effects such as prompt reuse and the number of accepted draft tokens.
