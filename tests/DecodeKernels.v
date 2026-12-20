@@ -561,3 +561,65 @@ Proof.
 Qed.
 
 End SignedQ8.
+
+Module PackedShifts.
+
+(* Each field uses either the raw input or its shifted copy, then either accumulator. *)
+Definition reachable early late pos := pos = early \/ pos = late \/ pos = early + late.
+Definition covers early late :=
+  reachable early late 2 /\ reachable early late 4 /\ reachable early late 6.
+
+Theorem schedules a b late :
+  covers a late /\ covers b late <->
+  a = b /\ ((a = 4 /\ late = 2) \/ (a = 2 /\ late = 4)).
+Proof. unfold covers, reachable. lia. Qed.
+
+Theorem q2_pair x y u v factor :
+  0 <= x <= 3 -> 0 <= y <= 3 -> -128 <= u <= 127 -> -128 <= v <= 127 ->
+  1 <= factor <= 16 ->
+  let p := x*u + y*v in
+  -768 <= p <= 768 /\ -12288 <= factor*p <= 12288 /\
+  (factor*x)*u + (factor*y)*v = factor*p.
+Proof.
+  intros X Y U V F p.
+  assert (B : -768 <= p <= 768) by (unfold p; nia).
+  split; [exact B|]. split; [nia|unfold p; ring].
+Qed.
+
+Theorem q2_step k total p q scale factor :
+  0 <= k < 4 -> -23040*k <= total <= 23040*k ->
+  -768 <= p <= 768 -> -768 <= q <= 768 -> 0 <= scale <= 15 -> 1 <= factor <= 16 ->
+  let next := total + (p+q)*scale in
+  -23040*(k+1) <= next <= 23040*(k+1) /\
+  -1474560 <= factor*next <= 1474560 /\
+  factor*total + (factor*p)*scale + (factor*q)*scale = factor*next.
+Proof.
+  intros K T P Q S F next.
+  assert (B : -23040 <= (p+q)*scale <= 23040) by nia.
+  assert (N : -92160 <= next <= 92160) by (unfold next; lia).
+  split; [unfold next; lia|]. split; [nia|unfold next; ring].
+Qed.
+
+Theorem q2_restore direct delayed shift :
+  -92160 <= direct <= 92160 -> -92160 <= delayed <= 92160 ->
+  shift = 2 \/ shift = 4 ->
+  let result := direct + Z.shiftr (delayed * 2^shift) shift in
+  result = direct + delayed /\ -184320 <= result <= 184320.
+Proof.
+  intros D A S result. unfold result. rewrite Z.shiftr_div_pow2 by lia.
+  rewrite Z.div_mul by (apply Z.pow_nonzero; lia). lia.
+Qed.
+
+(* Each loaded vector starts with an even tag and an odd tag. Neither is already one stream. *)
+Theorem q4_two_streams (raw0 raw1 extra x y : Z -> Z) :
+  raw0 0 = 0 -> raw0 1 = 1 -> raw1 0 = 4 -> raw1 1 = 5 ->
+  (forall i, 0 <= i < 4 -> x i mod 2 = 0 /\ y i = x i + 1) ->
+  (x = raw0 \/ x = raw1 \/ x = extra) -> (y = raw0 \/ y = raw1 \/ y = extra) -> False.
+Proof.
+  intros A B C D H X Y.
+  pose proof (H 0 ltac:(lia)) as [E F]. pose proof (H 1 ltac:(lia)) as [G I].
+  pose proof (Z.div_mod (x 0) 2 ltac:(lia)). pose proof (Z.div_mod (x 1) 2 ltac:(lia)).
+  destruct X as [-> | [-> | ->]]; destruct Y as [-> | [-> | ->]]; lia.
+Qed.
+
+End PackedShifts.
