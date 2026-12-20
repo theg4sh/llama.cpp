@@ -1,4 +1,6 @@
 #include "llama-model.h"
+#include "unicode.h"
+#include <future>
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -1470,6 +1472,7 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
 }
 
 struct llama_model::impl {
+    ggml_tensor * mtp_d2t = nullptr;
     impl() = default;
     ~impl() = default;
 
@@ -1511,6 +1514,137 @@ struct llama_model::impl {
 
     std::vector<float> tensor_split_owned;
 };
+
+ggml_tensor * llama_model::mtp_d2t() const {
+    return pimpl->mtp_d2t;
+}
+
+void llama_model_init_mtp_head(llama_model * model, int32_t rows, ggml_type type) {
+    model->init_mtp_head(rows, type);
+}
+
+void llama_model::init_mtp_head(int32_t rows, ggml_type type) {
+    const auto start = ggml_time_us();
+    constexpr int width = 2048;
+    constexpr int count = 248320;
+    if ((arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP) || hparams.n_layer_nextn != 1 ||
+        vocab.n_tokens() != count || !output || output->type != GGML_TYPE_Q6_K || !ggml_is_contiguous(output) ||
+        output->ne[0] != width || output->ne[1] != count || !ggml_is_matrix(output) || d2t ||
+        layers.at(hparams.n_layer()).nextn.shared_head_head || split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
+        rows <= 0 || rows > count || rows % 256 || (type != GGML_TYPE_Q6_K && type != GGML_TYPE_Q4_0)) {
+        throw std::invalid_argument("unsupported runtime Qwen MTP head or existing draft projection");
+    }
+
+    std::vector<uint8_t> priority(count);
+    int required = 0;
+    int cyrillic = 0;
+    for (int id = 0; id < count; ++id) {
+        const auto & piece = vocab.token_to_piece(id);
+        bool cyr = false;
+        bool preferred = !piece.empty();
+        for (size_t i = 0; i < piece.size();) {
+            uint32_t cp = uint8_t(piece[i]);
+            if (cp < 128) {
+                ++i;
+                continue;
+            }
+            const size_t pos = i;
+            try {
+                cp = unicode_cpt_from_utf8(piece, i);
+            } catch (const std::invalid_argument &) {
+                // A byte-level BPE piece may start or end inside a code point.
+                i = pos + 1;
+                continue;
+            }
+            cyr |= (cp >= 0x400 && cp <= 0x52f) || (cp >= 0x1c80 && cp <= 0x1c8f) ||
+                   (cp >= 0x2de0 && cp <= 0x2dff) || (cp >= 0xa640 && cp <= 0xa69f) ||
+                   (cp >= 0x1e030 && cp <= 0x1e08f);
+            preferred &= cp <= 0x24f || (cp >= 0x1e00 && cp <= 0x1eff) || (cp >= 0x2000 && cp <= 0x2bff);
+        }
+        const bool must = id >= 248000 || vocab.is_control(id) || vocab.is_user_defined(id) ||
+                          vocab.is_eog(id) || vocab.is_unknown(id) || cyr;
+        priority[id] = must ? 0 : preferred ? 1 : 2;
+        required += must;
+        cyrillic += cyr;
+    }
+    if (required > rows) {
+        throw std::invalid_argument("MTP shortlist too small for all required IDs");
+    }
+    std::vector<int32_t> ids;
+    ids.reserve(rows);
+    for (int tier = 0; tier < 3; ++tier) {
+        for (int id = 0; id < count && int(ids.size()) < rows; ++id) {
+            if (priority[id] == tier) {
+                ids.push_back(id);
+            }
+        }
+    }
+    // Preserve target ID order for ties and sequential source reads.
+    std::sort(ids.begin(), ids.end());
+    GGML_ASSERT(int(ids.size()) == rows && std::adjacent_find(ids.begin(), ids.end()) == ids.end());
+    const auto selected = ggml_time_us();
+    ggml_context_ptr ctx { ggml_init({ 2 * ggml_tensor_overhead(), nullptr, true }) };
+    if (!ctx) {
+        throw std::bad_alloc();
+    }
+    auto * head = ggml_new_tensor_2d(ctx.get(), type, width, rows);
+    auto * map = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, rows);
+    ggml_set_name(head, "runtime_mtp_head");
+    ggml_set_name(map, "runtime_mtp_d2t");
+    auto buft = ggml_backend_buffer_get_type(output->buffer);
+    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buf) {
+        throw std::runtime_error("MTP head allocation failed");
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    const size_t src_row = ggml_row_size(GGML_TYPE_Q6_K, width);
+    const size_t dst_row = ggml_row_size(type, width);
+    std::unique_ptr<uint8_t[]> src(new uint8_t[ggml_nbytes(output)]);
+    std::unique_ptr<uint8_t[]> dst(new uint8_t[ggml_nbytes(head)]);
+    ggml_backend_tensor_get(output, src.get(), 0, ggml_nbytes(output));
+    const auto downloaded = ggml_time_us();
+    auto dequantize = ggml_get_type_traits(GGML_TYPE_Q6_K)->to_float;
+    ggml_quantize_init(type);
+    const int workers = 12;
+    std::vector<std::future<void>> tasks;
+    for (int t = 0; t < workers; ++t) {
+        tasks.emplace_back(std::async(std::launch::async, [&, t]() {
+            constexpr int block = 64;
+            std::vector<float> f32(type == GGML_TYPE_Q4_0 ? block*width : 0);
+            const int end = rows*(t+1)/workers;
+            for (int i = rows*t/workers; i < end; i += block) {
+                const int n = std::min(block, end-i);
+                for (int j = 0; j < n; ++j) {
+                    const auto * in = src.get() + src_row*ids[i+j];
+                    if (type == GGML_TYPE_Q6_K) {
+                        memcpy(dst.get() + dst_row*(i+j), in, src_row);
+                    } else {
+                        dequantize(in, f32.data() + width*j, width);
+                    }
+                }
+                if (type == GGML_TYPE_Q4_0) {
+                    const auto size = ggml_quantize_chunk(type, f32.data(), dst.get() + dst_row*i, 0, n, width, nullptr);
+                    GGML_ASSERT(size == dst_row*n);
+                }
+            }
+        }));
+    }
+    for (auto & task : tasks) {
+        task.get();
+    }
+    const auto packed = ggml_time_us();
+    ggml_backend_tensor_set(head, dst.get(), 0, ggml_nbytes(head));
+    ggml_backend_tensor_set(map, ids.data(), 0, ggml_nbytes(map));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::vector<ggml_backend_buffer_ptr>{});
+    pimpl->ctxs_bufs.back().second.push_back(std::move(buf));
+    pimpl->mtp_d2t = map;
+    layers.at(hparams.n_layer()).nextn.shared_head_head = head;
+    const auto done = ggml_time_us();
+    LLAMA_LOG_INFO("%s: rows=%d type=%s mandatory=%d cyrillic=%d select=%.2f read=%.2f pack=%.2f upload=%.2f total=%.2f ms\n",
+        __func__, rows, ggml_type_name(type), required, cyrillic, (selected-start)/1e3, (downloaded-selected)/1e3,
+        (packed-downloaded)/1e3, (done-packed)/1e3, (done-start)/1e3);
+}
+
 
 bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
     if (!res) {
