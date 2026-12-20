@@ -1,10 +1,18 @@
 # CPU inference and model research on `mz32-devel`
 
-This summary covers the 160 commits and 147 changed files from `origin/HEAD` (`origin/master` at `06e5baa`) through `b054161`, with author dates from December 14 to 20, 2026. The [AVX2 follow-up](RESEARCH_HISTORY.md#production-avx2-kernels-2026-12-20) includes the production results and test limits. The [pipeline follow-up](RESEARCH_HISTORY.md#ssse3-bounds-and-default-avx2-pipeline-2026-12-20) covers the default AVX2 schedule, SSSE3 fix and generation measurements. The [research log](RESEARCH_HISTORY.md) contains the detailed runs and reproduction commands. [Administrator settings](USER_ACTIONS.md) and [local presets](run-fastest.sh) describe the tested host.
+The original study covered the 160 commits and 147 changed files from `origin/HEAD` (`origin/master` at `06e5baa`) through `b054161`, with author dates from December 14 to 20, 2026. The [AVX2 follow-up](RESEARCH_HISTORY.md#production-avx2-kernels-2026-12-20) includes the production results and test limits. The [pipeline follow-up](RESEARCH_HISTORY.md#ssse3-bounds-and-default-avx2-pipeline-2026-12-20) covers the default AVX2 schedule, SSSE3 fix and generation measurements. The [research log](RESEARCH_HISTORY.md) contains the detailed runs and reproduction commands. [Administrator settings](USER_ACTIONS.md) and [local presets](run-fastest.sh) describe the tested host.
 
 **For ordinary Qwen4 generation on this host, expert placement and adaptive CPU binding made the biggest difference.** Splitting experts raised throughput by 17.2% with worker order held constant. On an already split model, adaptive binding recovered most of the throughput lost to a competing process. The syscall work cut kernel entries by 96.67% with little change in generation speed.
 
 Most measurements used one AMD EPYC 7D12, 32 physical cores, 64 hardware threads, 251 GiB RAM and the native AVX2 CPU backend. Rates are tokens per second (t/s) unless stated otherwise. Each comparison has its own baseline. The [early comparison with `06e5baa`](RESEARCH_HISTORY.md#checkpoint-5-real-35b-moe-validation-qwen4-35b-a3b-uncensored-q4_k_m-2026-12-14t223336z) tested only the first vocabulary and matrix-vector changes. Qwen4 decode at 32 threads was effectively unchanged (16.87 vs 16.80 t/s). There is no matched base-to-tip run. Adding the percentages would double-count changes.
+
+## CPU data flow after the rebase
+
+The [data flow study](RESEARCH_HISTORY.md#cpu-inference-data-flow-and-workspace-2026-12-20) follows a request from GGUF storage through graph allocation, layer state, sampling, rollback and teardown. It compares the rebased branch at `d448de1` with the changes through `5d7a199`. The [Rocq model](tests/InferenceData.v) represents buffer ownership, pending reads, persistent state and scratch usage. The runtime changes are active by default.
+
+- **Decode workspace** fell from 8,399,936 to 25,600 requested bytes on Qwen2.5 at 256 KV rows, and from 16,781,696 to 100,352 on Qwen4. The planner skips unreachable matrix tiles and sizes attention scratch by query shape. A larger prompt allocation can remain resident.
+- **Split KV attention** took 0.5-4.1% less time in 18 paired comparisons after sharing setup across heads. Separating workers' records onto different cache lines slowed one case by 9.3%, so the layout stayed unchanged. Matrix operations accounted for 78.1-95.4% of sampled graph time. The [full generation runs](RESEARCH_HISTORY.md#model-throughput-and-validation) showed no reliable speedup.
+- **BF16 correctness** required two dispatch guards. Dense and routed single-vector kernels could write four bytes per two-byte output. Both now use the existing typed fallback for BF16. All 81 Release tests passed. Qwen2.5, Qwen4 and Gemma 4 matched the baseline on the tested token IDs and F32 logits, including replay after state restoration.
 
 ## Expert placement, memory and synchronization
 
@@ -115,8 +123,9 @@ Rocq/Coq specifications cover [routing, block order and slot reuse](tests/CpuKer
 | [Syscalls](tests/CpuSyscalls.smt2) | 4 | Barrier generations, publication and incomplete page-hint retries, checked before the runtime changes |
 | [x86 kernels](tests/CpuKernels.smt2) | 29 | Packed codes, signed products, saturation, scales and minima, lane order, input addresses, BF16 and F32 indexing, Q2_K shift schedules and Q4_K shuffle limits, full-range Q8_0 reconstruction, lookahead bounds, cache lines, overlapping Q4_K loads and scale decoding, SSSE3 pair and tail bounds |
 | [Page faults](tests/PageFaults.smt2) | 6 | Page coverage and merging, incomplete replies, first use without eviction, page counts and batch size limits |
+| [Inference data](tests/InferenceData.smt2) | 16 | Workspace, routed counts, split KV traversal, file and view bounds, transfer ownership, rollback, output addresses, cache lines, setup cost and destination width |
 
-Both solvers passed all 46 pairs. They detected the 36 earlier deliberate errors, three in the updated Q4_K and Q8_0 checks, seven in the pipeline checks and two in the SSSE3 bounds. Rocq checked `CpuKernels.v`, `DecodeKernels.v` and [PageFaults.v](tests/PageFaults.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
+Both solvers passed all 62 pairs. They detected the 36 earlier deliberate errors, three in the updated Q4_K and Q8_0 checks, seven in the pipeline checks, two in the SSSE3 bounds and 17 in the inference data checks. Rocq checked `CpuKernels.v`, `DecodeKernels.v`, [PageFaults.v](tests/PageFaults.v) and [InferenceData.v](tests/InferenceData.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
 
 **[Production AVX2 kernels](RESEARCH_HISTORY.md#production-avx2-kernels-2026-12-20).** The following changes require no flags. The speed figures compare paired runs on the EPYC host. The research log gives separate stock benchmark results.
 

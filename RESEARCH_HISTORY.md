@@ -1960,3 +1960,158 @@ These are new runs on the EPYC 7D12 using the [direct timing method](#direct-cpu
 Separate processes used the same `llama-bench` executable with the default warmup, no prompt and three repetitions. The Qwen4 changes were -4.38%, -9.50%, +0.05% and -4.89%. To repeat the Qwen4 comparison with the libraries built above, use two rounds of `control ahead ahead control` with `GGML_CPU_NUMA_EXPERTS=1`, `--numa distribute -t 32 -n 32` and the local Qwen4 GGUF.
 
 A second driver held model weights and context addresses fixed. A temporary wrapper called the actual old or new GEMV function via a function pointer. Warmup counted 263,884 calls per implementation on Qwen2.5 and 760,256 on Qwen4. Timed runs omitted the counter. Each run cleared the context, processed `The capital of France is` with special tokens, then timed greedy generation including logit copies and argmax. Context length was 512 with batch and microbatch 128. Each run matched the baseline's 5,013,888 Qwen2.5 and 5,214,720 Qwen4 FP32 logits, including the final prompt position. Independent launches with the two unmodified libraries also matched all logits and greedy token IDs. The same-model comparison did not reproduce the larger Qwen4 drop seen on separate launches. The sample leaves the cause of that difference unresolved.
+
+## CPU inference data flow and workspace (2026-12-20)
+
+This study starts at `d448de1`, after the rebase onto `f8de657`. [Rocq](tests/InferenceData.v) and [SMT-LIB](tests/InferenceData.smt2) are in `094aae9`. The [graph planner](ggml/src/ggml-cpu/ggml-cpu.c) and [tile allocation](ggml/src/ggml-cpu/tiled/tiled.cpp) changed in `846c621`. The [CPU split KV loop](ggml/src/ggml-cpu/ops.cpp) changed in `6821c30`. The [dense and routed matrix dispatches](ggml/src/ggml-cpu/ggml-cpu.c) gained BF16 destination checks in `5d7a199`. All three changes are automatic, preserve the GGUF format and require no launcher or operating system changes.
+
+### Ownership through a request
+
+```text
+GGUF shards -> metadata and vocabulary -> tokens or input embeddings
+     |                                            |
+     +-> mapped or private rows -> packed rows    v
+                        |                    batch -> microbatch
+                        |                         |
+                        |         reserve state and graph -> bind inputs
+                        |                         |
+                        +-------------------> layers <---------+
+                                                  |            |
+                        attention or recurrent update          |
+                            dense or routed FFN -> residual ---+
+                                                  |
+               selected hidden rows -> logits or embeddings -> backend or host
+                                                  |
+                                  synchronize -> reorder -> sample -> next token
+                                                  |
+                    keep accepted state, discard suffix or restore checkpoint
+                                                  |
+                                 release context, then model and backing stores
+```
+
+The trace names physical regions and versions. A view borrows its backing region. A version can be written only in a free region, becomes readable on publication and remains live through the last read completion. A copy holds a source lease through destination publication. In-place reuse is represented by finishing the last use, retiring the old version and publishing its successor. `Workspace` is a lease on a reusable buffer. Ending the lease does not free the backend allocation.
+
+| Data and owner | Producer, consumer and lifetime | Relevant code |
+| --- | --- | --- |
+| File shards, tensor offsets, vocabulary | The loader resolves tensor ranges and storage types. Mapped weights retain file backing. Private reads and repacking produce independent storage. Model-owned weights survive graph resets. | [loader](src/llama-model-loader.cpp), [model](src/llama-model.cpp), [vocabulary](src/llama-vocab.cpp) |
+| Requests, tokens and embeddings | The caller supplies tokens or embedding rows. Batch splitting carries sequence IDs, positions and output selections. Graph inputs must stay valid until the last backend read. | [batch](src/llama-batch.cpp), [context](src/llama-context.cpp), [graph](src/llama-graph.cpp) |
+| Persistent sequence state | Cache slots track ownership and positions independently of physical row order. Masks, optional row lists and padding determine visibility. Recurrent state advances separately. An accepted prefix can share old cells, while a rejected suffix must become invisible. State snapshots can restore data overwritten in place. | [KV](src/llama-kv-cache.cpp), [recurrent](src/llama-memory-recurrent.cpp), [hybrid](src/llama-memory-hybrid.cpp), [drafts](common/speculative.cpp) |
+| Graph and backend buffers | The context reuses a compatible graph or rebuilds it. The scheduler partitions devices, queues transfers and waits for pending input reads. The allocator tracks children, views, output protection, buffer ownership and layout before reusing a parent. | [scheduler](ggml/src/ggml-backend.cpp), [allocator](ggml/src/ggml-alloc.c), [context](src/llama-context.cpp) |
+| Layer data | Attention projects Q/K/V, updates cache rows and reads visible state. Other layers update recurrent state. Dense projections use the whole matrix. MoE routes gather active experts and scatter results to original slots. A missing ID contributes zero. Repeated IDs still occupy distinct slots. | [graph construction](src/llama-graph.cpp), [repack](ggml/src/ggml-cpu/repack.cpp), [generic CPU](ggml/src/ggml-cpu/ggml-cpu.c) |
+| Scratch, barriers and reduction | The CPU graph takes the maximum requested scratch across nodes and adds a cache line per worker. The backend grows its buffer on demand. A worker cannot consume unpublished data. A barrier publishes split KV partials before reduction. | [backend](ggml/src/ggml-cpu/ggml-cpu.cpp), [plan](ggml/src/ggml-cpu/ggml-cpu.c), [attention](ggml/src/ggml-cpu/ops.cpp) |
+| Output and release | Selected rows go to the requested output buffers. Synchronization precedes host consumption and reordering. Sampling can consume backend results or construct CPU candidates. A context owns its state, graph buffers and output storage. Model lifetime includes all dependent contexts. | [context](src/llama-context.cpp), [sampler](src/llama-sampler.cpp), [common sampling](common/sampling.cpp) |
+
+### What the proofs check
+
+`Lifetime.run` is an executable checker for event sequences. `initialized_read`, `pinned`, `untouched` and `no_leak` quantify over arbitrary traces. `session` builds an indexed stack of attention and recurrent layers, each with a dense or expert FFN. It exercises prompt, decode, speculative rollback, replay and release. A slot in the example represents a retained block or one token. Independent streams can use distinct region names. The checked traces include mapped mixed layers, private dense layers and a recurrent-only stack. Negative examples reject an outstanding read at reuse, stale KV history and access before completion.
+
+`Storage` models byte spans, strided views, output rows, causal prefix rollback, cache lines and logical traffic. For a copy of B bytes the payload is B bytes read plus B written. For H query heads, G shared KV heads, N visible rows and K/V row sizes k and v, distinct KV payload is G*N*(k+v). A separate traversal per query head can request H*N*(k+v). Cache hits, strides and masking affect physical traffic. `Scratch` proves a minimal maximum over serialized node requirements, monotonicity under shrinking requests, expert multiplicity bounds, partial-record addressing and unchanged reduction order. It also checks the alternative layout below.
+
+The [solver commands](#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) run all five suites. Rocq 9.3.0 checked all four listed modules with no axioms. Z3 4.16.0 and Bitwuzla 0.11.1 each returned 16 new pairs of `sat` then `unsat`, bringing the total to 62 per solver. Each of the 17 new mutations was run in isolation. Both solvers returned `sat` for the witness and for the modified violation query.
+
+| Checks | Subject | Errors detected in order |
+| --- | --- | --- |
+| 1-3 | Allocation | Ignore forced tiles, let 64 queries use row storage, discard a larger retained capacity |
+| 4-6 | Ownership and chunks | Read the first head repeatedly, remove the line gap in the alternative layout, let the reducer read at the end |
+| 7-8 | Production head traversal | Include head H, multiply the head by the chunk ID instead of the worker count |
+| 9-11 | Files, views and transfer | Allow a wrapped end, ignore live views, accept the wrong version |
+| 12-15 | KV, output and traffic | Retain the cut position, shift the output one element, use a 32-byte mask for 64-byte lines, miss the two-head saving |
+| 16 | Destination width | Omit the F32 check on dense rows or on expert rows, tested separately |
+
+These are explicit contracts. The lifetime checker consumes an abstract schedule with correctly named regions and completion events. It does not infer a happens-before relation from C++ source. A copy can stand for a logical transfer or derivation that has no separate physical copy on a shared backend. The examples collapse model-specific operations and individual sequences. The proofs assume valid tensor layouts, positive dimensions and representable allocation products. Rocq uses unbounded integers for the general results. The SMT sections state their own widths and bounds. Neither the solver checks nor the trace examples certify an arbitrary binary, floating-point implementation, OS placement, device driver or every model architecture.
+
+### Where CPU time and scratch went
+
+The machine was an AMD EPYC 7D12 with 32 physical cores, two NUMA nodes and native AVX2, GNU 16.2.1, Release, OpenMP, CPU only, flash attention on and polling at 100. A temporary build timed worker zero from immediately before fusion selection through the following barrier, stored elapsed microseconds by first node and flushed the records after the loop. Each record included the op, fused count, tensor shapes, strides, buffer use and view flags. The graph record included node count, worker count, wall time and `cplan.work_size`. The timings include synchronization and are approximate when a barrier is skipped. They rank operations within the original run. The separate timing trials below used libraries without tracing.
+
+The table groups single-query executions by the first attention K tensor's row dimension. This includes padding. The percentage is the median per-graph share of worker-zero time in groups starting with MUL_MAT or MUL_MAT_ID, including the output projection. The MoE column is included in that share. All times are medians in microseconds on the baseline. The last two columns are per-graph requested bytes measured before and after the planner change.
+
+| Model, workers, K rows | Graphs | Graph us | Products | MoE us | Attention us | Before B | After B |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5 1.5B Q4_K_M, 16, 256 | 18 | 23976 | 95.4% | 0 | 195.5 | 8399936 | 25600 |
+| Qwen2.5, 16, 1280 | 16 | 26225.5 | 88.4% | 0 | 2138 | 8399936 | 125440 |
+| Qwen4 35B-A3B Q4_K_M, 32, 256 | 18 | 55321 | 80.8% | 8746 | 122 | 16781696 | 100352 |
+| Qwen4, 32, 768 | 16 | 57430.5 | 78.1% | 8706 | 2005 | 16781696 | 100352 |
+| Gemma 4 12B QAT Q4_0, 32, 256 | 17 | 111810 | 91.2% | 0 | 564 | 17893376 | 198656 |
+
+**Matrix products dominate these runs.** Streaming one Q6_K output projection on Qwen4 involves 248320 rows of 2048 weights, or 417177600 bytes at 210 bytes per 256 weights. A single token offers little reuse across columns. Batching increases reuse but can increase latency. The trace alone cannot distinguish DRAM saturation from compute, scheduling or cache misses. Standalone greedy sampling also materializes one candidate per vocabulary entry. [PR 30659](https://github.com/ggml-org/llama.cpp/pull/30659) already addresses that separate cost. Upstream work on [GQA reuse](https://github.com/ggml-org/llama.cpp/pull/35128) and [multi-sequence and quantized split KV](https://github.com/ggml-org/llama.cpp/pull/35106) is separate from this branch.
+
+**Workspace.** The tiled matrix path normally requires at least eight input rows. It used to request a 512 KiB slot per worker even for one row. The planner now uses the dispatch threshold and respects the force flag. For routed products the upper bound is the number of ID entries, since one expert may receive every slot. The generic dispatch still checks the actual count. With 16 workers and F16 K/V of width 128, the row path needs 16*(128+2*128+16)*4 = 25600 bytes. With 12 query heads and split KV, adding 16*12*(2+128)*4 gives 125440. Queries at or above 64 rows retain room for the tiled path. Indexed KV rows on Qwen4 bypass split KV even at 768 rows. The Qwen2.5 128-token prompt still requested 9697856 bytes. A prior prompt can leave a larger allocation resident. These reductions apply to requests and decode-only plans, with no promise of equal RSS savings.
+
+**Partial records.** The two scalar fields and 128 F32 values occupy 520 bytes. Adjacent records can share a cache line even when their bytes are disjoint. A trial placing a worker's heads together with a full line gap separated writers onto different lines but made reads strided in the reducer. On the 3-head asymmetric case with 32 workers it cost 9.3% in paired median time. Writing directly to those records also lost 7.0% on that case. Neither layout shipped. The production loop passes the entire head range once to the existing chunk routine. It avoids per-head setup and leaves inactive chunks untouched because the reducer skips them. Chunk order, partial layout, FP operations per head and the publication barrier are unchanged.
+
+**BF16 output.** A single-vector dense AVX2 kernel and the compact expert path wrote F32 into destinations that could be BF16. For 256 contiguous elements this attempts to write 1024 bytes into 512 bytes. `Destination.typed_store` proves that every subrange of a valid row fits under the new dispatch. `float_into_bf16` proves the size mismatch for every positive length. The fast paths now require an F32 destination. The existing generic code converts the result to the requested type at writeback. This avoids an additional temporary buffer. The original build failed all six new cases plus two existing Q4_K expert cases, one with a skipped expert. All eight passed after the change.
+
+### Measuring split KV setup
+
+For H heads and C active chunks, `Storage.batch_setup` accounts for H*C setup calls before and C after. With 12 heads and 16 active chunks that is 192 calls down to 16. The amount of attention arithmetic stays the same. In the table, H/G/DK/DV/N are query heads, KV heads, key width, value width and stored rows. Times are ns per graph. The changes are medians of the five paired ratios. The adjacent time columns are separate medians.
+
+| H/G/DK/DV/N | 16 before | 16 after | Change | 32 before | 32 after | Change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 12/2/128/128/512 | 67544 | 64786 | -4.1% | 57802 | 55599 | -3.7% |
+| 12/2/128/128/1280 | 105084 | 103436 | -1.4% | 96186 | 93977 | -2.1% |
+| 12/2/128/128/4096 | 294778 | 292825 | -0.6% | 228879 | 227543 | -1.0% |
+| 16/2/256/256/768 | 131079 | 129608 | -1.2% | 143424 | 140718 | -0.9% |
+| 32/8/128/128/1024 | 217863 | 211395 | -1.9% | 191823 | 184664 | -3.1% |
+| 32/8/128/128/4096 | 500661 | 494057 | -1.3% | 318020 | 316076 | -0.6% |
+| 3/1/128/96/513 | 12362 | 12101 | -2.2% | 16896 | 16686 | -1.2% |
+| 4/2/64/64/512 | 12338 | 12131 | -1.7% | 16414 | 16164 | -1.8% |
+| 12/2/128/128/16384 | 704151 | 702221 | -0.5% | 422242 | 419492 | -0.7% |
+
+The temporary driver loaded the CPU libraries at `d448de1` and `6821c30` in the same process with `RTLD_LOCAL | RTLD_NOW | RTLD_DEEPBIND`. It called each library's `ggml_graph_compute` on the same tensors, scratch and worker pool, alternating the first library across 40 rounds per process. Each round warmed each library once and averaged `max(3, min(80, 400000/(H*N)))` evaluations per library. Each process contributed the 21st sorted sample of 40 for each library. Five processes ran at each thread count, with `OMP_PROC_BIND=true`, `GOMP_CPU_AFFINITY=0-15` and `numactl -C 0-15 -m 0` for 16 workers, or CPUs 0-31 and `-i 0,1` for 32 workers. Tiny differences can be noise.
+
+The graph contained one `ggml_flash_attn_ext` operation. Q was F32 [DK,1,H]. K and V were [D,G,N] permuted by (0,2,1,3), F16 except for the asymmetric F32 case. Q, K and V used consecutive samples from a 32-bit state starting at 1, updated with `s = 1664525*s + 1013904223` and mapped with `(int((s >> 8) & 4095) - 2048)/1024.f`. The F16 mask excluded rows with `i % 13 == 7` or `i >= N-41`. The scale was `1/sqrtf(DK)`, with no bias or soft cap. A separate comparison at 1, 7, 16 and 32 workers verified identical output bytes on all nine shapes against the final code and checked guard bytes on both sides of scratch.
+
+### Model throughput and validation
+
+The same two CPU libraries were measured with one Release `llama-bench` executable. The table shows median tokens/s for prompt processing (pp) and generation (tg). Each process used the default warmup. The first two comparisons ran in before, after, after, before order with three samples each. Fixed placement ran in reverse order with four samples each.
+
+| Workload | Samples per build | pp before | pp after | tg before | tg after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5, 16 workers | 6 | 294.8525 | 294.7780 | 39.2316 | 39.2168 |
+| Qwen4, adaptive binding | 6 | 119.3360 | 115.4275 | 15.0971 | 16.9382 |
+| Qwen4, fixed binding during proof checking | 8 | 100.1045 | 99.2236 | 16.0894 | 14.2285 |
+| Qwen4, fixed binding on quiet host | 8 | 118.7695 | 117.4570 | 16.9536 | 16.8949 |
+
+**No reliable end-to-end speedup emerged.** Qwen4 with adaptive binding had a slow baseline process. The first fixed trial overlapped a proof job. In the quiet repeat generation ranged from 16.9062 to 16.9877 before and 16.8304 to 16.9849 after. Prompt rates ranged from 115.844 to 119.286 before and 114.579 to 119.332 after. The isolated attention savings affected a small share of the measured graph.
+
+For reproduction set `lib` to each Release CPU library directory and `dense` and `moe` to the Qwen2.5 and Qwen4 GGUF paths. Use the same host and thread placement for each library.
+
+```bash
+args=(-ngl 0 -fa on --poll 100 -p 128 -n 48 -d 512 -o jsonl)
+LD_LIBRARY_PATH="$lib" numactl -C 0-15 -m 0 build/bin/llama-bench -m "$dense" -t 16 -C 0xffff --cpu-strict 1 "${args[@]}" -r 3
+GGML_CPU_NUMA_EXPERTS=1 LD_LIBRARY_PATH="$lib" numactl -i 0,1 build/bin/llama-bench -m "$moe" -t 32 --numa distribute -lm none "${args[@]}" -r 3
+GGML_CPU_MOE_AFFINITY=1 GGML_CPU_NUMA_EXPERTS=1 LD_LIBRARY_PATH="$lib" numactl -i 0,1 build/bin/llama-bench -m "$moe" -t 32 --numa distribute -lm none "${args[@]}" -r 4
+```
+
+The model check compared `d448de1` with `5d7a199` on all four GGUFs in the graph table. It tokenized the following text with special tokens enabled and a trailing space, then repeated the IDs to 512 positions.
+
+> Compare the memory cost of reading a file and using a mapped array. Describe the data flow from storage to a CPU cache.
+
+The CPU driver used a context of 792 positions, batch and microbatch 512, and the worker counts above. It called `llama_process` with only the final position selected, synchronized, checked the maximum position and finite logits, sampled greedily and decoded the token piece. After the prompt it saved the context with `llama_state_get_data`. After 24 single-token calls it restored with `llama_state_set_data` and repeated the first decode. Replay matched the first step. Across the two builds the sampled IDs and F32 values matched byte for byte, including the prompt and replay.
+
+Release passed 81/81 CTest tests and 6419/6419 CPU flash attention cases. The matrix filters below selected 121 routed and 41 dense cases. They passed in all three modes. The workspace test rejected the original oversized plan. These commands assume the default tiling environment initially.
+
+```bash
+OMP_NUM_THREADS=4 ctest --test-dir build -j 6 --output-on-failure
+OMP_NUM_THREADS=8 build/bin/test-backend-ops test -b CPU -o FLASH_ATTN_EXT
+for mode in default forced disabled; do
+    (
+        if [ "$mode" = forced ]; then export GGML_CPU_TILED_MM_FORCE=1; fi
+        if [ "$mode" = disabled ]; then export GGML_CPU_TILED_MM=0; fi
+        build/bin/test-barrier 4 2
+        build/bin/test-backend-ops test -b CPU -o MUL_MAT_ID -p 'type_dst=bf16|n_mats=13,|n_mats=8,n_used=(2|4|8),b=0,m=[0-9]+,n=1,'
+        build/bin/test-backend-ops test -b CPU -o MUL_MAT -p 'type_dst=bf16|m=(273|16401),|m=19,n=1,k=768,'
+    )
+done
+```
+
+With GCC AddressSanitizer and UndefinedBehaviorSanitizer, `test-barrier` and a separate driver covering the nine attention shapes passed at the tested sizes. A standalone driver used independent, exactly sized BF16 output buffers and zero inputs for all eight matrix cases at 1, 7 and 32 threads. All 24 checks passed with no suppressions. The instrumented backend suite hit an existing UBSan enum diagnostic in [upscale test registration](tests/test-backend-ops/other.cpp) before the selected tests started. With leak checking off and `enum:*/tests/test-backend-ops/other.cpp` suppressed, all eight targeted matrix cases and six new attention cases passed. No suppression is part of the build.
+
+### Sources for the data model
+
+- Williams, Waterman and Patterson, [Roofline](https://www2.eecs.berkeley.edu/Pubs/TechRpts/2008/Archive/EECS-2008-134.pdf#page=3), relates arithmetic intensity to bandwidth and compute limits. The logical byte counts here require hardware counters to establish actual DRAM traffic.
+- Rabe and Staats, [Self-attention Does Not Need O(n^2) Memory](https://arxiv.org/abs/2112.05682), and Dao et al., [FlashAttention](https://arxiv.org/abs/2205.14135), motivate the distinction between row state, tiled scratch and the persistent KV cache. The CPU timing results above are local measurements.
+- Shazeer, [Fast Transformer Decoding](https://arxiv.org/abs/1911.02150), motivates counting distinct KV data separately from the work of each query head.
+- Kwon et al., [PagedAttention](https://arxiv.org/abs/2309.06180), discusses KV allocation and sharing. The local model represents llama.cpp row ownership and rollback independently of a paging algorithm.
+- Linux kernel documentation on [false sharing](https://www.kernel.org/doc/html/latest/kernel-hacking/false-sharing.html) explains why independent writers to adjacent fields can compete for one line. The padded layout was tested and rejected above.
