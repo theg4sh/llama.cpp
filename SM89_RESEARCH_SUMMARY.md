@@ -12,16 +12,22 @@ Hardware: NVIDIA GeForce RTX 4070 Ti Super 16 GB GDDR6X (SM 8.9 Ada Lovelace, +1
 2. **Grouped-token fused-SwiGLU MoE (`group_moe_ids` + `grouped_moe<IQ2_S, true>` + `grouped_moe<IQ4_XS, false>`):**
    - Targets SM 8.9, `N=5` (MTP 4 verification), top-8 routing, 256 experts (measured **37.59%** duplicate expert visits on `Qwen3.6-35B-A3B`).
    - 100% CUDA Graph compatible (zero host sync, fixed grid, `ctx.pool()` scratch, handles negative skipped IDs and fused shared experts).
-   - SASS (`cuobjdump`, CUDA 13.5): `29 / 125 / 64` regs/thread, `0` local/stack spills, `0 / 15,805,440` FP32 differences across full validation matrix.
+   - Capping groups at 5 (`RUN_GROUP(1, 2, 3, 5)`) halves `grouped_moe<IQ2_S, true>` register pressure from `125 -> 64` regs/thread (`0` local/stack spills, doubling register-limited occupancy `16 -> 32 warps/SM`, `0 / 752,640` FP32 diffs, `+2.50 tok/s` strict ABBA on Qwen3.6).
 
-## Measured End-to-End Results (3 prompts: cpp, db, algo, 384 tok, greedy, seed 42)
+3. **Runtime Lossless Draft-Only Shortlist LM Head (`--spec-draft-lm-head-vocab`, `--spec-draft-lm-head-type`):**
+   - Builds a compact runtime MTP draft head (`q6_k` or parallel-quantized `q4_0`) from `model.output` at load time (~175-200 ms) with zero duplicate GGUF files, retaining 100% of special tokens and Cyrillic vocabulary plus highest-frequency ASCII/code/Latin tokens.
+   - Runs backend top-k directly on compact draft logits and remaps only candidate IDs via `ggml_get_rows` inside the CUDA Graph (zero full-vocab `-inf` scatter). Target verification stays 100% full 248,320 `Q6_K`.
 
-| Model | Configuration | Baseline (tok/s) | Patched (tok/s) | Peak | Greedy Parity | Graph Reallocs |
+## Measured End-to-End Results (384 tok, seed 42, ABBA)
+
+| Model | Configuration | Baseline (tok/s) | Patched (tok/s) | Peak | Parity | Graph Reallocs |
 |---|---|---:|---:|---:|---|---|
-| Qwen3.6-35B-A3B (`UD-IQ3_S`) | 100% VRAM, `f8_e4m3` KV, MTP 4, `-ub 2048` | 277.84 | **282.87** (+1.8%) | 317.4 | 6/6 exact | 0 / 0 |
-| Qwen3.6-35B-A3B (`UD-IQ3_S`) | + `--backend-sampling` (`top_k=1`) | 277.84 | **293.84** (+5.8%) | **331.3** | 3/3 exact | 0 / 0 |
-| Qwen4-35B-A3B (`UD-IQ4_XS`) | `blk.16..39` MoE cache, `q8_0` KV, MTP 2, `-ub 1024` | 164.11 | **179.85** (+9.6%) | 191.7 | 6/6 exact | 0 / 0 |
-| Qwen4-35B-A3B (`UD-IQ4_XS`) | + `--backend-sampling` (`top_k=1`) | 164.11 | **182.26** (+11.1%) | **197.0** | 3/3 exact | 0 / 0 |
+| Qwen3.6-35B-A3B (`UD-IQ3_S`, 3p) | 100% VRAM, `f8_e4m3` KV, MTP 4, `-ub 2048` | 277.84 | **282.87** (+1.8%) | 317.4 | 6/6 exact | 0 / 0 |
+| Qwen3.6-35B-A3B (`UD-IQ3_S`, 4p+RU) | + `--backend-sampling` + `grouped_moe` 64 regs | 293.82 | **296.32** (+0.9%) | 337.2 | 8/8 exact | 0 / 0 |
+| Qwen3.6-35B-A3B (`UD-IQ3_S`, 4p+RU) | + `--spec-draft-lm-head-vocab 98304 --spec-draft-lm-head-type q6_k` (greedy / chat) | 293.79 / 269.04 | **332.88 / 302.65** (+13.3% / +12.5%) | **384.9** | 8/8 exact | 0 / 0 |
+| Qwen3.6-35B-A3B (`UD-IQ3_S`, 4p+RU) | + `--spec-draft-lm-head-vocab 98304 --spec-draft-lm-head-type q4_0` (greedy / chat) | 293.79 / 269.04 | **336.09 / 310.79** (+14.4% / +15.5%) | **381.1** | 8/8 chat | 0 / 0 |
+| Qwen4-35B-A3B (`UD-IQ4_XS`, 32K, 3p) | `blk.16..39` MoE cache, `q8_0` KV, MTP 2, `-ub 1024` + `--backend-sampling` | 164.11 | **182.26** (+11.1%) | **197.0** | 3/3 exact | 0 / 0 |
+| Qwen4-35B-A3B (`UD-IQ4_XS`, 128K, 4p+RU) | `-c 131072` + `--spec-draft-lm-head-vocab 98304 --spec-draft-lm-head-type q4_0` (greedy / chat) | 164.96 / 155.95 | **174.31 / 165.24** (+5.7% / +6.0%) | **184.6** | 8/8 exact | 0 / 0 |
 
 ## Key Profiling Findings & Rejected Experiments (CUPTI 13.5)
 
