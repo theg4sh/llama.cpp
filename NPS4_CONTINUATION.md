@@ -1,0 +1,71 @@
+# Resume the EPYC 7D12 NPS4 test
+
+**Next session**. Continue on `mz32-devel` in `/home/devel/llama.cpp`. Record the physical topology, validate every expert page, repeat the measurements below and add the results to both research files. The owner confirmed NPS2 in firmware on the GIGABYTE MZ32-AR1-00 R50. The four-node layout has passed KVM tests. Physical NPS4 support and speed still require a boot on this CPU.
+
+## Before the maintenance reboot
+
+The administrator changes only **NUMA nodes per socket** from **NPS2** to **NPS4** in **Memory Addressing**. Keep memory interleaving Auto, L3 as NUMA disabled, the DIMM arrangement, kernel, command line and page settings unchanged. Save the original profile. If firmware omits NPS4 or reverts it, record what happened. Do not emulate extra nodes with `numa=fake`.
+
+## After boot
+
+Use a quiet host. Check that the CPU, kernel and boot arguments match the [NPS2 control](RESEARCH_HISTORY.md#two-and-four-node-expert-placement-2026-12-20). Verify that all four nodes have CPUs and usable RAM and are allowed for this process. If Linux still shows one or two nodes, stop the four-node test and record the topology. Do not label the run NPS4.
+
+```bash
+cd /home/devel/llama.cpp
+git status -sb
+git rev-parse HEAD
+uname -r
+cat /proc/cmdline
+cat /sys/devices/system/node/{online,has_cpu,has_memory}
+grep -E '^(Cpus|Mems)_allowed_list' /proc/self/status
+numactl --hardware
+lscpu -e=CPU,CORE,NODE,ONLINE
+cat /proc/sys/kernel/numa_balancing
+cat /sys/kernel/mm/transparent_hugepage/enabled
+```
+
+Run the following in a fresh Bash subshell. It checks the local Release build and the same Qwen4 Q4_K_M weights. It leaves the outputs in tmpfs for inspection until the next reboot. A restricted CPU set, blocked page queries or an unsupported node count should cause the placement check to fail. Check the log before benchmarking.
+
+```bash
+(
+    set -eu
+    for key in online has_cpu has_memory; do
+        test "$(cat "/sys/devices/system/node/$key")" = 0-3
+    done
+    test "$(stat -fc %T /tmp)" = tmpfs
+    out=$(mktemp -d /tmp/llama-nps4-XXXXXXXX)
+    printf 'Results in %s\n' "$out"
+    export TMPDIR="$out" TEMP="$out" TMP="$out" OMP_NUM_THREADS=32
+    unset LD_LIBRARY_PATH OMP_PROC_BIND OMP_PLACES GOMP_CPU_AFFINITY
+    unset GGML_CPU_MOE_AFFINITY GGML_CPU_REPACK_PAGES GGML_CPU_DISABLE_BARRIER_SKIP
+    cmake --build build --parallel 16 --target llama-bench test-tiled-mulmat
+    ldd build/bin/llama-bench | grep 'libggml-cpu'
+    build/bin/test-tiled-mulmat --numa > "$out/pages.log" 2>&1
+    grep -F 'across 4 NUMA nodes' "$out/pages.log"
+    test "$(grep -c '^NUMA .*threads=' "$out/pages.log")" = 80
+    GGML_CPU_NUMA_EXPERTS=1 ./run-fastest.sh --dry-run qwen4 | grep -F -- '--numa distribute'
+    repo="$HOME/.cache/huggingface/hub/models--OpenUncensored--Qwen4-35B-A3B-Uncensored-GGUF"
+    model="$repo/snapshots/81a0b3d826fcfb27cdc3a04ee91df94218a451d7/Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf"
+    test -s "$model"
+    i=0
+    for split in 0 1 1 0; do
+        GGML_CPU_NUMA_EXPERTS=$split numactl --interleave=all build/bin/llama-bench -m "$model" -ngl 0 -lm none -t 32 --numa distribute --poll 100 -fa on -p 512 -n 64 -r 3 -o jsonl > "$out/$i-$split.jsonl" 2> "$out/$i-$split.log"
+        i=$((i+1))
+    done
+    python3 - "$out" <<'PY'
+import json, pathlib, statistics, sys
+files = sorted(pathlib.Path(sys.argv[1]).glob("*.jsonl"))
+runs = [[json.loads(line) for line in path.read_text().splitlines()] for path in files]
+assert len(runs) == 4 and all(len(run) == 2 for run in runs)
+for i, label in enumerate(("pp512", "tg64")):
+    a, b, c, d = (run[i]["avg_ts"] for run in runs)
+    print(label, "process means", a, b, c, d)
+    print("control", statistics.mean([a,d]), "split", statistics.mean([b,c]))
+    print("paired change percent", 100*(b/a-1), 100*(c/d-1))
+PY
+)
+```
+
+Compare prompt and generation separately against the NPS2 control. Report the two paired differences and the raw samples. If the signs disagree, repeat before choosing a setting. For the long-context comparison, add `-d 4096` or `-d 12288` to a separate split run. Never compare an empty-cache prompt directly to a long-context generation rate.
+
+For an interactive check, use `GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=all ./run-fastest.sh qwen4 cli --load-mode none --poll 100 -fa on --spec-type none -st -p "The capital of France is"`. No service restart is needed. Leave any firmware rollback to the administrator.

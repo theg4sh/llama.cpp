@@ -12,8 +12,8 @@ extern "C" {
 #define GGML_REPACK_Q4_0_GROUPED
 #if defined(__gnu_linux__) && defined(__x86_64__)
 #define GGML_REPACK_NUMA_EXPERTS
-bool ggml_cpu_numa_experts(void);
-bool ggml_cpu_numa_probe(void);
+int  ggml_cpu_expert_nodes(void);
+bool ggml_cpu_numa_probe(int nodes);
 #endif
 bool ggml_cpu_can_pair_projections(const struct ggml_tensor * a, const struct ggml_tensor * b);
 void ggml_cpu_compute_paired_projections(const struct ggml_compute_params * params, struct ggml_tensor * a, struct ggml_tensor * b);
