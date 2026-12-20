@@ -1,22 +1,21 @@
 # CPU inference results for mz32-devel
 
-**The main research, implementation and validation tasks are complete.** The branch includes CPU optimizations, NUMA placement, speculative decoding improvements, quantization experiments and mathematical proofs. Some hardware-dependent experiments and deployment work remain open.
+**For Qwen4 on the current NPS4 boot, use interleaved memory, split expert rows and try 16 generation workers with 32 batch workers.** The [generation sweep](RESEARCH_HISTORY.md#split-generation-by-worker-count) measured 18.18 t/s with 16 workers and 17.13 t/s with 32. The [IRQ test](RESEARCH_HISTORY.md#device-irq-affinity-on-the-same-boot) gave no consistent reason to restrict interrupts. See the [launch command](#11-qwen4-performance-and-recommended-launch) and [remaining work](#12-remaining-work).
 
-This report covers the branch through `957ece8` on 2026-12-20. Most tests used an AMD EPYC 7D12 with 32 physical cores, 64 hardware threads, 251 GiB of usable RAM and the native AVX2 CPU backend. Rates are tokens per second (t/s). Each comparison has its own baseline. Adding the percentages would double-count changes.
+The full-model tests used the branch through `7dbf7cd` on 2026-12-20. Most tests used an AMD EPYC 7D12 with 32 physical cores, 64 hardware threads, 251 GiB of usable RAM and the native AVX2 CPU backend. Rates are tokens per second (t/s). Each comparison has its own baseline. Adding the percentages would double-count changes.
 
 ## 1. Overall branch status
 
 | Item | Status at the measured revision |
 |---|---|
 | Branch | `mz32-devel` |
-| Latest tested commit | `957ece8` |
-| Commits since rebased `upstream/master` at `f8de657` | 180 |
-| Changed files since upstream | 155 |
-| Release build | Completed, build 486 |
+| Full-model benchmark revision | `7dbf7cd` |
+| Historical commits since rebased `upstream/master` at `f8de657` | 181 |
+| Historical changed files since upstream | 156 |
+| Release build | Completed, build 487 |
 | Local model validation | Completed |
 | NPS4 implementation | Completed |
-| Homelab branch | Four commits were pending at the initial review. The subsequent remote check confirmed all four through `957ece8`. |
-| Installed `/opt/llama-dev` | Previous build 482 at `81ac5f9` |
+| Installed `/opt/llama-dev` | Build 487 at `7dbf7cd` |
 
 ## 2. CPU computation improvements
 
@@ -51,8 +50,11 @@ The [Q4_K pipeline repeat](RESEARCH_HISTORY.md#qwen4-launch-repeat-and-private-a
 | Automatic physical-core binding | +4.0% generation |
 | Two-node expert placement | +17.2% generation with matched worker order |
 | Adaptive binding under contention | 9.08 to 16.59 t/s |
-| NPS4 split versus ordinary distribution | +28.9% prompt, +9.2% generation |
-| NPS4 split versus strict pinning | +8.4% generation, -3.3% prompt |
+| NPS4 split versus ordinary distribution, earlier boot | +28.9% prompt, +9.2% generation |
+| NPS4 split versus strict pinning, earlier boot | +8.4% generation, -3.3% prompt |
+| NPS4 split versus ordinary distribution, default kernel settings | +1.17% prompt, +7.06% generation |
+| NPS4 split versus strict pinning, default kernel settings | -3.17% prompt, +8.72% generation |
+| Interleaving versus Linux default allocation, 32 unbound workers | +3.50% prompt, +44.79% generation |
 | Requested 2 MiB transparent huge pages versus forced 4 KiB | 96.49% fewer minor faults during loading |
 | Loading time with larger repack pages | 18.63 to 9.91 seconds |
 | Qwen4 requested decode workspace | 16,781,696 to 100,352 bytes |
@@ -82,7 +84,9 @@ The [placement and memory changes](RESEARCH_SUMMARY.md#expert-placement-memory-a
 | 2 | 16-23 | 126 GiB |
 | 3 | 24-31 | 0 GiB |
 
-With the split enabled, the backend uses all 32 physical cores. Workers on CPU nodes 0 and 1 use expert rows bound to RAM on node 1. Workers on CPU nodes 2 and 3 use rows on node 2. The workers on CPU-only nodes still access remote RAM. Firmware determines channel interleaving within each memory node.
+With the split enabled at 32 workers, the backend uses all 32 physical cores. Workers on CPU nodes 0 and 1 use expert rows bound to RAM on node 1. Workers on CPU nodes 2 and 3 use rows on node 2. The workers on CPU-only nodes still access remote RAM. Firmware determines channel interleaving within each memory node.
+
+The [DIMM inventory](RESEARCH_HISTORY.md#installed-memory-and-interrupt-routing) confirmed 32 GiB modules in C0/C1, D0/D1, G0/G1 and H0/H1 at 2933 MT/s. Four channels carry data. Whether this OEM CPU supports the other four remains unconfirmed. Removing CPU isolation left the same two memory nodes.
 
 The [page-size tests](RESEARCH_HISTORY.md#1-gib-pages-on-physical-memory) found that 1 GiB HugeTLB pages reduced generation by 12.9% versus transparent huge pages. Keep `GGML_CPU_REPACK_PAGES=auto` on this host.
 
@@ -101,6 +105,7 @@ The [page-size tests](RESEARCH_HISTORY.md#1-gib-pages-on-physical-memory) found 
 - Incomplete prefetch requests retry the remaining ranges.
 - Workers avoid unnecessary wakeups.
 - Scheduler and tickless CPU tests compared stock and LTS kernels. Suppressing scheduler ticks improved generation by 0.58% in a same-boot test with 28 workers.
+- Restricting 65 device IRQ masks to CPUs `0-3,32-35` changed prompt and generation by +0.09% and +0.23%. Only the USB controller interrupted among those devices. All 130 original requested and effective CPU lists matched after restoration.
 
 ## 5. Tokenization, sampling and speculative generation
 
@@ -201,7 +206,7 @@ Output quality and reliability vary across workloads. Full context remains the d
 
 ## 11. Qwen4 performance and recommended launch
 
-The Qwen4 35B-A3B Q4_K_M measurements used 32 workers with `llama-bench`, a 512-token prompt test and a 64-token generation test without speculation. The strict-pinning row comes from a second paired comparison. The NPS2 and NPS4 boots used different kernel patch releases.
+The earlier Qwen4 35B-A3B Q4_K_M measurements used 32 workers with `llama-bench`, a 512-token prompt test and a 64-token generation test without speculation. The strict-pinning row comes from a second paired comparison. The NPS2 and NPS4 boots used different kernel patch releases.
 
 | Configuration | Prompt t/s | Generation t/s |
 |---|---:|---:|
@@ -215,19 +220,24 @@ The Qwen4 35B-A3B Q4_K_M measurements used 32 workers with `llama-bench`, a 512-
 
 The observed prompt rate near 99 t/s is consistent with the measurement at 12,288 existing tokens. In the [separate strict-pinning comparison](RESEARCH_HISTORY.md#strict-pinning-on-the-32-physical-cores), the split measured 123.92 prompt and 17.25 generation t/s. Strict pinning favored prompt processing, while split placement favored generation.
 
-For generation on dedicated cores with the current NPS4 layout, use the following command. The launcher retains n-gram speculation.
+### After removing the kernel overrides
+
+The [worker sweep](RESEARCH_HISTORY.md#worker-sweep-without-boot-time-cpu-isolation) used the same Qwen4 model and build on Linux 7.3.9. The 32-worker split reached 122.99 prompt and 17.15 generation t/s. Unsplit strict pinning reached 127.02 and 15.78. For the unbound control, [interleaving](RESEARCH_HISTORY.md#interleaving-versus-default-memory-placement) raised generation from 10.38 to 15.03 t/s. Both default-allocation snapshots showed all sampled large anonymous mappings on node 2.
+
+In the generation-only sweep, 16 workers led both test orders. The following command keeps 32 workers for prompts and n-gram speculation enabled. It sets `--numa distribute` explicitly because custom thread counts suppress automatic NUMA selection. Use maximum polling on dedicated cores.
 
 ```bash
 GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=all \
-  ./run-fastest.sh qwen4 --load-mode none --poll 100 -fa on
+  ./run-fastest.sh qwen4 --load-mode none --poll 100 -fa on --numa distribute -t 16 -tb 32
 ```
 
 ## 12. Remaining work
 
 | Task | Status |
 |---|---|
-| Push the four NPS4 commits to homelab | Completed since the initial review, verified through `957ece8` |
-| Update `/opt/llama-dev` with the tested build | Pending |
+| Check the installed build and default kernel arguments | Verified after reboot |
+| Worker, allocation and IRQ controls on NPS4 | Completed and device IRQ routing restored |
+| OEM support for eight memory channels | Needs confirmation before any DIMM move |
 | Physical four-memory-node benchmark | Requires RAM in all four quadrants |
 | Matched NPS2 versus NPS4 comparison | Requires another boot with the same kernel |
 | Exact attribution of stock versus LTS kernel differences | Partially resolved |

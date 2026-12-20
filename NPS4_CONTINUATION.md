@@ -4,6 +4,18 @@ The [physical NPS4 boot](RESEARCH_HISTORY.md#physical-nps4-boot-with-two-populat
 
 To repeat the test, use `mz32-devel` in `/home/devel/llama.cpp`. Record CPU and memory nodes separately in both research files. Use the [NPS4 boot with default scheduling](RESEARCH_HISTORY.md#nps4-with-default-kernel-scheduling-2026-12-20) as the reference for a new NPS2 boot. Keep Linux `7.3.9-arch1-1` and the same boot arguments without the experimental overrides. The original NPS2 and NPS4 boots used different kernel patch releases.
 
+## Unrestricted NPS4 reference
+
+The [same-boot controls](RESEARCH_HISTORY.md#worker-sweep-without-boot-time-cpu-isolation) on Linux 7.3.9 used 32 workers with memory interleaved over nodes 1 and 2. Compare the next NPS2 boot with these Qwen4 pp512 and tg64 means. Keep the 32-worker comparison separate from the [generation-only tuning sweep](RESEARCH_HISTORY.md#split-generation-by-worker-count), which favored 16 workers.
+
+| Placement | Prompt t/s | Generation t/s |
+|---|---:|---:|
+| Ordinary distribution | 121.575 | 16.020 |
+| Strict pinning, CPUs 0-31 | 127.022 | 15.776 |
+| Split across 1 and 2 | 122.993 | 17.151 |
+
+Use the boot's default IRQ routing. The [IRQ-only comparison](RESEARCH_HISTORY.md#device-irq-affinity-on-the-same-boot) found little difference under light device traffic, and all original masks were restored.
+
 ## Physical NPS2 reference
 
 Each empty-context value is the mean of two independent processes with three samples each. The [full controls](RESEARCH_HISTORY.md#nps2-control-for-the-next-boot) include the paired results and the long-context repeats.
@@ -78,6 +90,8 @@ Run the following in a fresh Bash subshell. It checks the local Release build an
     if grep -E 'CPU_REPACK: (failed to bind|existing pages|.*affinity failed)' "$out/preflight.log"; then exit 1; fi
     i=0
     for split in 0 1 1 0; do
+        unset GGML_CPU_MOE_AFFINITY
+        if ((split == 0)); then export GGML_CPU_MOE_AFFINITY=0; fi
         GGML_CPU_NUMA_EXPERTS=$split numactl --interleave=all build/bin/llama-bench -m "$model" -ngl 0 -lm none -t 32 --numa distribute --poll 100 -fa on -p 512 -n 64 -r 3 -o jsonl > "$out/$i-$split.jsonl" 2> "$out/$i-$split.log"
         i=$((i+1))
     done
@@ -98,7 +112,7 @@ PY
 )
 ```
 
-Compare prompt and generation separately against the NPS2 control. Report the two paired differences and the raw samples. If the signs disagree, repeat before choosing a setting. For the long-context comparison, add `-d 4096` or `-d 12288` to a separate split run. Never compare an empty-cache prompt directly to a long-context generation rate.
+Compare prompt and generation separately against the other boot with matching kernel settings. Report the two paired differences and the raw samples. If the signs disagree, repeat before choosing a setting. For the long-context comparison, add `-d 4096` or `-d 12288` to a separate split run. Never compare an empty-cache prompt directly to a long-context generation rate.
 
 To compare against strict pinning on this host, repeat the four launches in a fresh directory on tmpfs. For each run with `split=0`, replace `--numa distribute` with `--cpu-mask 0xffffffff --cpu-strict 1`. Keep the split runs unchanged. This mask selects CPUs 0-31, one per physical core on this boot. The two configurations differ in worker order as well as memory placement. See the [pinning comparison](RESEARCH_HISTORY.md#strict-pinning-on-the-32-physical-cores).
 

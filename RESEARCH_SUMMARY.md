@@ -2,7 +2,7 @@
 
 The original study covered the 160 commits and 147 changed files from `origin/HEAD` (`origin/master` at `06e5baa`) through `b054161`, with author dates from December 14 to 20, 2026. The [AVX2 follow-up](RESEARCH_HISTORY.md#production-avx2-kernels-2026-12-20) includes the production results and test limits. The [pipeline follow-up](RESEARCH_HISTORY.md#ssse3-bounds-and-default-avx2-pipeline-2026-12-20) covers the default AVX2 schedule, SSSE3 fix and generation measurements. The [research log](RESEARCH_HISTORY.md) contains the detailed runs and reproduction commands. [Administrator settings](USER_ACTIONS.md) and [local presets](run-fastest.sh) describe the tested host.
 
-**For ordinary Qwen4 generation on this host, expert placement and adaptive CPU binding made the biggest difference.** Splitting experts raised throughput by 17.2% with worker order held constant. On an already split model, adaptive binding recovered most of the throughput lost to a competing process. The syscall work cut kernel entries by 96.67% with little change in generation speed.
+**On the current NPS4 boot, Qwen4 generation peaked at 18.18 t/s with 16 split workers in the tested range.** The [latest tests](#nps4-with-default-kernel-settings) favor interleaving memory across the two populated nodes and leaving IRQ routing alone. Earlier measurements found a 17.2% gain from splitting experts with worker order held constant. On an already split model, adaptive binding recovered most of the throughput lost to a competing process. The syscall work cut kernel entries by 96.67% with little change in generation speed.
 
 Most measurements used one AMD EPYC 7D12, 32 physical cores, 64 hardware threads, 251 GiB RAM and the native AVX2 CPU backend. Rates are tokens per second (t/s) unless stated otherwise. Each comparison has its own baseline. The [early comparison with `06e5baa`](RESEARCH_HISTORY.md#checkpoint-5-real-35b-moe-validation-qwen4-35b-a3b-uncensored-q4_k_m-2026-12-14t223336z) tested only the first vocabulary and matrix-vector changes. Qwen4 decode at 32 threads was effectively unchanged (16.87 vs 16.80 t/s). There is no matched base-to-tip run. Adding the percentages would double-count changes.
 
@@ -60,10 +60,26 @@ The [two paired comparisons](RESEARCH_HISTORY.md#measured-placement-on-memory-no
 
 In a [second comparison](RESEARCH_HISTORY.md#strict-pinning-on-the-32-physical-cores) against strict pinning on the same 32 physical cores, the split raised generation from 15.91 to 17.25 t/s (+8.4%) and reduced prompt speed from 128.18 to 123.92 t/s (-3.3%). These are Qwen4 `llama-bench` results without speculation. Both server commands below keep the launcher's n-gram preset. Use `--poll 100` on dedicated cores.
 
-For generation, split expert rows between the two populated nodes.
+### NPS4 with default kernel settings
+
+The [next boot](RESEARCH_HISTORY.md#nps4-with-default-kernel-scheduling-2026-12-20) removed the five kernel overrides. Memory remained on nodes 1 and 2. The board inventory showed two 32 GiB DIMMs on each of C, D, G and H at 2933 MT/s. Their theoretical peak is 93.856 GB/s. Physical bandwidth and support for the four unpopulated channels remain unverified.
+
+| Same-boot Qwen4 control | Prompt t/s | Generation t/s |
+|---|---:|---:|
+| 32 unbound workers, default allocation | 119.40 | 10.38 |
+| 32 unbound workers, interleaved | 123.58 | 15.03 |
+| 32 distributed workers, interleaved | 121.58 | 16.02 |
+| 32 pinned workers, interleaved | 127.02 | 15.78 |
+| 32 split workers, interleaved | 122.99 | 17.15 |
+
+The [allocation repeat](RESEARCH_HISTORY.md#interleaving-versus-default-memory-placement) found all sampled large anonymous mappings on node 2 with the default policy. Interleaving increased generation by 44.79%. In the separate [worker sweep](RESEARCH_HISTORY.md#worker-sweep-without-boot-time-cpu-isolation), splitting improved generation by 7.06% over distributed placement with interleaving on both sides. Using 64 workers reduced generation across all three tested placement policies.
+
+The [IRQ comparison](RESEARCH_HISTORY.md#device-irq-affinity-on-the-same-boot) restricted 65 device IRQ masks to CPUs `0-3,32-35`. Only the USB controller was active among those devices. The two generation comparisons differed in sign (+0.49% and -0.02%). Leave the default masks in place.
+
+For generation, the [ascending and descending sweeps](RESEARCH_HISTORY.md#split-generation-by-worker-count) both favored 16 workers over 32. The means were 18.18 and 17.13 t/s (+6.14%). Keep 32 workers for prompts. The launcher smoke test confirmed both thread counts, the split and n-gram speculation. Its defaults remain unchanged.
 
 ```bash
-GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=all ./run-fastest.sh qwen4 --load-mode none --poll 100 -fa on
+GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=all ./run-fastest.sh qwen4 --load-mode none --poll 100 -fa on --numa distribute -t 16 -tb 32
 ```
 
 For prompt-heavy workloads on this host, pin one thread to each physical core.

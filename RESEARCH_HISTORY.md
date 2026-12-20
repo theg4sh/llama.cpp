@@ -2516,3 +2516,33 @@ The first unrestricted 32-worker run was much slower than the interleaved schedu
 Interleaving raised the two-process means from **119.399 to 123.576 prompt t/s (+3.50%)** and **10.380 to 15.030 generation t/s (+44.79%)**. Both pairs improved generation (+45.00% and +44.58%). This is a separate control from the split comparison, which already used interleaving on both sides.
 
 A single read of `/proc/PID/numa_maps` about 16 seconds into each process counted large anonymous mappings with at least 256 anonymous pages and no file backing. The two default-policy snapshots had 4,355,470 and 4,342,462 pages, all on node 2. Interleaving put 50.10% and 50.07% of the sampled pages on node 1 and the rest on node 2. These are partial snapshots during startup. The processes had reached different points in loading, and the counts include allocations other than weights. They show a placement difference on this boot. They cannot measure DRAM traffic or predict how Linux will place another launch.
+
+### Split generation by worker count
+
+A follow-up ran the split on the same weights in ascending and descending order. Each process loaded the model once. Each worker count had a generation-only test with three samples. The second process used `-t 32,28,24,20,16,12,8`. The table takes the mean of the two process rates.
+
+```bash
+OMP_NUM_THREADS=32 GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=all \
+    build/bin/llama-bench -m "$model" -ngl 0 -lm none -t 8,12,16,20,24,28,32 \
+    --numa distribute --poll 100 -fa on -p 0 -n 64 -r 3 -o jsonl
+```
+
+| Workers | Ascending samples | Descending samples | Mean t/s |
+|---:|---|---|---:|
+| 8 | 17.7645, 17.7072, 17.753 | 17.6878, 17.6884, 17.708 | 17.718 |
+| 12 | 16.955, 16.9099, 16.8947 | 16.8242, 16.8205, 16.8168 | 16.870 |
+| 16 | 18.1101, 18.0558, 18.0837 | 18.2788, 18.2735, 18.2764 | 18.180 |
+| 20 | 15.8615, 15.8465, 15.8324 | 15.7472, 15.7453, 15.7437 | 15.796 |
+| 24 | 16.0691, 15.9945, 16.0043 | 15.9387, 15.9157, 15.9197 | 15.974 |
+| 28 | 15.8363, 15.7754, 15.7309 | 15.7695, 15.7532, 15.7375 | 15.767 |
+| 32 | 17.1203, 17.068, 17.0827 | 17.1826, 17.1612, 17.1546 | 17.128 |
+
+**16 workers led both orders**, averaging 18.180 t/s, 6.14% above 32 workers. Eight workers averaged 17.718 t/s. These are empty-context generation results for one request. The earlier prompt sweep favored 32 workers. For a combined launch, keep 32 batch workers and try 16 generation workers. Passing custom thread counts suppresses the launcher's automatic NUMA flag, so supply `--numa distribute` explicitly.
+
+```bash
+GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=all \
+    ./run-fastest.sh qwen4 cli --load-mode none --poll 100 -fa on --numa distribute -t 16 -tb 32 \
+    --reasoning off --temp 0 -n 16 -st --verbose -p "What is the capital of France? Give only the city name."
+```
+
+The smoke test reported 16 generation workers, 32 batch workers and a split across nodes 1-2. It answered `Paris`. The log confirmed `ngram-map-k` was active with no drafts on this short input. The two-token response is a functional check only. The rates above come from `llama-bench` without speculation.
