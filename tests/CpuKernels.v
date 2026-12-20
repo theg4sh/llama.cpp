@@ -551,3 +551,206 @@ Theorem field_bounds i : 0 <= i ->
   (i < 128 -> 8*i + 8 <= 1024).
 Proof. lia. Qed.
 End PackedWords.
+
+Module BlockPipeline.
+Local Open Scope nat_scope.
+
+Section Order.
+Context {Block Acc : Type}.
+Variable prepare : nat -> Block.
+Variable consume : Acc -> Block -> Acc.
+Variable n d : nat.
+
+Definition slot k := k mod (S d).
+Definition ring := nat -> option Block.
+Definition fill : ring := fun k =>
+  if k <? Nat.min n d then Some (prepare k) else None.
+
+(* Reserve a future slot before reading the current one. *)
+Definition issue (r : ring) k : ring :=
+  if k <? n then fun j => if j =? slot k then Some (prepare k) else r j
+  else r.
+
+Fixpoint pipeline i len (r : ring) acc :=
+  match len with
+  | 0 => Some acc
+  | S m =>
+      let next := issue r (i+d) in
+      match next (slot i) with
+      | None => None
+      | Some block => pipeline (S i) m next (consume acc block)
+      end
+  end.
+
+Fixpoint serial i len acc :=
+  match len with
+  | 0 => acc
+  | S m => serial (S i) m (consume acc (prepare i))
+  end.
+
+Lemma distinct_slots a b : a < b <= a+d -> slot a <> slot b.
+Proof.
+  unfold slot. intros H E.
+  pose proof (Nat.div_mod a (S d) ltac:(lia)).
+  pose proof (Nat.div_mod b (S d) ltac:(lia)).
+  destruct (Nat.lt_ge_cases (a / S d) (b / S d)); nia.
+Qed.
+
+(* With one fewer slot the first issue can overwrite block zero. *)
+Lemma too_few : 0 < d -> d < n -> d mod d = 0 mod d.
+Proof. intros. rewrite Nat.Div0.mod_same, Nat.Div0.mod_0_l; lia. Qed.
+
+Definition ready i (r : ring) :=
+  forall k, i <= k < i+d -> k < n -> r (slot k) = Some (prepare k).
+
+Lemma filled : ready 0 fill.
+Proof.
+  intros k H Hk. unfold fill, slot. rewrite Nat.mod_small by lia.
+  rewrite (proj2 (Nat.ltb_lt k (Nat.min n d)) ltac:(lia)). reflexivity.
+Qed.
+
+Lemma issued i r k : ready i r -> i <= k <= i+d -> k < n ->
+  issue r (i+d) (slot k) = Some (prepare k).
+Proof.
+  intros Hr H Hk. unfold issue.
+  destruct (i+d <? n) eqn:E.
+  - destruct (Nat.eq_dec k (i+d)) as [-> | Hne].
+    + rewrite Nat.eqb_refl. reflexivity.
+    + rewrite (proj2 (Nat.eqb_neq _ _) (distinct_slots k (i+d) ltac:(lia))).
+      apply Hr; lia.
+  - apply Nat.ltb_ge in E. apply Hr; lia.
+Qed.
+
+Lemma ordered len i r acc : i+len = n -> ready i r ->
+  pipeline i len r acc = Some (serial i len acc).
+Proof.
+  revert i r acc. induction len as [|m IH]; intros i r acc H Hr.
+  - reflexivity.
+  - cbn [pipeline serial]. rewrite (issued i r i Hr ltac:(lia) ltac:(lia)).
+    apply IH; [lia | ]. intros k Hk Hn. apply issued; [assumption | lia | lia].
+Qed.
+
+Theorem same_result acc : pipeline 0 n fill acc = Some (serial 0 n acc).
+Proof. apply ordered; [lia | apply filled]. Qed.
+
+Theorem exactly_once k : k < n ->
+  (k < Nat.min n d /\ ~ exists i, i < n /\ i+d = k) \/
+  (Nat.min n d <= k /\ exists! i, i < n /\ i+d = k).
+Proof.
+  intros. destruct (Nat.lt_ge_cases k d).
+  - left. split; [lia | intros [i Hbad]; lia].
+  - right. split; [lia | ]. exists (k-d). unfold unique. split; [lia | intros; lia].
+Qed.
+End Order.
+
+(* A launch at k*ii must finish before use. The next launch in that slot
+   must wait for consumption to finish. Times use the same integer unit. *)
+Local Open Scope Z_scope.
+Definition legal (latency gap cost d ii : Z) :=
+  forall k : Z, 0 <= k ->
+    k*ii + gap <= (k+1)*ii /\
+    k*ii + latency <= (k+d)*ii /\
+    (k+d)*ii + cost <= (k+d+1)*ii.
+
+Theorem legal_iff latency gap cost d ii :
+  legal latency gap cost d ii <->
+  gap <= ii /\ cost <= ii /\ latency <= d*ii.
+Proof.
+  unfold legal. split.
+  - intros H. specialize (H 0 ltac:(lia)). nia.
+  - intros H k Hk. nia.
+Qed.
+
+Definition ceiling (x y : Z) := (x+y-1)/y.
+
+Lemma ceiling_bound x y k : 0 < y -> (ceiling x y <= k <-> x <= y*k).
+Proof.
+  intros Hy. unfold ceiling.
+  pose proof (Z.div_mod (x+y-1) y ltac:(lia)).
+  pose proof (Z.mod_pos_bound (x+y-1) y Hy). split; intros; nia.
+Qed.
+
+(* Find the shortest interval for a given number of live blocks. *)
+Theorem interval_bound latency gap cost d ii : 0 < d ->
+  (legal latency gap cost d ii <->
+   Z.max (Z.max gap cost) (ceiling latency d) <= ii).
+Proof. intros. rewrite legal_iff, !Z.max_lub_iff, ceiling_bound by lia. tauto. Qed.
+
+(* At the resource limit, further lookahead cannot shorten the interval. *)
+Theorem least_distance latency gap cost d :
+  let ii := Z.max gap cost in
+  0 < ii -> (legal latency gap cost d ii <-> ceiling latency ii <= d).
+Proof.
+  intros ii H. rewrite legal_iff, ceiling_bound by lia.
+  unfold ii. rewrite (Z.mul_comm d). lia.
+Qed.
+
+(* Independent resources can start using a result as soon as it is ready.
+   A slot is occupied from launch until the last read by the consumer. *)
+Definition feasible (latency gap cost slots ii phase : Z) :=
+  gap <= ii /\ cost <= ii /\ latency <= phase /\ phase+cost <= slots*ii.
+
+Theorem whole_intervals latency gap cost d ii :
+  legal latency gap cost d ii <-> feasible latency gap cost (d+1) ii (d*ii).
+Proof. rewrite legal_iff. unfold feasible. nia. Qed.
+
+Definition elapsed (n cost ii phase : Z) :=
+  if n <=? 0 then 0 else phase + (n-1)*ii + cost.
+
+Theorem optimal_schedule n latency gap cost slots :
+  0 < slots ->
+  let best := Z.max (Z.max gap cost) (ceiling (latency+cost) slots) in
+  feasible latency gap cost slots best latency /\
+  forall ii phase, feasible latency gap cost slots ii phase ->
+    elapsed n cost best latency <= elapsed n cost ii phase.
+Proof.
+  intros Hs best.
+  assert (Hb : forall i, best <= i <->
+    (gap <= i /\ cost <= i) /\ latency+cost <= slots*i).
+  { intros. unfold best. rewrite !Z.max_lub_iff, ceiling_bound by lia. tauto. }
+  split.
+  - specialize (Hb best). unfold feasible. lia.
+  - intros ii phase H. unfold feasible in H. specialize (Hb ii).
+    unfold elapsed. destruct (n <=? 0) eqn:E; [lia | ].
+    apply Z.leb_gt in E. nia.
+Qed.
+
+Theorem double_buffer n latency cost :
+  0 < n -> 0 < latency -> 0 < cost ->
+  let ii := Z.max latency cost in
+  feasible latency latency cost 2 ii latency /\
+  n*(latency+cost) - elapsed n cost ii latency = (n-1)*Z.min latency cost.
+Proof.
+  intros Hn Hl Hc ii. unfold feasible, elapsed, ii.
+  rewrite (proj2 (Z.leb_gt n 0) Hn).
+  destruct (Z.le_ge_cases latency cost).
+  - rewrite Z.max_r, Z.min_l by lia. split; [lia | ring].
+  - rewrite Z.max_l, Z.min_r by lia. split; [lia | ring].
+Qed.
+
+Theorem guarded_block base n i d stride limit :
+  0 <= base -> 0 <= i < n -> 0 <= d < n-i ->
+  0 < stride -> base+n*stride <= limit ->
+  base <= base+(i+d)*stride /\
+  base+(i+d)*stride + stride <= base+n*stride <= limit.
+Proof. intros. nia. Qed.
+
+(* One address for each intersecting cache line, even at unaligned ends. *)
+Definition first_byte (base x : Z) := Z.max base (x/64*64).
+
+Theorem canonical_line base x y limit :
+  0 <= base <= x -> x < limit -> base <= y < limit ->
+  base <= first_byte base x <= x /\ first_byte base x < limit /\
+  first_byte base x / 64 = x / 64 /\
+  (first_byte base x = first_byte base y <-> x / 64 = y / 64).
+Proof.
+  intros. unfold first_byte.
+  pose proof (Z.div_mod x 64 ltac:(lia)).
+  pose proof (Z.mod_pos_bound x 64 ltac:(lia)).
+  pose proof (Z.div_mod y 64 ltac:(lia)).
+  pose proof (Z.mod_pos_bound y 64 ltac:(lia)).
+  pose proof (Z.div_mod (Z.max base (x/64*64)) 64 ltac:(lia)).
+  pose proof (Z.mod_pos_bound (Z.max base (x/64*64)) 64 ltac:(lia)).
+  lia.
+Qed.
+End BlockPipeline.
