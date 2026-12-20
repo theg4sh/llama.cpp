@@ -1389,3 +1389,58 @@ GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=0,1 build/bin/llama-bench -m "$mode
 | Maximum polling with ggml barrier | 116.215, 117.025 | 17.460, 17.567 |
 
 The new row storage checks ran with both default and maximum polling. I ran test-barrier with 1, 2, 3, 8 and 32 workers, with OMP_THREAD_LIMIT=3 on a seven-thread request, with OMP_WAIT_POLICY=PASSIVE and with OMP_CANCELLATION=TRUE. An eight-worker build without OpenMP also passed. A separate four-worker test alternated an ordinary graph, a map callback creating deferred OpenMP tasks, an abort callback returning false and the original graph on one pool. All outputs matched. Only the ordinary graph at poll 100 used fewer wakeups. I also checked poll 50, poll 99 and explicit GOMP_SPINCOUNT.
+
+### 2026-12-20 - Page hints and combined results
+
+Qwen4 prefetches selected rows of per_layer_token_embd.weight. The existing code already page-aligns, sorts and merges those ranges. The new path batches up to 64 remaining ranges in a stack vector on 64-bit Linux builds with glibc and PIDFD_SELF. It targets only the calling process. Error and short-count handling follow the [proof above](#2026-12-20---decode-syscall-baseline-and-proof-before-implementation). ENOSYS, EPERM and EBADF disable further attempts on that thread. A singleton still uses madvise. This change leaves model loading, NUMA policies, page sizes and all other advice unchanged.
+
+| Syscalls per decode step, 32 workers at poll 100 | Before | Barrier only | Both |
+| --- | ---: | ---: | ---: |
+| futex | 2,924 | 3 | 3 |
+| getrusage | 64 | 64 | 64 |
+| sched_setaffinity | 33 | 33 | 33 |
+| madvise | 16 | 16 | 0 |
+| process_madvise | 0 | 0 | 1 |
+| Total | 3,037 | 116 | 101 |
+
+Each column covers 23 single-token calls with active contention monitoring. The total decreased from 69,851 to 2,323 (96.67%). Every vector reply matched the sum of all 16 lengths, including the three 8 KiB ranges in this sample. The 128-token prompt had 400 separate WILLNEED calls before and seven vector calls after. A separate control at default poll 50 kept all 2,924 OpenMP wakeups and used one vector hint per token.
+
+For a separate control I used GGML_CPU_MOE_AFFINITY=1 to request fixed placement. It removed all 64 usage samples for 37 calls per token. This sacrifices the automatic response to contention. The other 33 affinity requests set 32 worker masks and restore the caller. Skipping them would assume the application and OpenMP runtime never change a worker's mask between graphs.
+
+I repeated the untraced benchmark above with both libraries changed, in candidate, original, original, candidate order. I checked the loaded library paths and placement in each process. Values below are tokens/s. The ranges cover the ten individual samples per version.
+
+| Workload | Original run means | Combined run means | Original range | Combined range |
+| --- | --- | --- | --- | --- |
+| Prompt 128 | 116.685, 117.229 | 115.238, 116.813 | 114.465-118.368 | 111.087-117.742 |
+| Decode 64 | 17.409, 17.365 | 17.430, 17.518 | 17.290-17.424 | 17.403-17.537 |
+
+Mean decode rate changed from 17.387 to 17.474 (+0.50%). Prompt processing changed from 116.957 to 116.025 (-0.80%). The samples overlap. With a competing job on CPU 0, one process per build at -p 0 -n 32 -r 3 gave 16.653 before and 16.636 after. Both backed off to node-local masks. The evidence supports fewer kernel entries. A consistent throughput gain is unconfirmed.
+
+To repeat the batch boundary tests on this host, set TMPDIR to a verified tmpfs mount. The following traces cover a normal reply, a simulated short second reply and an unavailable feature. The test file lives in TMPDIR.
+
+```bash
+(
+    set -eu
+    test "$(stat -f -c %T /tmp)" = tmpfs
+    export TMPDIR=/tmp TEMP=/tmp TMP=/tmp
+    for extra in '' 'inject=process_madvise:retval=4097:when=2' 'inject=process_madvise:error=EPERM:when=1'; do
+        opts=()
+        if [[ -n $extra ]]; then opts=(-e "$extra"); fi
+        strace -qq -e trace=process_madvise,madvise "${opts[@]}" build/bin/test-llama-mmap
+    done
+)
+```
+
+All three tests passed 619 assertions. On 4 KiB pages the normal result was three batches (64, 64, 2). The short second reply led to 65 individual hints. EPERM led to all 130 individual hints. A build with PIDFD_SELF hidden also issued all 130 individually. In the full Qwen4 test, injecting ENOSYS on the first attempt caused no further vector calls on the thread. Injecting a 4,097-byte result in the first decode step retried exactly the last 15 addresses and lengths. Both controls retained every token and logit.
+
+I separately sampled getrusage(RUSAGE_SELF) around each llama_process call without strace. The prompt incurred 4,250 minor faults before and 4,525 after. The 23 single-token calls incurred 264 minor faults in each run, with zero major faults and zero block input operations in either run. These counters describe a warm model on this host. They provide no evidence of lower DRAM traffic or fewer decode page faults.
+
+For the [output check](#output-checks), I compared the F32 buffers directly with cmp and compared every greedy token ID. All 24 output positions per model matched, for 72 token IDs and 15,897,600 logits in the rows below.
+
+| Local preset | F32 values compared |
+| --- | ---: |
+| qwen4 | 5,959,680 |
+| gemma | 6,291,456 |
+| qwen2.5 | 3,646,464 |
+
+I also ran all 48 NUMA cases in test-tiled-mulmat, its page fallback tests, 50 CPU MUL_MAT_ID backend cases, test-ngram-map and an offline run of `./run-fastest.sh qwen2.5 cli --poll 100 -n 8 -st -p 'Explain RAM in one sentence.'`. All passed. Z3 and Bitwuzla reproduced the four syscall and six decode proof pairs, and both solvers detected all ten deliberate mutations again.
