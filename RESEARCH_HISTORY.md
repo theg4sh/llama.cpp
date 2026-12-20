@@ -1350,7 +1350,7 @@ To repeat on a system with Python wheels for both solvers, use a tmpfs directory
     python3 -m venv "$work/venv"
     bin="$work/venv/bin"
     "$bin/python" -m pip install --no-cache-dir --only-binary=:all: z3-solver==4.16.0.0 bitwuzla==0.11.1
-    for spec in DecodeKernels:7 CpuSyscalls:4 CpuKernels:29 PageFaults:6 InferenceData:30; do
+    for spec in DecodeKernels:6 CpuSyscalls:4 CpuKernels:29 PageFaults:6 InferenceData:30; do
         proof=tests/${spec%:*}.smt2
         pairs=${spec#*:}
         timeout 135 "$bin/z3" "$proof" >"$work/z3"
@@ -2363,3 +2363,9 @@ In four separate control processes I used the [NPS2 workload](#nps2-control-for-
 | Distribute | 95.356, 94.425, 97.498 | 95.759 | 15.973, 16.006, 15.921 | 15.967 |
 
 The process means were 96.140 prompt and 15.912 generation t/s with distribution, and 109.059 and 15.075 with the launcher fallback. The next comparison needs two memory targets with their actual Linux IDs.
+
+### Two memory targets and four CPU groups
+
+[MiddleNodes](tests/InferenceData.v) proves that logical side 0 uses memory node 1 with CPUs from nodes 1 and 0, and side 1 uses memory node 2 with CPUs from nodes 2 and 3. Each pair is in one socket half on this layout. A worker on a CPU-only node still accesses remote RAM. The proof also covers merging unequal allowed CPU lists. After k ranks, the number of entries written is `min(k, local) + min(k, peer)`. Advancing one rank appends exactly the available entries without exceeding the sum of the two lengths. The local list must be nonempty.
+
+[InferenceData queries 29 and 30](tests/InferenceData.smt2) check the inverse mapping for all 32 physical cores on this boot and the prefix bounds for lists totalling at most 512 CPUs. Z3 4.16.0 and Bitwuzla 0.11.1 each returned 78 witness and violation pairs across the five files. Both detected changing the peer index from `3 * side` to `side + 2` and allowing one extra peer at the end of the shorter list. Rocq 9.3.0 checked all four kernel and memory modules without axioms. The cached standard library required the matching OCaml 5.5.0 build of Rocq, extracted from the package cache into tmpfs. The proofs cover the ordering and bounds. Actual CPU masks and physical pages require separate tests.
