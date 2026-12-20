@@ -2,6 +2,17 @@
 
 **Next session**. Continue on `mz32-devel` in `/home/devel/llama.cpp`. Record the physical topology, validate every expert page, repeat the measurements below and add the results to both research files. The owner confirmed NPS2 in firmware on the GIGABYTE MZ32-AR1-00 R50. The four-node layout has passed KVM tests. Physical NPS4 support and speed still require a boot on this CPU.
 
+## Physical NPS2 reference
+
+Each empty-context value is the mean of two independent processes with three samples each. The [full controls](RESEARCH_HISTORY.md#nps2-control-for-the-next-boot) include the paired results and the long-context repeats.
+
+| Existing tokens | Split | Prompt t/s | Generation t/s |
+| ---: | --- | ---: | ---: |
+| 0 | Off | 98.420 | 15.694 |
+| 0 | On | 127.333 | 17.647 |
+| 4,096 | On | 109.892 | 15.062 |
+| 12,288 | On | 102.182 | 14.497 |
+
 ## Before the maintenance reboot
 
 The administrator changes only **NUMA nodes per socket** from **NPS2** to **NPS4** in **Memory Addressing**. Keep memory interleaving Auto, L3 as NUMA disabled, the DIMM arrangement, kernel, command line and page settings unchanged. Save the original profile. If firmware omits NPS4 or reverts it, record what happened. Do not emulate extra nodes with `numa=fake`.
