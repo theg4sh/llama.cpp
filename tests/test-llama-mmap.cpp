@@ -212,6 +212,17 @@ static void check_mmap(testing & t, const std::filesystem::path & path) {
     const auto * data = static_cast<const uint8_t *>(mapping.addr());
     t.assert_true("mapping has an address", data != nullptr);
     if (data != nullptr) {
+        // Include duplicates, empty ranges and more than two full prefetch batches.
+        llama_memory_ranges ranges = { { nullptr, 1 }, { data, 0 }, { data + 7, 1 } };
+        const size_t stride = test_file_size / 131;
+        for (size_t i = 130; i > 0; --i) {
+            ranges.push_back({ data + (i - 1)*stride + 7, 32 });
+        }
+        llama_prefetch(std::move(ranges));
+        for (size_t i = 0; i < 130; ++i) {
+            const size_t offset = i*stride + 7;
+            t.assert_true("prefetched bytes", matches(data + offset, offset, 32));
+        }
         t.assert_true("first byte", matches(data, 0, 1));
         t.assert_true("chunk boundary", matches(data + LLAMA_DIRECT_IO_BUFFER_SIZE - 11, LLAMA_DIRECT_IO_BUFFER_SIZE - 11, 27));
         t.assert_true("last bytes", matches(data + test_file_size - 31, test_file_size - 31, 31));

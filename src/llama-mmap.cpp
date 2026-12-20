@@ -17,6 +17,10 @@
         #include <sys/stat.h>
         #if defined(_POSIX_MAPPED_FILES)
             #include <sys/mman.h>
+            #if defined(__linux__) && defined(__LP64__) && defined(__GLIBC__) && defined(_GNU_SOURCE) && __has_include(<sys/pidfd.h>)
+                #include <sys/pidfd.h>
+                #include <sys/uio.h>
+            #endif
         #endif
         #if defined(_POSIX_MEMLOCK_RANGE)
             #include <sys/resource.h>
@@ -1126,7 +1130,40 @@ void llama_prefetch(llama_memory_ranges mr) {
                 llama_format_win_err(GetLastError()).c_str());
     }
 #else
-    for (const auto & range : mr) {
+    size_t next = 0;
+#if defined(__linux__) && defined(__LP64__) && defined(PIDFD_SELF)
+    static thread_local bool can_batch = true;
+    while (can_batch && mr.size() - next > 1) {
+        constexpr size_t max_ranges = 64;
+        struct iovec vec[max_ranges];
+        const size_t count = std::min(max_ranges, mr.size() - next);
+        for (size_t i = 0; i < count; ++i) {
+            const auto & range = mr[next + i];
+            vec[i] = { const_cast<void *>(range.addr), range.size };
+        }
+
+        const ssize_t advised = process_madvise(PIDFD_SELF, vec, count, MADV_WILLNEED, 0);
+        if (advised < 0) {
+            if (errno == ENOSYS || errno == EBADF || errno == EPERM) {
+                can_batch = false;
+            }
+            break;
+        }
+
+        // Retry the first incomplete range and the remaining suffix with madvise.
+        size_t remaining = (size_t) advised;
+        size_t done = 0;
+        while (done < count && remaining >= vec[done].iov_len) {
+            remaining -= vec[done++].iov_len;
+        }
+        next += done;
+        if (done != count) {
+            break;
+        }
+    }
+#endif
+    for (; next < mr.size(); ++next) {
+        const auto & range = mr[next];
         // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
         if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0) {
             LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
