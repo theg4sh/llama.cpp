@@ -717,3 +717,45 @@ Proof.
 Qed.
 
 End PackedRows.
+
+Module MiddleNodes.
+
+(* The CPU-only peer of node 1 is 0. The peer of node 2 is 3. *)
+Definition memory side := 1 + side.
+Definition cpu_node side (peer : bool) := if peer then 3 * side else memory side.
+
+Theorem same_half side peer :
+  0 <= side < 2 ->
+  1 <= memory side <= 2 /\ 0 <= cpu_node side peer < 4 /\
+  cpu_node side peer / 2 = side /\
+  (cpu_node side peer = memory side <-> peer = false).
+Proof.
+  intros S. unfold cpu_node, memory.
+  assert (side = 0 \/ side = 1) by lia.
+  destruct H as [-> | ->]; destruct peer; cbn; intuition (try lia; congruence).
+Qed.
+
+(* Interleave the allowed CPU lists by rank. Either list may end first. *)
+Definition used a b rank := Z.min a rank + Z.min b rank.
+Definition take a rank := if rank <? a then 1 else 0.
+
+Lemma advance a rank :
+  Z.min a (rank + 1) = Z.min a rank + take a rank.
+Proof.
+  unfold take. destruct (rank <? a) eqn:E.
+  - apply Z.ltb_lt in E. lia.
+  - apply Z.ltb_ge in E. lia.
+Qed.
+
+Theorem merge a b rank cap :
+  0 < a -> 0 <= b -> a + b <= cap -> 0 <= rank ->
+  used a b 0 = 0 /\ used a b (Z.max a b) = a + b /\
+  used a b (rank+1) = used a b rank + take a rank + take b rank /\
+  0 <= used a b rank /\ used a b (rank+1) <= cap.
+Proof.
+  intros. unfold used. split; [lia|]. split; [lia|]. split.
+  - rewrite (advance a rank), (advance b rank). lia.
+  - lia.
+Qed.
+
+End MiddleNodes.
