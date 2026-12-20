@@ -19,6 +19,16 @@ The full-model tests used the branch through `7dbf7cd` on 2026-12-20. Most tests
 
 ## 2. CPU computation improvements
 
+The [matched branch comparison](RESEARCH_HISTORY.md#original-master-rebased-upstream-and-branch-on-the-same-host) used Qwen4, 32 strictly pinned workers, interleaved memory, no expert split and no speculation. Both process pairs improved for prompts and generation.
+
+| Revision | Prompt t/s | Generation t/s |
+|---|---:|---:|
+| Original master `06e5baa` | 112.17 | 15.21 |
+| Rebased upstream `f8de657` | 112.65 | 15.12 |
+| Branch `7dbf7cd` | 127.55 | 15.74 |
+
+Compared with original master, the branch gained **13.71% for prompts and 3.51% for generation**. Compared with rebased upstream, it gained **13.22% and 4.09%**. The kernel measurements below use their own workloads.
+
 | Improvement | Measured result |
 |---|---|
 | AVX2 Q4_K matrix-vector optimization | 11.83-19.86% lower kernel latency |
@@ -242,7 +252,7 @@ GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=all \
 | Matched NPS2 versus NPS4 comparison | Requires another boot with the same kernel |
 | Exact attribution of stock versus LTS kernel differences | Partially resolved |
 | Physical DRAM bandwidth and channel counter measurements | Open research |
-| Complete original-master versus final-branch performance comparison | Not performed |
+| Original master, rebased upstream and branch | Completed for Qwen4 pp512 and tg64 on 32 pinned cores |
 | Production-quality hyperword compression | Experimental |
 
 The largest demonstrated practical benefits came from expert placement, adaptive CPU affinity and speculative decoding on repetitive workloads. The remaining opportunities are predominantly memory bandwidth, hardware topology and model compression.
