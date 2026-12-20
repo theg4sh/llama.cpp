@@ -1886,7 +1886,7 @@ static __global__ void group_moe_ids(const int *ids, int stride, int cols, moe_p
     int x = i < n ? ids[(i / 8) * stride + i % 8] : -1;
     keys[i] = x < 0 ? -1 - i / 8 : x;
     __syncthreads();
-    // Each leader packs up to eight (token, slot) indices, including duplicate slots.
+    // Each leader packs up to five (token, slot) indices, including duplicate slots.
     if (i < n) {
         uint64_t mask = 0;
 #pragma unroll
@@ -1896,12 +1896,12 @@ static __global__ void group_moe_ids(const int *ids, int stride, int cols, moe_p
             }
         }
         const int before = __popcll(mask & ((1ull << i) - 1));
-        if (before % 8 == 0) {
+        if (before % 5 == 0) {
             mask &= ~0ull << i;
             uint64_t pairs = 0;
-            const int count = min(8, __popcll(mask));
+            const int count = min(5, __popcll(mask));
 #pragma unroll
-            for (int a = 0; a < 8; ++a) {
+            for (int a = 0; a < 5; ++a) {
                 if (mask && a < count) {
                     pairs |= uint64_t(__ffsll(mask) - 1) << (8 * a);
                     mask &= mask - 1;
@@ -2056,10 +2056,10 @@ static __global__ void grouped_moe(const moe_plan *plan, const void *up, const v
         RUN_GROUP(1);
     } else if (g.count == 2) {
         RUN_GROUP(2);
-    } else if (g.count <= 4) {
-        RUN_GROUP(4);
+    } else if (g.count == 3) {
+        RUN_GROUP(3);
     } else {
-        RUN_GROUP(8);
+        RUN_GROUP(5);
     }
 #undef RUN_GROUP
     ggml_cuda_pdl_lc();
