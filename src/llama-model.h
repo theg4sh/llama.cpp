@@ -1063,6 +1063,8 @@ struct llama_model {
 
     ggml_backend_dev_t dev_layer(int il) const;
     ggml_backend_dev_t dev_output() const;
+    void init_mtp_head(int32_t rows, ggml_type type);
+    ggml_tensor * mtp_d2t() const;
 
     ggml_backend_buffer_type_t select_buft(int il) const;
 

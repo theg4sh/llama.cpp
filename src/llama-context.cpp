@@ -2817,6 +2817,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
 
+            if (model.mtp_d2t() && t_logits->ne[0] != n_vocab) {
+                LLAMA_LOG_ERROR("%s: cannot export compact logits as a full vocabulary\n", __func__);
+                return -3;
+            }
             float * logits_out = logits.data + n_outputs_prev*n_vocab;
 
             if (n_outputs) {

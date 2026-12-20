@@ -1368,6 +1368,11 @@ void common_moe_cache_fit(common_params & params) {
                         if (devs_dft[j] == m.devs[i]) {
                             m.mem[i].model   += has_draft ? mem_dft[j].model : 0; // an MTP context runs on the weights of the main model
                             m.mem[i].context += mem_dft[j].context;
+                            const auto & draft = params.speculative.draft;
+                            if (spec_mtp && draft.lm_head_vocab > 0) {
+                                // Include the device row map and allocator alignment before sizing the expert cache.
+                                m.mem[i].model += draft.lm_head_vocab * (ggml_row_size(draft.lm_head_type, 2048) + sizeof(int32_t)) + MiB;
+                            }
                             if (shared) {
                                 m.dft_own[i]     = (int64_t) std::min(m.mem[i].compute, mem_dft[j].compute);
                                 m.mem[i].compute = std::max(m.mem[i].compute, mem_dft[j].compute);
@@ -1817,6 +1822,23 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
 
     pimpl->model.reset(model);
+    const auto & head = params.speculative.draft;
+    if (head.lm_head_vocab && !model_only) {
+        const auto & types = params.speculative.types;
+        if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) == types.end() ||
+                params.speculative.has_dft() || !head.backend_sampling || params.n_parallel != 1) {
+            LOG_ERR("%s: shortlist requires built-in draft-mtp, backend draft sampling and -np 1\n", __func__);
+            pimpl->model.reset();
+            return;
+        }
+        try {
+            llama_model_init_mtp_head(model, head.lm_head_vocab, head.lm_head_type);
+        } catch (const std::exception & e) {
+            LOG_ERR("%s: %s\n", __func__, e.what());
+            pimpl->model.reset();
+            return;
+        }
+    }
 
     if (model_only) {
         return;

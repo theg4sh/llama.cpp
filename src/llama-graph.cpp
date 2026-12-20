@@ -5035,6 +5035,16 @@ void llm_graph_context::build_sampling() const {
             assert(sampler->iface->backend_apply);
             sampler->iface->backend_apply(sampler, ctx0, gf, &data);
 
+            // MTP top-k runs in the compact vocabulary. Only its candidates leave that ID space.
+            if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.mtp_d2t()) {
+                auto * map = model.mtp_d2t();
+                if (!data.candidates || logits_t->ne[0] != map->ne[0] || data.sampled) {
+                    throw std::runtime_error("MTP shortlist requires backend top-k candidates");
+                }
+                data.candidates = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0,
+                    ggml_reshape_2d(ctx0, map, 1, map->ne[0]), data.candidates), ggml_nelements(data.candidates));
+            }
+
             if (data.sampled     != nullptr) { res->t_sampling_all.push_back(data.sampled);     }
             if (data.probs       != nullptr) { res->t_sampling_all.push_back(data.probs);       }
             if (data.logits      != nullptr) { res->t_sampling_all.push_back(data.logits);      }

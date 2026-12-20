@@ -13,6 +13,9 @@
 #include <vector>
 
 //
+// Set up an optional output projection before the first context is created.
+LLAMA_API void llama_model_init_mtp_head(llama_model * model, int32_t rows, ggml_type type);
+
 // llama architecture queries
 //
 
