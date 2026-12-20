@@ -4,7 +4,9 @@ The original study covered the 160 commits and 147 changed files from `origin/HE
 
 **On the current NPS4 boot, Qwen4 generation peaked at 18.18 t/s with 16 split workers in the tested range.** The [latest tests](#nps4-with-default-kernel-settings) favor interleaving memory across the two populated nodes and leaving IRQ routing alone. Earlier measurements found a 17.2% gain from splitting experts with worker order held constant. On an already split model, adaptive binding recovered most of the throughput lost to a competing process. The syscall work cut kernel entries by 96.67% with little change in generation speed.
 
-Most measurements used one AMD EPYC 7D12, 32 physical cores, 64 hardware threads, 251 GiB RAM and the native AVX2 CPU backend. Rates are tokens per second (t/s) unless stated otherwise. Each comparison has its own baseline. The [early comparison with `06e5baa`](RESEARCH_HISTORY.md#checkpoint-5-real-35b-moe-validation-qwen4-35b-a3b-uncensored-q4_k_m-2026-12-14t223336z) tested only the first vocabulary and matrix-vector changes. Qwen4 decode at 32 threads was effectively unchanged (16.87 vs 16.80 t/s). There is no matched base-to-tip run. Adding the percentages would double-count changes.
+Most measurements used one AMD EPYC 7D12, 32 physical cores, 64 hardware threads, 251 GiB RAM and the native AVX2 CPU backend. Rates are tokens per second (t/s) unless stated otherwise. Each comparison has its own baseline. Adding the percentages would double-count changes.
+
+The [early comparison with `06e5baa`](RESEARCH_HISTORY.md#checkpoint-5-real-35b-moe-validation-qwen4-35b-a3b-uncensored-q4_k_m-2026-12-14t223336z) tested only the first vocabulary and matrix-vector changes. The [matched three-revision comparison](RESEARCH_HISTORY.md#original-master-rebased-upstream-and-branch-on-the-same-host) used 32 pinned workers, interleaved RAM and no expert split. Qwen4 on the branch reached 127.55 prompt and 15.74 generation t/s. That was **+13.71% and +3.51% over original master** (`06e5baa`), and **+13.22% and +4.09% over rebased upstream** (`f8de657`). Both pairs improved in each comparison.
 
 ## Follow-up review
 

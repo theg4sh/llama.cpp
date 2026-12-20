@@ -2546,3 +2546,36 @@ GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=all \
 ```
 
 The smoke test reported 16 generation workers, 32 batch workers and a split across nodes 1-2. It answered `Paris`. The log confirmed `ngram-map-k` was active with no drafts on this short input. The two-token response is a functional check only. The rates above come from `llama-bench` without speculation.
+
+### Original master, rebased upstream and branch on the same host
+
+I built `06e5baa` (original master) and `f8de657` (rebased upstream) from local detached checkouts on tmpfs. The tested branch binary was build 487 at `7dbf7cd`. All three used GNU 16.2.1, Release, shared libraries, native x86-64 AVX2, OpenMP, CPU repacking and no BLAS. The ggml CPU C and C++ flags and definitions matched. Each process loaded its own revision's libraries. The three revisions used the same `tools/llama-bench` source.
+
+I used the following commands in each reference checkout with a private build directory. The run order was original, upstream, branch, branch, upstream, original. Each launch used the same Qwen4 snapshot with its original weights, zero existing tokens, the default warmup, F16 KV and no speculation. Strict affinity and memory interleaving were common to all revisions. Branch-specific expert placement and automatic worker binding were disabled.
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_OPENMP=ON \
+    -DGGML_CPU_REPACK=ON -DGGML_BLAS=OFF -DGGML_CCACHE=OFF -DBUILD_SHARED_LIBS=ON \
+    -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=OFF
+cmake --build build --parallel 16 --target llama-bench
+OMP_NUM_THREADS=32 GGML_CPU_MOE_AFFINITY=0 GGML_CPU_NUMA_EXPERTS=0 numactl --interleave=all \
+    build/bin/llama-bench -m "$model" -ngl 0 -lm none -t 32 --cpu-mask 0xffffffff --cpu-strict 1 \
+    --poll 100 -fa on -p 512 -n 64 -r 3 -o jsonl
+```
+
+| Run | Workers | Prompt samples | Mean | Generation samples | Mean | Numbered IRQs |
+|---|---:|---|---:|---|---:|---:|
+| Original | 32 | 112.709, 112.358, 112.476 | 112.514 | 15.2475, 15.2439, 15.2244 | 15.239 | 3,323 |
+| Upstream | 32 | 113.019, 113.049, 112.583 | 112.884 | 15.1694, 15.1922, 15.1553 | 15.172 | 3,256 |
+| Branch | 32 | 127.708, 127.53, 127.185 | 127.474 | 15.741, 15.7528, 15.7548 | 15.750 | 3,396 |
+| Branch | 32 | 127.908, 127.391, 127.553 | 127.617 | 15.7519, 15.6975, 15.7451 | 15.731 | 4,612 |
+| Upstream | 32 | 112.659, 112.149, 112.447 | 112.418 | 15.093, 15.0281, 15.0907 | 15.071 | 4,369 |
+| Original | 32 | 112.487, 110.719, 112.251 | 111.819 | 15.1983, 15.1395, 15.1869 | 15.175 | 3,730 |
+
+| Revision | Prompt t/s | Generation t/s | Branch change, prompt | Branch change, generation |
+|---|---:|---:|---:|---:|
+| Original `06e5baa` | 112.166 | 15.207 | +13.71% | +3.51% |
+| Upstream `f8de657` | 112.651 | 15.121 | +13.22% | +4.09% |
+| Branch `7dbf7cd` | 127.546 | 15.741 | - | - |
+
+The generation improvements for the two pairs were +3.35% and +3.67% over original master, and +3.81% and +4.39% over rebased upstream. The prompt improvements for the same pairs were +13.30% and +14.13%, and +12.93% and +13.52%. Every sampled 32-worker mask matched CPUs 0-31. Device IRQ masks matched before and after each run. These figures compare a single model and configuration. They do not measure other models, long contexts, speculation or an additional benefit from expert splitting.
