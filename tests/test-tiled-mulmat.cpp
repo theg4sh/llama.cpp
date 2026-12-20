@@ -459,6 +459,68 @@ static void test_q4_0_reload(ggml_backend_t backend) {
     ggml_free(ctx);
 }
 
+static void test_q4_K_scale_groups(ggml_backend_t backend) {
+    auto buft = get_cpu_repack_buft();
+    if (!buft) {
+        return;
+    }
+    constexpr int k = 256, rows = 8;
+    ggml_context * ctx = ggml_init({ 1024*1024, nullptr, true });
+    ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, rows);
+    ggml_backend_buffer_t weights = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (weights && w->extra) {
+        ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * y = ggml_mul_mat(ctx, w, x);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, y);
+        ggml_backend_buffer_t data = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        float input[k];
+        for (int i = 0; i < k; ++i) {
+            input[i] = i == 0 ? -127 : 1 + i / 32;
+        }
+        float expected[rows] = {};
+        uint8_t * raw = (uint8_t *) malloc(ggml_nbytes(w));
+        const ggml_fp16_t factors[] = { ggml_fp32_to_fp16(1.0f), ggml_fp32_to_fp16(1.0f) };
+        for (int r = 0; r < rows; ++r) {
+            uint8_t * block = raw + r * ggml_type_size(GGML_TYPE_Q4_K);
+            memcpy(block, factors, sizeof(factors));
+            uint8_t * scales = block + sizeof(factors);
+            memset(scales + 12, 0x65, k / 2);
+            // Each six-bit scale and minimum occurs once across the tile.
+            for (int g = 0; g < 8; ++g) {
+                const int scale = (11 * (8*r + g) + 7) % 64;
+                const int minval = (23 * (8*r + g) + 13) % 64;
+                if (g < 4) {
+                    scales[g] = scale;
+                    scales[g + 4] = minval;
+                } else {
+                    scales[g - 4] |= (scale >> 4) << 6;
+                    scales[g] |= (minval >> 4) << 6;
+                    scales[g + 4] = (scale & 15) | ((minval & 15) << 4);
+                }
+                for (int j = 0; j < 32; ++j) {
+                    expected[r] += input[32*g + j] * (scale * (5 + g % 2) - minval);
+                }
+            }
+        }
+        ggml_backend_tensor_set(w, raw, 0, ggml_nbytes(w));
+        ggml_backend_tensor_set(x, input, 0, sizeof(input));
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        float actual[rows];
+        ggml_backend_tensor_get(y, actual, 0, sizeof(actual));
+        for (int r = 0; r < rows; ++r) {
+            if (actual[r] != expected[r]) {
+                fprintf(stderr, "Q4_K scale groups row=%d got %g expected %g\n", r, actual[r], expected[r]);
+                ++n_failed;
+            }
+        }
+        free(raw);
+        ggml_backend_buffer_free(data);
+    }
+    ggml_backend_buffer_free(weights);
+    ggml_free(ctx);
+}
+
 static void test_projection_pair(ggml_backend_t backend, ggml_type type, int64_t rows, bool shared,
                                  const int32_t * ids_a = nullptr, const int32_t * ids_b = nullptr, int64_t expert_width = 80) {
     const bool packed = type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_K;
@@ -979,6 +1041,7 @@ int main(int argc, char ** argv) {
 #endif
     cpu_set_n_threads(backend, 8);
     test_q4_0_reload(backend);
+    test_q4_K_scale_groups(backend);
     for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
         for (int64_t rows : { 1, 4, 5 }) {
             test_projection_pair(backend, type, rows, true);

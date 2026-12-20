@@ -1566,12 +1566,24 @@ void ggml_gemv_q4_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
 #if defined(__AVX2__)
 
-static inline __m128i gemv_q4_K_scales(const uint8_t * src) {
-    uint32_t words[3];
-    memcpy(words, src, sizeof(words));
-    const uint32_t scales = (words[2] & 0x0f0f0f0fu) | ((words[0] >> 2) & 0x30303030u);
-    const uint32_t mins = ((words[2] >> 4) & 0x0f0f0f0fu) | ((words[1] >> 2) & 0x30303030u);
-    return _mm_set_epi32(mins, words[1] & 0x3f3f3f3fu, scales, words[0] & 0x3f3f3f3fu);
+static inline __m256i gemv_q4_K_scales(const uint8_t * src) {
+    // The two lanes read bytes 0..15 and 8..23 of the same group.
+    const __m256i pair = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *) src)),
+            _mm_loadu_si128((const __m128i *) (src + 8)), 1);
+    // Each lane needs the first two words twice and the two nibbles of the last word.
+    const __m256i ab = _mm256_shuffle_epi8(pair, _mm256_setr_epi32(
+        0x03020100, 0x03020100, 0x07060504, 0x07060504,
+        0x07060504, 0x07060504, 0x0b0a0908, 0x0b0a0908));
+    const __m256i c = _mm256_shuffle_epi8(pair, _mm256_setr_epi32(
+        -1, 0x0b0a0908, -1, 0x0b0a0908, -1, 0x0f0e0d0c, -1, 0x0f0e0d0c));
+    const __m256i high = _mm256_and_si256(_mm256_srlv_epi32(ab,
+        _mm256_setr_epi32(0, 2, 0, 2, 0, 2, 0, 2)),
+        _mm256_setr_epi32(0x3f3f3f3f, 0x30303030, 0x3f3f3f3f, 0x30303030,
+                          0x3f3f3f3f, 0x30303030, 0x3f3f3f3f, 0x30303030));
+    const __m256i low = _mm256_and_si256(_mm256_srlv_epi32(c,
+        _mm256_setr_epi32(0, 0, 0, 4, 0, 0, 0, 4)), _mm256_set1_epi8(15));
+    return _mm256_or_si256(high, low);
 }
 
 template <bool wide>
@@ -1623,26 +1635,37 @@ static inline __m256i gemv_q4_K_8x8_products(const block_q4_Kx8 * b, const block
     return _mm256_add_epi32(_mm256_madd_epi16(lo, scales_0), _mm256_madd_epi16(hi, scales_1));
 }
 
-template <bool wide>
-static inline void gemv_q4_K_8x8_sub_dot_avx2(const block_q4_Kx8 * GGML_RESTRICT b,
-        const block_q8_K * GGML_RESTRICT a, const int64_t sb, const __m256i q8s,
-        __m256i * GGML_RESTRICT iacc, __m256i * GGML_RESTRICT iacc_min) {
+struct gemv_q4_K_params {
+    __m256i scales_0;
+    __m256i scales_1;
+    __m256i mins_01;
+};
 
+static inline gemv_q4_K_params gemv_q4_K_prepare(const block_q4_Kx8 * b, int64_t sb) {
     // rearrange the scales into lane order and widen to 16-bit
     const __m128i scalemask = _mm_set_epi8(7, 7, 6, 6, 3, 3, 2, 2, 5, 5, 4, 4, 1, 1, 0, 0);
-    const __m128i mins_and_scales_0 = gemv_q4_K_scales(b->scales + 24 * sb);
+    const __m256i decoded = gemv_q4_K_scales(b->scales + 24 * sb);
+    const __m128i mins_and_scales_0 = _mm256_castsi256_si128(decoded);
     const __m256i scales_0 = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(mins_and_scales_0, scalemask));
 
-    const __m128i mins_and_scales_1 = gemv_q4_K_scales(b->scales + 24 * sb + 12);
+    const __m128i mins_and_scales_1 = _mm256_extracti128_si256(decoded, 1);
     const __m256i scales_1 = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(mins_and_scales_1, scalemask));
 
     // mins of the two sub-blocks, placed side by side
     const __m256i mins_01 = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(_mm_shuffle_epi32(mins_and_scales_0, 78), _mm_shuffle_epi32(mins_and_scales_1, 78)));
 
-    const __m256i products = gemv_q4_K_8x8_products<wide>(b, a, sb, scales_0, scales_1);
+    return {scales_0, scales_1, mins_01};
+}
+
+template <bool wide>
+static inline void gemv_q4_K_8x8_sub_dot_avx2(const block_q4_Kx8 * GGML_RESTRICT b,
+        const block_q8_K * GGML_RESTRICT a, const int64_t sb, const __m256i q8s,
+        gemv_q4_K_params data, __m256i * GGML_RESTRICT iacc, __m256i * GGML_RESTRICT iacc_min) {
+
+    const __m256i products = gemv_q4_K_8x8_products<wide>(b, a, sb, data.scales_0, data.scales_1);
 
     // multiply the Q8_K block sums (bsums) by the Q4_K mins
-    const __m256i iacc_min_sb = _mm256_madd_epi16(_mm256_shuffle_epi32(q8s, 0), mins_01);
+    const __m256i iacc_min_sb = _mm256_madd_epi16(_mm256_shuffle_epi32(q8s, 0), data.mins_01);
 
     *iacc     = _mm256_add_epi32(*iacc,     products);
     *iacc_min = _mm256_add_epi32(*iacc_min, iacc_min_sb);
@@ -1661,10 +1684,15 @@ static inline void gemv_q4_K_8x8_block_avx2(const block_q4_Kx8 * GGML_RESTRICT b
     __m256i iacc     = _mm256_setzero_si256();
     __m256i iacc_min = _mm256_setzero_si256();
 
-    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 0, q8s,                          &iacc, &iacc_min);
-    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 1, _mm256_bsrli_epi128(q8s, 4),  &iacc, &iacc_min);
-    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 2, _mm256_bsrli_epi128(q8s, 8),  &iacc, &iacc_min);
-    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 3, _mm256_bsrli_epi128(q8s, 12), &iacc, &iacc_min);
+    // Prepare the next group before using the current one.
+    const gemv_q4_K_params p0 = gemv_q4_K_prepare(b, 0);
+    const gemv_q4_K_params p1 = gemv_q4_K_prepare(b, 1);
+    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 0, q8s,                          p0, &iacc, &iacc_min);
+    const gemv_q4_K_params p2 = gemv_q4_K_prepare(b, 2);
+    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 1, _mm256_bsrli_epi128(q8s, 4),  p1, &iacc, &iacc_min);
+    const gemv_q4_K_params p3 = gemv_q4_K_prepare(b, 3);
+    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 2, _mm256_bsrli_epi128(q8s, 8),  p2, &iacc, &iacc_min);
+    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 3, _mm256_bsrli_epi128(q8s, 12), p3, &iacc, &iacc_min);
 
     const __m256 row_scale_f32 = _mm256_set1_ps(a->d);
 
