@@ -657,9 +657,18 @@ size_t ggml_tiled_ws_size(void) {
     return TILED_WS_SLOT; // clean 512KB slot, rounded up from sizeof(tiled_ws)
 }
 
+static bool ggml_tiled_min_batch(int64_t rows) {
+    return rows >= 8 || ggml_tiled_matmul_forced();
+}
+
 size_t ggml_tiled_wdata_size(int n_tasks, struct ggml_tensor * dst) {
     if (! ggml_tiled_supported(dst)) {
         return 0; // unsupported, don't allocate
+    }
+    // All slots can route to the same expert, even for one token.
+    const int64_t rows = dst->op == GGML_OP_MUL_MAT_ID ? ggml_nelements(dst->src[2]) : dst->src[1]->ne[1];
+    if (!ggml_tiled_min_batch(rows)) {
+        return 0;
     }
     return 64 + n_tasks * ggml_tiled_ws_size();  // 64 for alignment plus one 512KB slot per thread
 }
@@ -1203,11 +1212,6 @@ static bool ggml_tiled_matmul_type_dispatch(const struct ggml_compute_params * p
         default:
             return false;
     }
-}
-
-static bool ggml_tiled_min_batch(int64_t rows) {
-    //  Profitable at rows >= 8, take even when unprofitable if we're forced
-    return rows >= 8 || ggml_tiled_matmul_forced();
 }
 
 // tiled K-quant matmul; returns true if the op was computed here,
