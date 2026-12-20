@@ -303,6 +303,41 @@ static int test_f8_e4m3(bool verbose) {
     return num_failed;
 }
 
+static int test_vec_dot_q2_K() {
+    const auto * weights = ggml_get_type_traits_cpu(GGML_TYPE_Q2_K);
+    const auto * input = ggml_get_type_traits_cpu(weights->vec_dot_type);
+    const int n = ggml_blck_size(GGML_TYPE_Q2_K);
+    std::vector<float> x(n), y(n);
+    std::vector<uint8_t> qx(ggml_row_size(GGML_TYPE_Q2_K, n));
+    std::vector<uint8_t> qy(ggml_row_size(weights->vec_dot_type, n));
+
+    // Vary the scale and minimum every 16 values and rotate the codes across packed fields.
+    for (int i = 0; i < n; ++i) {
+        const int scale = 1 + (i / 16) % 15;
+        const int code = (i / 2 + i / 32) % 4;
+        x[i] = float(scale * (code - scale % 2));
+    }
+    weights->from_float(x.data(), qx.data(), n);
+    ggml_get_type_traits(GGML_TYPE_Q2_K)->to_float(qx.data(), x.data(), n);
+
+    // Two adjacent maxima in the top field would saturate a dot product on unshifted bytes.
+    for (int i = 0; i < n; i += 2) {
+        for (float value : { -127.0f, 127.0f }) {
+            y[i] = y[i + 1] = value;
+            input->from_float(y.data(), qy.data(), n);
+            float actual = INFINITY;
+            weights->vec_dot(n, &actual, 0, qx.data(), 0, qy.data(), 0, 1);
+            const float expected = (x[i] + x[i + 1]) * value;
+            if (!(std::fabs(actual - expected) <= 1e-5f * std::max(1.0f, std::fabs(expected)))) {
+                printf("Q2_K dot product failed at pair %d with input %g: %g vs %g\n", i / 2, value, actual, expected);
+                return 1;
+            }
+        }
+        y[i] = y[i + 1] = 0.0f;
+    }
+    return 0;
+}
+
 static int test_vec_dot_q(bool verbose) {
     int num_failed = 0;
 
@@ -583,6 +618,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_f8_e4m3(verbose);
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);
+    num_failed += test_vec_dot_q2_K();
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
 
