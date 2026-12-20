@@ -9706,18 +9706,9 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t partial_stride = nth * partial_size;
         float *       chunk_partials = partials_base + ith * partial_size;
 
+        // The reducer skips empty chunks. Share setup across the heads of each active chunk.
         if (ic_start < nek1) {
-            for (int64_t q_head = 0; q_head < neq2; q_head++) {
-                ggml_compute_forward_flash_attn_ext_f16_one_chunk(
-                    params, dst, q_head, q_head + 1, ic_start, ic_end,
-                    chunk_partials, partial_stride);
-            }
-        } else {
-            for (int64_t q_head = 0; q_head < neq2; q_head++) {
-                float * q_partials = chunk_partials + q_head * partial_stride;
-                q_partials[0] = -INFINITY;  // M
-                q_partials[1] = 0.0f;       // S
-            }
+            ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, 0, neq2, ic_start, ic_end, chunk_partials, partial_stride);
         }
 
         ggml_barrier(params->threadpool);
