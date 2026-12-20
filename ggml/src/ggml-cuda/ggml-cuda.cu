@@ -4321,8 +4321,32 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static void cuda_upload_expert_ranges(ggml_backend_t backend, void * const * dst, const void * const * src, const size_t * sizes, size_t count) {
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_set_device(ctx->device);
+    cudaMemcpyAttributes attr{};
+    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    size_t index = 0;
+    const auto rc = cudaMemcpyBatchAsync(dst, src, sizes, count, &attr, &index, 1, ctx->stream());
+    if (rc == cudaErrorNotSupported) {
+        (void) cudaGetLastError();
+        for (size_t i = 0; i < count; ++i) {
+            CUDA_CHECK(cudaMemcpyAsync(dst[i], src[i], sizes[i], cudaMemcpyHostToDevice, ctx->stream()));
+        }
+        return;
+    }
+    CUDA_CHECK(rc);
+}
+#endif
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "cuda_upload_expert_ranges") == 0) {
+        return (void *) cuda_upload_expert_ranges;
+    }
+#endif
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }
