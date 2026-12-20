@@ -520,6 +520,9 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 }
 
 static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
+    if (small_k && type == GGML_TYPE_Q6_K && ncols_dst == 3 && table_id == MMVQ_PARAMETERS_GENERIC) {
+        return 1;
+    }
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
         // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
         if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) {
@@ -1478,7 +1481,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
     static constexpr bool can_halve_iters =
         calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10, false, true) != calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10);
     const auto flags = ncols_dst == 1 ? mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, has_ids) : std::pair<bool, bool>{};
-    const bool small_k     = flags.first;
+    const bool small_k_n3  = type == GGML_TYPE_Q6_K && ncols_dst == 3 && cc == GGML_CUDA_CC_ADA_LOVELACE && table_id == MMVQ_PARAMETERS_GENERIC && ncols_x == 256;
+    const bool small_k     = flags.first || small_k_n3;
     const bool halve_iters = can_halve_iters && flags.second;
 
     const int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
@@ -1516,7 +1520,15 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     switch (ncols_dst) {
         case 2: launch(mul_mat_vec_q<type, 2, false>); break;
-        case 3: launch(mul_mat_vec_q<type, 3, false>); break;
+        case 3:
+            if constexpr (type == GGML_TYPE_Q6_K) {
+                if (small_k_n3) {
+                    launch(mul_mat_vec_q<type, 3, false, true>);
+                    break;
+                }
+            }
+            launch(mul_mat_vec_q<type, 3, false>);
+            break;
         case 4: launch(mul_mat_vec_q<type, 4, false>); break;
         case 5: launch(mul_mat_vec_q<type, 5, false>); break;
         case 6: launch(mul_mat_vec_q<type, 6, false>); break;
