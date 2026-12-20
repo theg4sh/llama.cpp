@@ -258,6 +258,39 @@ static void test_row_storage_reuse(int n_threads, int mode, bool spin) {
     ggml_free(ctx);
 }
 
+static void test_decode_workspace() {
+    ggml_context * ctx = ggml_init({ 2*1024*1024, nullptr, true });
+    const int workers = 4;
+    auto workspace = [&](ggml_tensor * out) {
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx, 32, false);
+        ggml_build_forward_expand(graph, out);
+        return ggml_graph_plan(graph, workers, nullptr).work_size;
+    };
+
+    auto attention = [&](int queries, int keys) {
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, queries, 12);
+        ggml_tensor * k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 128, keys, 2);
+        ggml_tensor * v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16,  96, keys, 2);
+        return workspace(ggml_flash_attn_ext(ctx, q, k, v, nullptr, 1.0f, 0.0f, 0.0f));
+    };
+    const size_t row = attention(1, 511);
+    GGML_ASSERT(attention(1, 512) == row + workers*12*(2 + 96)*sizeof(float));
+    GGML_ASSERT(attention(63, 512) == row);
+    GGML_ASSERT(attention(64, 512) > row);
+
+    // A forced tile needs its full workspace even for one row.
+    const char * force = std::getenv("GGML_CPU_TILED_MM_FORCE");
+    if (!force || std::atoi(force) != 1) {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 1);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 256, 64);
+        ggml_tensor * experts = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, 256, 64, 8);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 7, 1);
+        GGML_ASSERT(workspace(ggml_mul_mat(ctx, w, x)) < row);
+        GGML_ASSERT(workspace(ggml_mul_mat_id(ctx, experts, x, ids)) < row);
+    }
+    ggml_free(ctx);
+}
+
 int main(int argc, char *argv[]) {
 
     int n_threads = std::max(1, std::min(4, (int) std::thread::hardware_concurrency()));
@@ -271,6 +304,7 @@ int main(int argc, char *argv[]) {
         n_rounds  = std::atoi(argv[2]);
     }
 
+    test_decode_workspace();
     for (int mode = 0; mode < 3; ++mode) {
         test_row_storage_reuse(n_threads, mode, false);
         test_row_storage_reuse(n_threads, mode, true);

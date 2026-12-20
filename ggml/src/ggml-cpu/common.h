@@ -9,6 +9,15 @@
 #define GGML_FA_TILE_Q  64
 #define GGML_FA_TILE_KV 64
 
+static inline bool ggml_cpu_flash_attn_can_split(const struct ggml_tensor * dst) {
+    const struct ggml_tensor * q = dst->src[0];
+    const struct ggml_tensor * k = dst->src[1];
+    const struct ggml_tensor * v = dst->src[2];
+
+    return !dst->src[5] && q->ne[1] == 1 && q->ne[3] == 1 && q->type == GGML_TYPE_F32 &&
+           (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16) && k->type == v->type && k->ne[1] >= 512;
+}
+
 #ifdef __cplusplus
 
 #include <utility>
