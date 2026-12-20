@@ -1743,3 +1743,267 @@ bench=(numactl --interleave=0,1 build/bin/llama-bench --offline -ngl 0 -o jsonl 
 GGML_CPU_NUMA_EXPERTS=1 "${bench[@]}" -m "$qwen4" --load-mode none --numa distribute -n 32 -t 32
 "${bench[@]}" -m "$deepseek" --load-mode mmap --repack 0 -n 16 -t 16,32
 ```
+
+## Overlapping Q4_K preparation and products (2026-12-20)
+
+**The best general candidate in this experiment decodes two scale records together and prepares one group ahead.** It reduced median time per AVX2 kernel call by 4.28-8.77% across eight shapes. For Qwen2.5 1.5B Q4_K_M, the median paired change in generation rate was +0.61% on one core and -0.27% at 16 threads. Keep the current dispatch and kernel for now. The optional patch below reproduces the experiment against `b3ae74f`. There is no new runtime flag.
+
+### What can overlap
+
+Each [repacked Q4_Kx8 tile](ggml/src/ggml-cpu/repack.h) contains 32 bytes of FP16 factors, 96 bytes of packed scales and minima, and 1,024 bytes of weights. In [the AVX2 loop](ggml/src/ggml-cpu/arch/x86/repack.cpp), one tile contributes 256 input elements to eight output rows. Each of four groups needs 24 bytes of metadata, 256 bytes of weights and 64 activation bytes. Preparing the next group's scale vectors depends only on immutable metadata. It can start before the current products finish.
+
+| Step | Prepare | Consume | Live groups before consumption |
+| --- | --- | --- | --- |
+| Fill | 0 | - | 0 |
+| First products | 1 | 0 | 0, 1 |
+| Reuse slot 0 | 2 | 1 | 1, 2 |
+| Reuse slot 1 | 3 | 2 | 2, 3 |
+| Drain | - | 3 | 3 |
+
+The prototype reads bytes 0-15 and 8-23 of each group into the two lanes of one AVX2 register. The eight overlapping bytes let both 12-byte records fit without a read past byte 95 of the scale array. A second 16-byte load at offset 12 would read four bytes of the weight field in the last group. Two byte shuffles select words, variable shifts extract fields, and masks combine them. The existing scale widening, weight products, accumulation order and final FP32 operations stay intact. The two slots describe live values. The compiler allocates registers and spill space.
+
+In both GCC variants, each group has 16 `vpmaddubsw` instructions. In the paired decoder with immediate use, loads of the four groups started after 0, 16, 32 and 48 such instructions. Preparing one group ahead moved them to 0, 0, 16 and 32. This confirms instruction order in the object file. Neither static inspection nor the timing results measure actual overlap cycles or cache misses.
+
+### Schedule and proof
+
+[BlockPipeline in CpuKernels.v](tests/CpuKernels.v) models a bounded window of `n` items with an arbitrary pure preparation function and an arbitrary deterministic consumer. For distance `d`, fill the first `min(n,d)` items and use `d+1` slots. At step `i`, prepare `i+d` if it is in range, then consume `i`. The slot of `k` is `k mod (d+1)`.
+
+- `distinct_slots` separates every two indices in the live window. With only `d` slots and `0 < d < n`, preparing item `d` can overwrite item 0 before its first read.
+- `filled`, `issued` and `ordered` preserve the required window. `same_result` proves equality to a serial left fold, including empty inputs, zero lead, tails and windows longer than the row. The proof never exchanges two consumer calls. `exactly_once` partitions the indices into initial work and unique later launches.
+- `guarded_block` bounds the complete block when the caller provides a valid span. `canonical_line` gives one in-range address per intersecting 64-byte line. The proof assumes immutable inputs, a fixed worker range and completed preparation before the first read. Asynchronous workers would also need publication, synchronization and a lifetime guarantee for each slot.
+
+The timing model uses a common time unit. Let `L` be preparation latency, `B` the minimum gap between launches, `C` the consumer's occupancy, `S` the slot count and `I` the interval between consecutive items. Launch item `k` at `k*I`, start consumption at `k*I + phase` and release the slot after `C`. Feasibility requires `I >= max(B,C)`, `phase >= L` and `phase+C <= S*I`.
+
+| Question | Proven result |
+| --- | --- |
+| How far ahead at a fixed interval? | For whole intervals and `S=d+1`, `phase=d*I`. The least lead at positive `I=max(B,C)` is `ceil(L/I)`. With a fixed positive lead, the least interval is `max(B,C,ceil(L/d))`. |
+| How fast with a fixed number of slots? | `optimal_schedule` minimizes the elapsed time in this periodic model. Choose `phase=L` and `I=max(B,C,ceil((L+C)/S))` for `S>0`. Total time is zero for no work, otherwise `L+(n-1)*I+C`. |
+| When does double buffering pay? | For independent resources, `B=L`, positive costs and `n>0`, two slots save exactly `(n-1)*min(L,C)` against `n*(L+C)`. A single item saves nothing. |
+
+For example, with `L=15`, `B=7` and `C=8`, an interval of 8 needs a two-item lead. At a one-item lead the consumer would arrive seven units early. These are illustrative values. On one core both stages can compete for load ports, shuffle units and registers. A shared resource needs an interval at least as large as its combined demand. The ideal two-resource saving is conditional. The empirical sweep selects the lead for this kernel.
+
+### Address checks and prefetching
+
+Test `i < n && d < n-i` for unsigned indices before forming `i+d`. The test `i+d < n` alone accepts a wrapped sum for `i=2^64-2`, `n=2^64-1`, `d=2`. Restrict `n` to the current contiguous worker range. Start a new window after a stride gap or a change of expert.
+
+**Open SSSE3 issue.** In [ggml_vec_dot_q4_0_q8_0](ggml/src/ggml-cpu/arch/x86/quants.c), the SSSE3 fallback adds `sizeof(block_q4_0)` and `sizeof(block_q8_0)` to typed pointers. That advances 18 and 34 blocks respectively, then 36 and 68 at the second hint. With two blocks and `ib=0`, the first addresses are at byte offsets 324 and 1,156 in rows of 36 and 68 bytes. Forming such pointers can exceed a standalone array even if the hint causes no fault. [GCC's prefetch documentation](https://gcc.gnu.org/onlinedocs/gcc/Other-Builtins.html) requires valid address expressions. A fix can remove the four hints or use guarded block offsets, such as `&x[ib+d]` and `&y[ib+d]` after checking `d < nb-ib`. The experiment and patch cover the AVX2 path only.
+
+For a contiguous range starting at `base`, the first valid byte of the line containing `x` is `max(base, floor(x/64)*64)`. Emit the base once, then the aligned starts strictly inside the range. A 1,152-byte tile at offset 32 intersects 19 lines. Its last line also contains the beginning of the next contiguous tile. A fixed sequence of 18 hints at 64-byte offsets misses that last line in isolation. Keep address bounds separate from whether a hint merits its cost.
+
+### Direct CPU timings
+
+I used one AMD EPYC 7D12, GCC 16.2.1, Release `-O3 -march=native`, AVX2, Linux 7.3.8-arch1-1 and one OpenMP thread. CPUs 4 and 20 are on different NUMA nodes. The host exposes 64-byte lines, 32 KiB L1 data, 512 KiB L2 and 16 MiB L3 per four-core group. The reported frequency cap on these cores was 1.1 GHz. Frequency varied during testing, especially on the shortest input. Compare paired changes within a row.
+
+Each condition used a pinned process with weight offsets 0 or 32 from a 64-byte boundary. I called `ggml_gemv_q4_K_8x8_one` through separate local library handles on identical buffers. Both the narrow and the over-16-MiB paths ran. The control was the unchanged kernel at `4487ba5`. Each shape had two warmups and 20 timed rounds per condition. In each pair of rounds the library order reversed, then the starting library rotated. Each measurement averaged `max(3, floor(128000 / tiles))` calls, where `tiles = (n/256)*(nc/8)`.
+
+The first two timing columns give median nanoseconds per tile. The percentages are median within-round changes in elapsed time over 80 pairs per shape. Negative is faster. "Paired" means decoding both metadata records together. The scheduling column compares that same decoder with and without one group of lookahead. The last column comes from a separate sweep against its own unchanged control.
+
+| Input x outputs | Weights | Control ns | Paired ahead ns | Scalar ahead vs control | Paired immediate vs control | Paired ahead vs control | Scheduling only | Prefetch vs control |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 x 8 | 1.125 KiB | 201.51 | 183.26 | -1.35% | -9.76% | -8.77% | +0.86% | -0.31% |
+| 512 x 24 | 6.75 KiB | 59.97 | 56.14 | -2.79% | -5.83% | -6.36% | -0.51% | +0.21% |
+| 768 x 152 | 64.125 KiB | 58.25 | 54.92 | -2.90% | -4.66% | -5.68% | -1.06% | +1.72% |
+| 2048 x 512 | 576 KiB | 59.31 | 56.21 | -3.41% | -4.64% | -4.28% | -1.20% | +4.76% |
+| 1536 x 8960 | 7.38 MiB | 60.96 | 56.78 | -2.55% | -4.78% | -6.91% | -2.17% | +4.79% |
+| 4096 x 8192 | 18 MiB | 90.14 | 84.07 | -4.56% | -4.31% | -6.45% | -0.67% | -14.19% |
+| 4096 x 16384 | 36 MiB | 101.19 | 93.93 | -5.47% | -6.72% | -6.80% | -0.06% | +12.11% |
+| 8192 x 16384 | 72 MiB | 98.79 | 92.51 | -4.08% | -4.87% | -6.10% | -1.14% | +17.92% |
+
+**Most of the gain comes from how the scales are decoded.** Scheduling alone saved up to 2.17%, with a 0.86% penalty on the smallest shape. The median of paired ratios can differ from a ratio of column medians. At 72 MiB the combined change saved 7.66% for aligned weights and 2.40% at offset 32. The process loaded five variants. They were the original kernel, scalar preparation in a separate helper with either immediate use or one group of lead, and the same two schedules for paired decoding. An exploratory sweep also tried two and three groups ahead. Neither consistently improved on one.
+
+The prefetch sweep tested distances of one, two or four whole tiles, with two or 18 hints per future tile. The table uses 18 read hints with locality 3 at byte offsets `0,64,...,1088` of tile `b+2`, guarded by `2 < nb-b`. The first two shapes have no eligible hints. On those shapes the difference reflects generated code and run variation. The result at 18 MiB fails to generalize to 36 or 72 MiB. Avoid an unconditional prefetch loop.
+
+The driver seeded `std::mt19937` once per process with 97031 and tested the shapes in table order. It generated random weight bytes, replaced the FP16 factors with finite encodings in `[0x3000,0x3fff]`, and generated signed Q8_K bytes with sums over every 16 entries. Activations used a signed scale in steps of 1/2048. The 50,616 output floats per condition and output padding matched byte for byte. A separate test placed the 24 bytes at each edge of a readable page between inaccessible guard pages. All-zero, all-one, 192 single-set, 192 single-clear and 65,536 random inputs per edge gave 131,844 matches to scalar decoding in both GCC and Clang 23.1.7 with AddressSanitizer and UndefinedBehaviorSanitizer on the Clang build.
+
+### Generation and validation
+
+I swapped only the CPU library under the same `llama-bench` executable, which reports `ff77ca8`. Each comparison used six pairs of separate processes in alternating order, with the normal warmup and three timed generation runs per process. The table gives medians of the process means and median within-pair changes in tokens/s. Positive is faster. Qwen2.5 1.5B Q4_K_M used CPU-only inference and repacking with load mode none. The 16-thread runs interleaved allocations over nodes 0 and 1. The single-thread runs used CPU 4 and memory node 0.
+
+| Variant | Threads | Tokens | Control t/s | Trial t/s | Paired change | Pairs faster |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Scalar one ahead | 16 | 40 | 47.0144 | 46.9447 | -0.28% | 1/6 |
+| Paired one ahead | 16 | 40 | 47.1136 | 46.9980 | -0.27% | 2/6 |
+| Paired one ahead | 1 | 24 | 11.7347 | 11.7771 | +0.61% | 4/6 |
+
+For the paired decoder the six changes were -1.45%, +1.81%, +2.25%, -0.47%, -0.90% and -0.07% at 16 threads, and +0.56%, +0.70%, +1.13%, -0.23%, -0.10% and +0.67% at one thread. This is weak evidence for a generation improvement on a single core. The 16-thread comparison gives no reason to switch the default. Neither model test isolates the effect of scheduling from the paired decoder.
+
+The experimental CPU library passed `test-tiled-mulmat`, `test-quantize-fns -v` and 50/50 cases of `test-backend-ops test -b CPU -o MUL_MAT_ID -p n_mats=13`. The earlier 80-test Release result applies to the production kernel. No model logits were compared in these timing runs.
+
+[CpuKernels.smt2](tests/CpuKernels.smt2) adds seven witness and counterexample pairs. Z3 4.16.0 and Bitwuzla 0.11.1 returned `sat` then `unsat` on all 28 pairs in this file and 45 across the four files. Both returned `sat` twice on each isolated mutation below. Rocq 9.3.0 compiled and checked the three modules with no axioms. The [proof commands](#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) include the updated count.
+
+| Check | Property | Mutation detected |
+| --- | --- | --- |
+| 22 | 64-bit index guard vs 65-bit sum | Accept distance equal to the remaining length |
+| 23 | Last byte within a 32-bit block count at strides 18, 34 and 1,152 | Include the first byte past a Q4_Kx8 tile |
+| 24 | Canonical address for each line | Round an unaligned first byte below the base |
+| 25 | Four pairs of overlapping loads cover the 96-byte field | Admit group 4 |
+| 26 | Every dword in both lanes matches the scalar decoder for arbitrary 192 input bits | Change a byte selector in the lower lane |
+| 27 | Four arbitrary payloads retire in order through two slots | Copy the wrong live slot |
+| 28 | Event times agree with launch, latency and consumer bounds for 1-3 groups of lead | Allow consumption to finish one interval after the slot is reserved again |
+
+### Sources for the experiment
+
+- [Rau, Iterative Modulo Scheduling (1994), section 3](https://shiftleft.com/mirrors/www.hpl.hp.com/techreports/94/HPL-94-115.pdf#page=24) separates resource and recurrence bounds. The slot constraint and finite timing model above are local derivations.
+- [Mowry, Lam and Gupta, Design and Evaluation of a Compiler Algorithm for Prefetching (1992), section 2.3](https://www.cs.cmu.edu/afs/cs/academic/class/15745-s06/web/handouts/mowry-asplos92.pdf#page=5) motivates spacing requests by latency and iteration cost and accounting for instruction overhead.
+- [Goto and van de Geijn, Anatomy of High-Performance Matrix Multiplication (2008)](https://www.cs.utexas.edu/~flame/pubs/GotoTOMS_revision.pdf) discusses preparing packed operands for the inner kernel. This experiment keeps the existing on-disk and repacked layouts.
+- [Upstream Q4_K prefetch proposal #23793](https://github.com/ggml-org/llama.cpp/pull/23793) also explores explicit hints. The paired scale decoder here targets the branch's single-vector AVX2 routine. All measurements above are local.
+
+<details>
+<summary>Reproduce the two-library Qwen2.5 comparison on this host</summary>
+
+Run from the repository root with the existing Release `build/bin/llama-bench` and the local model. The script builds the unchanged and experimental CPU libraries in a private tmpfs directory. It applies the diff only to an exported source tree. Read `avg_ts` from each JSON result and pair consecutive processes. The ratio is always trial divided by control, including reversed rounds.
+
+```bash
+(
+set -euo pipefail
+test "$(stat -f -c %T /tmp)" = tmpfs
+work=$(mktemp -d /tmp/llama-q4-pipeline-XXXXXXXX)
+trap 'rm -r -- "$work"' EXIT
+export TMPDIR="$work" TEMP="$work" TMP="$work" XDG_CACHE_HOME="$work/cache"
+mkdir "$work/src" "$work/control" "$work/ahead"
+git archive b3ae74f | tar -xf - -C "$work/src"
+awk '/^```diff$/ { copy=1; next } copy && /^```$/ { exit } copy' RESEARCH_HISTORY.md > "$work/changes.diff"
+cmake -S "$work/src" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+    -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DGGML_CCACHE=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+for version in control ahead; do
+    if test "$version" = ahead; then
+        (cd "$work/src" && git apply --no-index "$work/changes.diff")
+    fi
+    cmake --build "$work/build" --target ggml-cpu -j 6
+    cp -L "$work/build/bin/libggml-cpu.so.1" "$work/$version/"
+done
+model="$HOME/models/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf"
+bench=(build/bin/llama-bench -m "$model" -ngl 0 -lm none --repack 1 -p 0 -r 3 -o json)
+for placement in one sixteen; do
+    for repeat in 1 2 3; do
+        for version in control ahead ahead control; do
+            export LD_LIBRARY_PATH="$work/$version:$PWD/build/bin"
+            echo "$placement $repeat $version"
+            if test "$placement" = one; then
+                numactl --physcpubind=4 --membind=0 "${bench[@]}" -t 1 -n 24
+            else
+                numactl --interleave=0,1 "${bench[@]}" -t 16 -n 40
+            fi
+        done
+    done
+done
+)
+```
+
+</details>
+
+<details>
+<summary>Optional experimental patch for b3ae74f</summary>
+
+The patch changes the metadata preparation and its order. For an immediate-use control, move each `gemv_q4_K_prepare` call directly above the matching sub-dot. The experimental version below produced the same x86 object code for this kernel as the timed prototype. A clean archive rebuild matched the instruction sequence after normalizing constant addresses.
+
+```diff
+--- a/ggml/src/ggml-cpu/arch/x86/repack.cpp
++++ b/ggml/src/ggml-cpu/arch/x86/repack.cpp
+@@ -1566,12 +1566,24 @@
+
+ #if defined(__AVX2__)
+
+-static inline __m128i gemv_q4_K_scales(const uint8_t * src) {
+-    uint32_t words[3];
+-    memcpy(words, src, sizeof(words));
+-    const uint32_t scales = (words[2] & 0x0f0f0f0fu) | ((words[0] >> 2) & 0x30303030u);
+-    const uint32_t mins = ((words[2] >> 4) & 0x0f0f0f0fu) | ((words[1] >> 2) & 0x30303030u);
+-    return _mm_set_epi32(mins, words[1] & 0x3f3f3f3fu, scales, words[0] & 0x3f3f3f3fu);
++static inline __m256i gemv_q4_K_scales(const uint8_t * src) {
++    // The two lanes read bytes 0..15 and 8..23 of the same group.
++    const __m256i pair = _mm256_inserti128_si256(
++            _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *) src)),
++            _mm_loadu_si128((const __m128i *) (src + 8)), 1);
++    // Each lane needs the first two words twice and the two nibbles of the last word.
++    const __m256i ab = _mm256_shuffle_epi8(pair, _mm256_setr_epi32(
++        0x03020100, 0x03020100, 0x07060504, 0x07060504,
++        0x07060504, 0x07060504, 0x0b0a0908, 0x0b0a0908));
++    const __m256i c = _mm256_shuffle_epi8(pair, _mm256_setr_epi32(
++        -1, 0x0b0a0908, -1, 0x0b0a0908, -1, 0x0f0e0d0c, -1, 0x0f0e0d0c));
++    const __m256i high = _mm256_and_si256(_mm256_srlv_epi32(ab,
++        _mm256_setr_epi32(0, 2, 0, 2, 0, 2, 0, 2)),
++        _mm256_setr_epi32(0x3f3f3f3f, 0x30303030, 0x3f3f3f3f, 0x30303030,
++                          0x3f3f3f3f, 0x30303030, 0x3f3f3f3f, 0x30303030));
++    const __m256i low = _mm256_and_si256(_mm256_srlv_epi32(c,
++        _mm256_setr_epi32(0, 0, 0, 4, 0, 0, 0, 4)), _mm256_set1_epi8(15));
++    return _mm256_or_si256(high, low);
+ }
+
+ template <bool wide>
+@@ -1623,26 +1635,37 @@
+     return _mm256_add_epi32(_mm256_madd_epi16(lo, scales_0), _mm256_madd_epi16(hi, scales_1));
+ }
+
++struct gemv_q4_K_params {
++    __m256i scales_0;
++    __m256i scales_1;
++    __m256i mins_01;
++};
++
++static inline gemv_q4_K_params gemv_q4_K_prepare(const block_q4_Kx8 * b, int64_t sb) {
++    // rearrange the scales into lane order and widen to 16-bit
++    const __m128i scalemask = _mm_set_epi8(7, 7, 6, 6, 3, 3, 2, 2, 5, 5, 4, 4, 1, 1, 0, 0);
++    const __m256i decoded = gemv_q4_K_scales(b->scales + 24 * sb);
++    const __m128i mins_and_scales_0 = _mm256_castsi256_si128(decoded);
++    const __m256i scales_0 = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(mins_and_scales_0, scalemask));
++
++    const __m128i mins_and_scales_1 = _mm256_extracti128_si256(decoded, 1);
++    const __m256i scales_1 = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(mins_and_scales_1, scalemask));
++
++    // mins of the two sub-blocks, placed side by side
++    const __m256i mins_01 = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(_mm_shuffle_epi32(mins_and_scales_0, 78), _mm_shuffle_epi32(mins_and_scales_1, 78)));
++
++    return {scales_0, scales_1, mins_01};
++}
++
+ template <bool wide>
+ static inline void gemv_q4_K_8x8_sub_dot_avx2(const block_q4_Kx8 * GGML_RESTRICT b,
+         const block_q8_K * GGML_RESTRICT a, const int64_t sb, const __m256i q8s,
+-        __m256i * GGML_RESTRICT iacc, __m256i * GGML_RESTRICT iacc_min) {
+-
+-    // rearrange the scales into lane order and widen to 16-bit
+-    const __m128i scalemask = _mm_set_epi8(7, 7, 6, 6, 3, 3, 2, 2, 5, 5, 4, 4, 1, 1, 0, 0);
+-    const __m128i mins_and_scales_0 = gemv_q4_K_scales(b->scales + 24 * sb);
+-    const __m256i scales_0 = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(mins_and_scales_0, scalemask));
+-
+-    const __m128i mins_and_scales_1 = gemv_q4_K_scales(b->scales + 24 * sb + 12);
+-    const __m256i scales_1 = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(mins_and_scales_1, scalemask));
+-
+-    // mins of the two sub-blocks, placed side by side
+-    const __m256i mins_01 = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(_mm_shuffle_epi32(mins_and_scales_0, 78), _mm_shuffle_epi32(mins_and_scales_1, 78)));
+-
+-    const __m256i products = gemv_q4_K_8x8_products<wide>(b, a, sb, scales_0, scales_1);
++        gemv_q4_K_params data, __m256i * GGML_RESTRICT iacc, __m256i * GGML_RESTRICT iacc_min) {
++
++    const __m256i products = gemv_q4_K_8x8_products<wide>(b, a, sb, data.scales_0, data.scales_1);
+
+     // multiply the Q8_K block sums (bsums) by the Q4_K mins
+-    const __m256i iacc_min_sb = _mm256_madd_epi16(_mm256_shuffle_epi32(q8s, 0), mins_01);
++    const __m256i iacc_min_sb = _mm256_madd_epi16(_mm256_shuffle_epi32(q8s, 0), data.mins_01);
+
+     *iacc     = _mm256_add_epi32(*iacc,     products);
+     *iacc_min = _mm256_add_epi32(*iacc_min, iacc_min_sb);
+@@ -1661,10 +1684,15 @@
+     __m256i iacc     = _mm256_setzero_si256();
+     __m256i iacc_min = _mm256_setzero_si256();
+
+-    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 0, q8s,                          &iacc, &iacc_min);
+-    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 1, _mm256_bsrli_epi128(q8s, 4),  &iacc, &iacc_min);
+-    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 2, _mm256_bsrli_epi128(q8s, 8),  &iacc, &iacc_min);
+-    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 3, _mm256_bsrli_epi128(q8s, 12), &iacc, &iacc_min);
++    // Prepare the next group before using the current one.
++    const gemv_q4_K_params p0 = gemv_q4_K_prepare(b, 0);
++    const gemv_q4_K_params p1 = gemv_q4_K_prepare(b, 1);
++    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 0, q8s,                          p0, &iacc, &iacc_min);
++    const gemv_q4_K_params p2 = gemv_q4_K_prepare(b, 2);
++    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 1, _mm256_bsrli_epi128(q8s, 4),  p1, &iacc, &iacc_min);
++    const gemv_q4_K_params p3 = gemv_q4_K_prepare(b, 3);
++    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 2, _mm256_bsrli_epi128(q8s, 8),  p2, &iacc, &iacc_min);
++    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 3, _mm256_bsrli_epi128(q8s, 12), p3, &iacc, &iacc_min);
+
+     const __m256 row_scale_f32 = _mm256_set1_ps(a->d);
+
+```
+
+</details>
