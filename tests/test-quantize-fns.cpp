@@ -427,6 +427,42 @@ static int test_vec_dot_q8_0_endpoints() {
     return 0;
 }
 
+static int test_packed_row_callbacks(ggml_type type, const float * input) {
+    const auto * traits = ggml_get_type_traits(type);
+    if (!traits->from_float_ref && !traits->to_float) {
+        return 0;
+    }
+
+    constexpr int blocks = 3;
+    const int64_t k = traits->blck_size;
+    const int64_t n = blocks * k;
+    const size_t bytes = ggml_row_size(type, n);
+    std::vector<uint8_t> row(bytes + 1), parts(bytes + 1);
+    row.back() = parts.back() = 0x55;
+    if (traits->from_float_ref) {
+        traits->from_float_ref(input, row.data(), n);
+        for (int i = 0; i < blocks; ++i) {
+            traits->from_float_ref(input + i*k, parts.data() + i*traits->type_size, k);
+        }
+        if (row != parts || row.back() != 0x55) {
+            fprintf(stderr, "%s: packed row or padding mismatch\n", ggml_type_name(type));
+            return 1;
+        }
+    }
+    if (traits->to_float) {
+        std::vector<float> whole(n + 1, INFINITY), split(n + 1, INFINITY);
+        traits->to_float(row.data(), whole.data(), n);
+        for (int i = 0; i < blocks; ++i) {
+            traits->to_float(row.data() + i*traits->type_size, split.data() + i*k, k);
+        }
+        if (whole != split || whole.back() != INFINITY || !std::isfinite(whole[n - 1])) {
+            fprintf(stderr, "%s: unpacked row or padding mismatch\n", ggml_type_name(type));
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int test_vec_dot_q(bool verbose) {
     int num_failed = 0;
 
@@ -457,6 +493,7 @@ static int test_vec_dot_q(bool verbose) {
         printf("Testing %s\n", ggml_type_name((ggml_type) i));
         ggml_quantize_init(ei);
 
+        num_failed += test_packed_row_callbacks(type, test_data.data());
         if (qfns_cpu->from_float && qfns->to_float) {
             const float total_error = total_quantization_error(qfns, qfns_cpu, test_size, test_data.data());
             const float max_quantization_error =

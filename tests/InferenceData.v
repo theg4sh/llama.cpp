@@ -700,3 +700,20 @@ Theorem operands t n i :
 Proof. intros. destruct t; cbn; intuition congruence || lia. Qed.
 
 End RowCallbacks.
+
+Module PackedRows.
+
+(* Conversion takes an element count. Storage uses complete blocks. *)
+Theorem extent blocks elements bytes i :
+  0 < elements -> 0 < bytes -> 0 <= i < blocks ->
+  let count := blocks * elements in
+  bytes * count / elements = bytes * blocks /\
+  0 <= i*bytes /\ (i+1)*bytes <= bytes*blocks /\
+  (i+1)*elements*4 <= count*4.
+Proof.
+  intros E B I count. split.
+  - unfold count. rewrite Z.mul_assoc. apply Z.div_mul. lia.
+  - unfold count. nia.
+Qed.
+
+End PackedRows.

@@ -638,6 +638,52 @@ FILE * ggml_fopen(const char * fname, const char * mode) {
 
 }
 
+// Keep the typed functions and pass data pointers through the trait interface.
+#define GGML_TO_FLOAT_ADAPTER(fn) \
+    static void fn##_adapter(const void * x, float * y, int64_t n) { fn(x, y, n); }
+#define GGML_FROM_FLOAT_ADAPTER(fn) \
+    static void fn##_adapter(const float * x, void * y, int64_t n) { fn(x, y, n); }
+#define GGML_ROW_ADAPTERS(type) \
+    GGML_TO_FLOAT_ADAPTER(dequantize_row_##type) \
+    GGML_FROM_FLOAT_ADAPTER(quantize_row_##type##_ref)
+
+GGML_TO_FLOAT_ADAPTER(ggml_fp16_to_fp32_row)
+GGML_FROM_FLOAT_ADAPTER(ggml_fp32_to_fp16_row)
+GGML_TO_FLOAT_ADAPTER(ggml_bf16_to_fp32_row)
+GGML_FROM_FLOAT_ADAPTER(ggml_fp32_to_bf16_row_ref)
+GGML_ROW_ADAPTERS(q1_0)
+GGML_ROW_ADAPTERS(q2_0)
+GGML_ROW_ADAPTERS(q4_0)
+GGML_ROW_ADAPTERS(q4_1)
+GGML_ROW_ADAPTERS(q5_0)
+GGML_ROW_ADAPTERS(q5_1)
+GGML_ROW_ADAPTERS(q8_0)
+GGML_FROM_FLOAT_ADAPTER(quantize_row_q8_1_ref)
+GGML_ROW_ADAPTERS(mxfp4)
+GGML_ROW_ADAPTERS(nvfp4)
+GGML_ROW_ADAPTERS(f8_e4m3)
+GGML_ROW_ADAPTERS(q2_K)
+GGML_ROW_ADAPTERS(q3_K)
+GGML_ROW_ADAPTERS(q4_K)
+GGML_ROW_ADAPTERS(q5_K)
+GGML_ROW_ADAPTERS(q6_K)
+GGML_TO_FLOAT_ADAPTER(dequantize_row_iq2_xxs)
+GGML_TO_FLOAT_ADAPTER(dequantize_row_iq2_xs)
+GGML_ROW_ADAPTERS(iq3_xxs)
+GGML_ROW_ADAPTERS(iq3_s)
+GGML_ROW_ADAPTERS(iq2_s)
+GGML_TO_FLOAT_ADAPTER(dequantize_row_iq1_s)
+GGML_TO_FLOAT_ADAPTER(dequantize_row_iq1_m)
+GGML_ROW_ADAPTERS(iq4_nl)
+GGML_ROW_ADAPTERS(iq4_xs)
+GGML_ROW_ADAPTERS(tq1_0)
+GGML_ROW_ADAPTERS(tq2_0)
+GGML_ROW_ADAPTERS(ptq1_0)
+
+#undef GGML_ROW_ADAPTERS
+#undef GGML_FROM_FLOAT_ADAPTER
+#undef GGML_TO_FLOAT_ADAPTER
+
 static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
     [GGML_TYPE_I8] = {
         .type_name                = "i8",
@@ -680,40 +726,40 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .blck_size                = 1,
         .type_size                = sizeof(ggml_fp16_t),
         .is_quantized             = false,
-        .to_float                 = (ggml_to_float_t) ggml_fp16_to_fp32_row,
-        .from_float_ref           = (ggml_from_float_t) ggml_fp32_to_fp16_row,
+        .to_float                 = ggml_fp16_to_fp32_row_adapter,
+        .from_float_ref           = ggml_fp32_to_fp16_row_adapter,
     },
     [GGML_TYPE_Q1_0] = {
         .type_name                = "q1_0",
         .blck_size                = QK1_0,
         .type_size                = sizeof(block_q1_0),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_q1_0,
-        .from_float_ref           = (ggml_from_float_t) quantize_row_q1_0_ref,
+        .to_float                 = dequantize_row_q1_0_adapter,
+        .from_float_ref           = quantize_row_q1_0_ref_adapter,
     },
     [GGML_TYPE_Q2_0] = {
         .type_name                = "q2_0",
         .blck_size                = QK2_0,
         .type_size                = sizeof(block_q2_0),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_q2_0,
-        .from_float_ref           = (ggml_from_float_t) quantize_row_q2_0_ref,
+        .to_float                 = dequantize_row_q2_0_adapter,
+        .from_float_ref           = quantize_row_q2_0_ref_adapter,
     },
     [GGML_TYPE_Q4_0] = {
         .type_name                = "q4_0",
         .blck_size                = QK4_0,
         .type_size                = sizeof(block_q4_0),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_q4_0,
-        .from_float_ref           = (ggml_from_float_t) quantize_row_q4_0_ref,
+        .to_float                 = dequantize_row_q4_0_adapter,
+        .from_float_ref           = quantize_row_q4_0_ref_adapter,
     },
     [GGML_TYPE_Q4_1] = {
         .type_name                = "q4_1",
         .blck_size                = QK4_1,
         .type_size                = sizeof(block_q4_1),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_q4_1,
-        .from_float_ref           = (ggml_from_float_t) quantize_row_q4_1_ref,
+        .to_float                 = dequantize_row_q4_1_adapter,
+        .from_float_ref           = quantize_row_q4_1_ref_adapter,
     },
     [4] = { // GGML_TYPE_Q4_2
         .type_name                = "REMOVED",
@@ -732,102 +778,102 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .blck_size                = QK5_0,
         .type_size                = sizeof(block_q5_0),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_q5_0,
-        .from_float_ref           = (ggml_from_float_t) quantize_row_q5_0_ref,
+        .to_float                 = dequantize_row_q5_0_adapter,
+        .from_float_ref           = quantize_row_q5_0_ref_adapter,
     },
     [GGML_TYPE_Q5_1] = {
         .type_name                = "q5_1",
         .blck_size                = QK5_1,
         .type_size                = sizeof(block_q5_1),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_q5_1,
-        .from_float_ref           = (ggml_from_float_t) quantize_row_q5_1_ref,
+        .to_float                 = dequantize_row_q5_1_adapter,
+        .from_float_ref           = quantize_row_q5_1_ref_adapter,
     },
     [GGML_TYPE_Q8_0] = {
         .type_name                = "q8_0",
         .blck_size                = QK8_0,
         .type_size                = sizeof(block_q8_0),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_q8_0,
-        .from_float_ref           = (ggml_from_float_t) quantize_row_q8_0_ref,
+        .to_float                 = dequantize_row_q8_0_adapter,
+        .from_float_ref           = quantize_row_q8_0_ref_adapter,
     },
     [GGML_TYPE_Q8_1] = {
         .type_name                = "q8_1",
         .blck_size                = QK8_1,
         .type_size                = sizeof(block_q8_1),
         .is_quantized             = true,
-        .from_float_ref           = (ggml_from_float_t) quantize_row_q8_1_ref,
+        .from_float_ref           = quantize_row_q8_1_ref_adapter,
     },
     [GGML_TYPE_MXFP4] = {
         .type_name                = "mxfp4",
         .blck_size                = QK_MXFP4,
         .type_size                = sizeof(block_mxfp4),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_mxfp4,
-        .from_float_ref           = (ggml_from_float_t)quantize_row_mxfp4_ref,
+        .to_float                 = dequantize_row_mxfp4_adapter,
+        .from_float_ref           = quantize_row_mxfp4_ref_adapter,
     },
     [GGML_TYPE_NVFP4] = {
         .type_name                = "nvfp4",
         .blck_size                = QK_NVFP4,
         .type_size                = sizeof(block_nvfp4),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_nvfp4,
-        .from_float_ref           = (ggml_from_float_t)quantize_row_nvfp4_ref,
+        .to_float                 = dequantize_row_nvfp4_adapter,
+        .from_float_ref           = quantize_row_nvfp4_ref_adapter,
     },
     [GGML_TYPE_F8_E4M3] = {
         .type_name                = "f8_e4m3",
         .blck_size                = 1,
         .type_size                = sizeof(ggml_fp8_e4m3_t),
         .is_quantized             = false,
-        .to_float                 = (ggml_to_float_t) dequantize_row_f8_e4m3,
-        .from_float_ref           = (ggml_from_float_t) quantize_row_f8_e4m3_ref,
+        .to_float                 = dequantize_row_f8_e4m3_adapter,
+        .from_float_ref           = quantize_row_f8_e4m3_ref_adapter,
     },
     [GGML_TYPE_Q2_K] = {
         .type_name                = "q2_K",
         .blck_size                = QK_K,
         .type_size                = sizeof(block_q2_K),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_q2_K,
-        .from_float_ref           = (ggml_from_float_t) quantize_row_q2_K_ref,
+        .to_float                 = dequantize_row_q2_K_adapter,
+        .from_float_ref           = quantize_row_q2_K_ref_adapter,
     },
     [GGML_TYPE_Q3_K] = {
         .type_name                = "q3_K",
         .blck_size                = QK_K,
         .type_size                = sizeof(block_q3_K),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_q3_K,
-        .from_float_ref           = (ggml_from_float_t) quantize_row_q3_K_ref,
+        .to_float                 = dequantize_row_q3_K_adapter,
+        .from_float_ref           = quantize_row_q3_K_ref_adapter,
     },
     [GGML_TYPE_Q4_K] = {
         .type_name                = "q4_K",
         .blck_size                = QK_K,
         .type_size                = sizeof(block_q4_K),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_q4_K,
-        .from_float_ref           = (ggml_from_float_t) quantize_row_q4_K_ref,
+        .to_float                 = dequantize_row_q4_K_adapter,
+        .from_float_ref           = quantize_row_q4_K_ref_adapter,
     },
     [GGML_TYPE_Q5_K] = {
         .type_name                = "q5_K",
         .blck_size                = QK_K,
         .type_size                = sizeof(block_q5_K),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_q5_K,
-        .from_float_ref           = (ggml_from_float_t) quantize_row_q5_K_ref,
+        .to_float                 = dequantize_row_q5_K_adapter,
+        .from_float_ref           = quantize_row_q5_K_ref_adapter,
     },
     [GGML_TYPE_Q6_K] = {
         .type_name                = "q6_K",
         .blck_size                = QK_K,
         .type_size                = sizeof(block_q6_K),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_q6_K,
-        .from_float_ref           = (ggml_from_float_t) quantize_row_q6_K_ref,
+        .to_float                 = dequantize_row_q6_K_adapter,
+        .from_float_ref           = quantize_row_q6_K_ref_adapter,
     },
     [GGML_TYPE_IQ2_XXS] = {
         .type_name                = "iq2_xxs",
         .blck_size                = QK_K,
         .type_size                = sizeof(block_iq2_xxs),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_iq2_xxs,
+        .to_float                 = dequantize_row_iq2_xxs_adapter,
         .from_float_ref           = NULL,
     },
     [GGML_TYPE_IQ2_XS] = {
@@ -835,7 +881,7 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .blck_size                = QK_K,
         .type_size                = sizeof(block_iq2_xs),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_iq2_xs,
+        .to_float                 = dequantize_row_iq2_xs_adapter,
         .from_float_ref           = NULL,
     },
     [GGML_TYPE_IQ3_XXS] = {
@@ -843,31 +889,31 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .blck_size                = QK_K,
         .type_size                = sizeof(block_iq3_xxs),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_iq3_xxs,
-        .from_float_ref           = (ggml_from_float_t)quantize_row_iq3_xxs_ref,
+        .to_float                 = dequantize_row_iq3_xxs_adapter,
+        .from_float_ref           = quantize_row_iq3_xxs_ref_adapter,
     },
     [GGML_TYPE_IQ3_S] = {
         .type_name                = "iq3_s",
         .blck_size                = QK_K,
         .type_size                = sizeof(block_iq3_s),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_iq3_s,
-        .from_float_ref           = (ggml_from_float_t)quantize_row_iq3_s_ref,
+        .to_float                 = dequantize_row_iq3_s_adapter,
+        .from_float_ref           = quantize_row_iq3_s_ref_adapter,
     },
     [GGML_TYPE_IQ2_S] = {
         .type_name                = "iq2_s",
         .blck_size                = QK_K,
         .type_size                = sizeof(block_iq2_s),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_iq2_s,
-        .from_float_ref           = (ggml_from_float_t)quantize_row_iq2_s_ref,
+        .to_float                 = dequantize_row_iq2_s_adapter,
+        .from_float_ref           = quantize_row_iq2_s_ref_adapter,
     },
     [GGML_TYPE_IQ1_S] = {
         .type_name                = "iq1_s",
         .blck_size                = QK_K,
         .type_size                = sizeof(block_iq1_s),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_iq1_s,
+        .to_float                 = dequantize_row_iq1_s_adapter,
         .from_float_ref           = NULL,
     },
     [GGML_TYPE_IQ1_M] = {
@@ -875,7 +921,7 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .blck_size                = QK_K,
         .type_size                = sizeof(block_iq1_m),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_iq1_m,
+        .to_float                 = dequantize_row_iq1_m_adapter,
         .from_float_ref           = NULL,
     },
     [GGML_TYPE_IQ4_NL] = {
@@ -883,16 +929,16 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .blck_size                = QK4_NL,
         .type_size                = sizeof(block_iq4_nl),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_iq4_nl,
-        .from_float_ref           = (ggml_from_float_t)quantize_row_iq4_nl_ref,
+        .to_float                 = dequantize_row_iq4_nl_adapter,
+        .from_float_ref           = quantize_row_iq4_nl_ref_adapter,
     },
     [GGML_TYPE_IQ4_XS] = {
         .type_name                = "iq4_xs",
         .blck_size                = QK_K,
         .type_size                = sizeof(block_iq4_xs),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_iq4_xs,
-        .from_float_ref           = (ggml_from_float_t)quantize_row_iq4_xs_ref,
+        .to_float                 = dequantize_row_iq4_xs_adapter,
+        .from_float_ref           = quantize_row_iq4_xs_ref_adapter,
     },
     [GGML_TYPE_Q8_K] = {
         .type_name                = "q8_K",
@@ -905,8 +951,8 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .blck_size                = 1,
         .type_size                = sizeof(ggml_bf16_t),
         .is_quantized             = false,
-        .to_float                 = (ggml_to_float_t) ggml_bf16_to_fp32_row,
-        .from_float_ref           = (ggml_from_float_t) ggml_fp32_to_bf16_row_ref,
+        .to_float                 = ggml_bf16_to_fp32_row_adapter,
+        .from_float_ref           = ggml_fp32_to_bf16_row_ref_adapter,
     },
     [31] = { // GGML_TYPE_Q4_0_4_4
         .type_name                = "TYPE_Q4_0_4_4 REMOVED, use Q4_0 with runtime repacking",
@@ -931,24 +977,24 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .blck_size                = QK_K,
         .type_size                = sizeof(block_tq1_0),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_tq1_0,
-        .from_float_ref           = (ggml_from_float_t) quantize_row_tq1_0_ref,
+        .to_float                 = dequantize_row_tq1_0_adapter,
+        .from_float_ref           = quantize_row_tq1_0_ref_adapter,
     },
     [GGML_TYPE_TQ2_0] = {
         .type_name                = "tq2_0",
         .blck_size                = QK_K,
         .type_size                = sizeof(block_tq2_0),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_tq2_0,
-        .from_float_ref           = (ggml_from_float_t) quantize_row_tq2_0_ref,
+        .to_float                 = dequantize_row_tq2_0_adapter,
+        .from_float_ref           = quantize_row_tq2_0_ref_adapter,
     },
     [GGML_TYPE_PTQ1_0] = {
         .type_name                = "ptq1_0",
         .blck_size                = QK_PTQ1_0,
         .type_size                = sizeof(block_ptq1_0),
         .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_ptq1_0,
-        .from_float_ref           = (ggml_from_float_t) quantize_row_ptq1_0_ref,
+        .to_float                 = dequantize_row_ptq1_0_adapter,
+        .from_float_ref           = quantize_row_ptq1_0_ref_adapter,
     },
     [36] = { // GGML_TYPE_IQ4_NL_4_4
         .type_name                = "TYPE_IQ4_NL_4_4 REMOVED, use IQ4_NL with runtime repacking",

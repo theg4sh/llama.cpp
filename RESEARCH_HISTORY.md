@@ -1350,7 +1350,7 @@ To repeat on a system with Python wheels for both solvers, use a tmpfs directory
     python3 -m venv "$work/venv"
     bin="$work/venv/bin"
     "$bin/python" -m pip install --no-cache-dir --only-binary=:all: z3-solver==4.16.0.0 bitwuzla==0.11.1
-    for spec in DecodeKernels:7 CpuSyscalls:4 CpuKernels:29 PageFaults:6 InferenceData:29; do
+    for spec in DecodeKernels:7 CpuSyscalls:4 CpuKernels:29 PageFaults:6 InferenceData:30; do
         proof=tests/${spec%:*}.smt2
         pairs=${spec#*:}
         timeout 135 "$bin/z3" "$proof" >"$work/z3"
@@ -2278,3 +2278,25 @@ Clang with UBSan stopped in the routed matrix path when the CPU trait called `gg
 [RowCallbacks](tests/InferenceData.v) proves bounds for a final short chunk and the byte widths of both operands. Checks 26 and 27 of [InferenceData.smt2](tests/InferenceData.smt2) cover these calculations with a 33-element witness. Both solvers rejected a change that wrote one extra element and another that read the F16 right operand as half precision. These checks cover indexing. The compiler and UBSan check the callback types.
 
 The new [test-quantize-fns](tests/test-quantize-fns.cpp) cases compare each output including untouched padding against the typed function. They use small integers for exact dot products. On NPS2 all 80 routed cases passed with address and undefined behavior sanitizers. The Release build passed all 81 CTest tests. The full sanitized quantization test then found the same kind of mismatch in the separate shared row table, starting at `dequantize_row_f8_e4m3`.
+
+### Shared conversion table
+
+The [shared table](ggml/src/ggml.c) used the same pointer casts for typed conversion functions. Reports covered F16, F8_E4M3, Q2_K and PTQ1_0. Small local C adapters now forward the same pointers and element count. Public signatures, null entries, quantization math and GGUF layouts are unchanged. Replaying the Clang compile commands with `-fsyntax-only -Werror=cast-function-type-strict -Werror=incompatible-function-pointer-types -ferror-limit=0` gave 55 cast diagnostics in `ggml.c` and seven in `ggml-cpu.c` at `2233690`, then zero in either file after both fixes.
+
+The new test calls each populated direction for three blocks and compares it with three single-block calls, including a guard after each row. This also covers Q8_1 with no decoder and four IQ formats with no reference encoder. [PackedRows.extent](tests/InferenceData.v) proves the size identity and byte ranges for any positive block size and width with complete blocks. [Query 28](tests/InferenceData.smt2) checks the three-block test with 64-bit arithmetic, 1-512 bytes per block and power-of-two widths from 1 to 256 elements. Z3 and Bitwuzla both caught a one-block overrun.
+
+The two sanitizer tests below passed on the physical NPS2 host with Clang 23.1.7 and the pthread backend. The native OpenMP Release build passed 81 of 81 CTest tests. The full [proof suite](#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) gave 76 witness and violation pairs per solver. Rocq checked all four kernel and memory modules without axioms.
+
+```bash
+(
+    set -eu
+    test "$(stat -fc %T /tmp)" = tmpfs
+    tmp=$(mktemp -d /tmp/llama-callbacks-XXXXXXXX)
+    export TMPDIR="$tmp" TMP="$tmp" TEMP="$tmp"
+    CC=clang CXX=clang++ cmake -S . -B "$tmp/san" -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS_DEBUG="-O1 -g1" -DCMAKE_CXX_FLAGS_DEBUG="-O1 -g1" -DGGML_NATIVE=ON -DGGML_OPENMP=OFF -DGGML_CCACHE=OFF -DGGML_SANITIZE_ADDRESS=ON -DGGML_SANITIZE_UNDEFINED=ON -DLLAMA_SANITIZE_ADDRESS=ON -DLLAMA_SANITIZE_UNDEFINED=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_TESTS=ON
+    cmake --build "$tmp/san" --target test-tiled-mulmat test-quantize-fns --parallel 16
+    export ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+    "$tmp/san/bin/test-tiled-mulmat" --numa
+    "$tmp/san/bin/test-quantize-fns"
+)
+```

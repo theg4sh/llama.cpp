@@ -58,7 +58,7 @@ The CPU library and launcher defaults remain unchanged by these experiments. All
 
 ## CPU kernels and correctness fixes
 
-Clang UBSan caught a call through the wrong function type while converting routed F32 inputs. The CPU table now uses matching callbacks for F32, F16, BF16 and I32. [test-quantize-fns](tests/test-quantize-fns.cpp) compares 33-element rows and padding with direct conversion and checks the dot products. The [row callback proofs](tests/InferenceData.v) cover tail lengths and operand widths. They do not prove C function type compatibility.
+Clang UBSan caught a call through the wrong function type while converting routed F32 inputs. The CPU table now uses matching callbacks for F32, F16, BF16 and I32. [test-quantize-fns](tests/test-quantize-fns.cpp) compares 33-element rows and padding with direct conversion and checks the dot products. The [row callback proofs](tests/InferenceData.v) cover tail lengths and operand widths. The [shared conversion table](RESEARCH_HISTORY.md#shared-conversion-table) also gained typed adapters and three-block tests for every populated direction. Clang diagnosed 62 incompatible casts at `2233690` and zero in the updated tables. Both sanitizer tests passed. The proofs do not establish C function type compatibility.
 
 | Work | What changed | Measured effect |
 | --- | --- | --- |
@@ -132,9 +132,9 @@ Rocq/Coq specifications cover [routing, block order and slot reuse](tests/CpuKer
 | [Syscalls](tests/CpuSyscalls.smt2) | 4 | Barrier generations, publication and incomplete page-hint retries, checked before the runtime changes |
 | [x86 kernels](tests/CpuKernels.smt2) | 29 | Packed codes, signed products, saturation, scales and minima, lane order, input addresses, BF16 and F32 indexing, Q2_K shift schedules and Q4_K shuffle limits, full-range Q8_0 reconstruction, lookahead bounds, cache lines, overlapping Q4_K loads and scale decoding, SSSE3 pair and tail bounds |
 | [Page faults](tests/PageFaults.smt2) | 6 | Page coverage and merging, incomplete replies, first use without eviction, page counts and batch size limits |
-| [Inference data](tests/InferenceData.smt2) | 29 | Row callbacks, NUMA partitions, draft verification, quality limits, expert windows, Q4_0 crossings, private activations, routing, workspace, routed counts, split KV traversal, file and view bounds, transfer ownership, rollback, output addresses, cache lines, setup cost and destination width |
+| [Inference data](tests/InferenceData.smt2) | 30 | Packed row sizes, row callbacks, NUMA partitions, draft verification, quality limits, expert windows, Q4_0 crossings, private activations, routing, workspace, routed counts, split KV traversal, file and view bounds, transfer ownership, rollback, output addresses, cache lines, setup cost and destination width |
 
-Both solvers passed all 75 pairs. They detected the 36 earlier deliberate errors, three in the updated Q4_K and Q8_0 checks, seven in the pipeline checks, two in the SSSE3 bounds and 30 in the inference data checks. Rocq checked `CpuKernels.v`, `DecodeKernels.v`, [PageFaults.v](tests/PageFaults.v) and [InferenceData.v](tests/InferenceData.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
+Both solvers passed all 76 pairs. They detected the 36 earlier deliberate errors, three in the updated Q4_K and Q8_0 checks, seven in the pipeline checks, two in the SSSE3 bounds and 31 in the inference data checks. Rocq checked `CpuKernels.v`, `DecodeKernels.v`, [PageFaults.v](tests/PageFaults.v) and [InferenceData.v](tests/InferenceData.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
 
 **[Production AVX2 kernels](RESEARCH_HISTORY.md#production-avx2-kernels-2026-12-20).** The following changes require no flags. The speed figures compare paired runs on the EPYC host. The research log gives separate stock benchmark results.
 
