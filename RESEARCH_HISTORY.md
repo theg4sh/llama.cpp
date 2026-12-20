@@ -1350,7 +1350,7 @@ To repeat on a system with Python wheels for both solvers, use a tmpfs directory
     python3 -m venv "$work/venv"
     bin="$work/venv/bin"
     "$bin/python" -m pip install --no-cache-dir --only-binary=:all: z3-solver==4.16.0.0 bitwuzla==0.11.1
-    for spec in DecodeKernels:7 CpuSyscalls:4 CpuKernels:29 PageFaults:6 InferenceData:16; do
+    for spec in DecodeKernels:7 CpuSyscalls:4 CpuKernels:29 PageFaults:6 InferenceData:19; do
         proof=tests/${spec%:*}.smt2
         pairs=${spec#*:}
         timeout 135 "$bin/z3" "$proof" >"$work/z3"
@@ -2115,3 +2115,24 @@ With GCC AddressSanitizer and UndefinedBehaviorSanitizer, `test-barrier` and a s
 - Shazeer, [Fast Transformer Decoding](https://arxiv.org/abs/1911.02150), motivates counting distinct KV data separately from the work of each query head.
 - Kwon et al., [PagedAttention](https://arxiv.org/abs/2309.06180), discusses KV allocation and sharing. The local model represents llama.cpp row ownership and rollback independently of a paging algorithm.
 - Linux kernel documentation on [false sharing](https://www.kernel.org/doc/html/latest/kernel-hacking/false-sharing.html) explains why independent writers to adjacent fields can compete for one line. The padded layout was tested and rejected above.
+
+## Qwen4 launch repeat and private activation proof (2026-12-20)
+
+The [earlier launch comparison](#integrated-timing-results) showed a 4.63% loss despite nearly identical results with fixed model addresses. I repeated the eight independent launches on the two-node EPYC 7D12 at `2233690`. The control used only `ggml/src/ggml-cpu/arch/x86/repack.cpp` from the parent of `fcdf365`, recompiled with the same Release flags and relinked with the other CPU objects unchanged. The integrated version used the branch library. The process order was ABBA ABBA, A for control and B for integrated. Select the corresponding directory with `LD_LIBRARY_PATH`.
+
+```bash
+GGML_CPU_NUMA_EXPERTS=1 numactl -i 0,1 build/bin/llama-bench -m "$moe" -ngl 0 -lm none -o jsonl -r 3 -t 32 --numa distribute -p 0 -n 32
+```
+
+| Pair | Control t/s | Integrated t/s | Change |
+| --- | ---: | ---: | ---: |
+| 1 | 17.3419 | 17.4158 | +0.43% |
+| 2 | 17.3710 | 17.4834 | +0.65% |
+| 3 | 17.4595 | 17.3045 | -0.89% |
+| 4 | 17.3279 | 17.4302 | +0.59% |
+
+Median process rates were 17.3565 and 17.4230 t/s. The median paired change was +0.51%. The 4.63% loss did not recur. Four pairs cannot identify what slowed the historical launches. Keep the integrated kernel based on the direct timings, identical outputs and two small end-to-end effects on repeat.
+
+The [cp18d experiment](#cp18d-per-thread-src1-conversion-variant---flat-reverted-2026-12-17t161216z) replicated every converted input. A narrower experiment targets a shared, immutable, one-token gate/up input of at most 2,048 values. Each worker converts the same input to eight or fewer Q8_K blocks on its own stack and walks immutable expert IDs. It advances the row schedule once per live slot, including repeated experts, and skips -1. Only worker zero clears skipped destinations. The graph completion barrier remains required.
+
+[LocalProjection](tests/InferenceData.v) proves that walking slots directly gives the same ordered slot and rank sequence as filtering first, that deterministic local and published conversions give the same products, and that one worker's write preserves another worker's storage. The byte bound uses 256 elements and 292 bytes per block. [Checks 17-19](tests/InferenceData.smt2) model the bound, the rank rotation and worker-indexed storage. Z3 and Bitwuzla returned a witness and excluded violations in each case. Both found violations for a 2,335-byte buffer, rotating on a skipped slot and aliasing a peer's row. These models assume distinct stacks, immutable inputs and unique output slots. They cannot establish those C++ conditions or timing.

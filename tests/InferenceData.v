@@ -458,3 +458,68 @@ Theorem float_into_bf16 count :
 Proof. unfold width. lia. Qed.
 
 End Destination.
+
+Module LocalProjection.
+
+(* Each worker visits the immutable routes in slot order. Only live slots rotate the row schedule. *)
+Definition live (p : Z * Z) := negb (snd p =? -1).
+Fixpoint visit (next : Z -> Z) (routes : list (Z*Z)) (rank : Z) :=
+  match routes with
+  | [] => []
+  | p :: rest =>
+      if live p then (p, rank) :: visit next rest (next rank)
+      else visit next rest rank
+  end.
+
+Theorem compact_walk next routes rank :
+  visit next routes rank = visit next (filter live routes) rank.
+Proof.
+  revert rank. induction routes as [|p rest IH]; intros rank; cbn; auto.
+  destruct (live p) eqn:E; cbn; [rewrite E|]; now rewrite IH.
+Qed.
+
+Theorem stable_slots next routes rank :
+  map fst (visit next routes rank) = filter live routes.
+Proof.
+  revert rank. induction routes as [|p rest IH]; intros rank; cbn; auto.
+  destruct (live p); cbn; now rewrite IH.
+Qed.
+
+(* An inactive slot is zeroed only by worker zero. No active slice can write there. *)
+Theorem skipped next routes rank slot :
+  ~ In (slot, -1) (map fst (visit next routes rank)).
+Proof.
+  rewrite stable_slots. intro H. apply filter_In in H as [_ E]. discriminate.
+Qed.
+
+Section Convert.
+Context {X A B : Type} (convert : X -> A) (product : A -> Z -> B).
+
+Definition local (inputs : Z -> X) (p : (Z*Z)*Z) :=
+  product (convert (inputs (fst (fst p)))) (snd p).
+Definition shared (rows : Z -> A) (p : (Z*Z)*Z) :=
+  product (rows (fst (fst p))) (snd p).
+
+Theorem private_broadcast next routes rank x :
+  map (local (fun _ => x)) (visit next routes rank) =
+  map (shared (fun _ => convert x)) (visit next (filter live routes) rank).
+Proof. rewrite compact_walk. reflexivity. Qed.
+
+Theorem only_owner memory (worker other : Z) x :
+  worker <> other ->
+  let after := fun i => if i =? worker then convert x else memory i in
+  after worker = convert x /\ after other = memory other.
+Proof.
+  intros N after. unfold after. rewrite Z.eqb_refl, (proj2 (Z.eqb_neq other worker) ltac:(congruence)). auto.
+Qed.
+End Convert.
+
+(* One Q8_K block occupies 292 bytes and holds 256 converted values. *)
+Theorem private_extent n block byte :
+  0 < n <= 2048 -> 0 <= block < n / 256 -> 0 <= byte < 292 ->
+  0 <= block*292 + byte < 8*292.
+Proof.
+  intros. assert (n / 256 <= 8) by (apply Z.div_le_upper_bound; lia). lia.
+Qed.
+
+End LocalProjection.
