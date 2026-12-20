@@ -1321,3 +1321,38 @@ For the quiet comparison I used `-p 128 -n 64 -r 5`, with the new build, the pre
 I repeated the [logit checks](#output-checks) on Qwen4 with and without contention. Each 24-step stream matched the corresponding hash above. With CPUs restricted to `0-31,36-44,48-61` the sampled worker masks during backoff covered only the 25 or 30 allowed CPUs of the corresponding node. Setting `OMP_PROC_BIND=false` disabled automatic backoff as expected. I also checked unsplit Qwen4 against the split result.
 
 The regular and non-OpenMP CPU builds passed `test-barrier` and all 48 `test-tiled-mulmat --numa` cases. The regular build passed `--pages` including the expected empty-pool fallback, `test-ngram-map` and all 50 `test-backend-ops test -b CPU -o MUL_MAT_ID -p 'n_mats=13'` cases. The separate device-cache test skipped all 14 cases on CPU.
+
+## Bit-vector proofs with Z3 and Bitwuzla, 2026-12-20
+
+[DecodeKernels.smt2](tests/DecodeKernels.smt2) checks selected quantized arithmetic and scheduling rules from [DecodeKernels.v](tests/DecodeKernels.v) and [CpuKernels.v](tests/CpuKernels.v). It also covers the adaptive worker policy. Each section first requires a witness for an interesting input. It then removes that extra constraint and asks whether any input in the full domain violates the claim. A passing pair is `sat` followed by `unsat`. A timeout, parser error or `unknown` fails the check.
+
+| Code | Property checked | Deliberate error detected by both solvers |
+| --- | --- | --- |
+| `ggml_graph_compute` | The shared eligibility test gives the same decisions as separate single-node and split rules for binding, relaxation, monitoring and restoration. Only eligible split graphs may relax. | Relax whenever eligible |
+| `ggml_worker_contended` | For nonnegative signed 64-bit durations the integer comparison agrees with a strict loss of over 2 ms and over one quarter of elapsed time after preemption. The reference uses 67 bits. | Treat a loss of exactly one quarter as sufficient |
+| `for_expert_slices` and `set_numa_thread_affinity` | For 2-512 workers each local rank is valid. For the EPYC CPU numbering and any 64-bit allowed mask, the node intersection keeps exactly the allowed CPUs on that side. | Include CPU 0 in node 1 |
+| `ggml_mmid_next` | For 1-512 workers, subtracting the extra groups and adding the team size only on wrap gives the unique remainder in range. | Wrap at equality |
+| `dot_q4_0_grouped` product | Unsigned byte magnitude times the sign-adjusted nibble equals the signed product, including activation -128. | Reverse the sign for positive inputs |
+| `dot_q4_0_grouped` accumulation | Each product has magnitude at most 1024. Two products cannot saturate a signed 16-bit pair. Each of four stripes adds two pairs and preserves the 32-bit result when widened. | Subtract the second pair |
+
+Both solvers returned all six expected pairs. In six separate temporary copies I changed one expression at a time as described above. Each solver found a counterexample for precisely the changed property. These are proofs of the encoded fixed-width operations under the stated assumptions. They do not model compiler output, OS scheduling, page placement or model quality. The runtime checks above exercise those implementation boundaries.
+
+To repeat on a system with Python wheels for both solvers, use a tmpfs directory. The Python binding runs Bitwuzla's SMT-LIB parser on the same file that Z3 reads.
+
+```bash
+(
+    set -eu
+    test "$(stat -f -c %T /tmp)" = tmpfs
+    export TMPDIR=/tmp TEMP=/tmp TMP=/tmp
+    work=$(mktemp -d "$TMPDIR/llama-proof-XXXXXXXX")
+    python3 -m venv "$work/venv"
+    bin="$work/venv/bin"
+    "$bin/python" -m pip install --no-cache-dir --only-binary=:all: z3-solver==4.16.0.0 bitwuzla==0.11.1
+    proof=tests/DecodeKernels.smt2
+    "$bin/z3" "$proof" >"$work/z3"
+    "$bin/python" -c 'import sys, bitwuzla as bw; bw.Parser(bw.TermManager(), bw.Options()).parse(sys.argv[1])' "$proof" >"$work/bitwuzla"
+    for i in {1..7}; do printf 'sat\nunsat\n'; done >"$work/expected"
+    diff -u "$work/expected" "$work/z3"
+    diff -u "$work/expected" "$work/bitwuzla"
+)
+```
