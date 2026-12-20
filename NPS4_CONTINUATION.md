@@ -1,6 +1,6 @@
 # Resume the EPYC 7D12 NPS4 test
 
-**Next session**. Continue on `mz32-devel` in `/home/devel/llama.cpp`. Record the physical topology, validate every expert page, repeat the measurements below and add the results to both research files. The owner confirmed NPS2 in firmware on the GIGABYTE MZ32-AR1-00 R50. The four-node layout has passed KVM tests. Physical NPS4 support and speed still require a boot on this CPU.
+Continue on `mz32-devel` in `/home/devel/llama.cpp`. Record the physical topology, validate every page of the routed test tensors, repeat the measurements below and add the results to both research files. The owner confirmed NPS2 in firmware on the GIGABYTE MZ32-AR1-00 R50. The four-node layout has passed KVM tests. Physical NPS4 support and speed still require a boot on this CPU.
 
 ## Physical NPS2 reference
 
@@ -39,7 +39,7 @@ Run the following in a fresh Bash subshell. It checks the local Release build an
 
 ```bash
 (
-    set -eu
+    set -euo pipefail
     for key in online has_cpu has_memory; do
         test "$(cat "/sys/devices/system/node/$key")" = 0-3
     done
@@ -49,7 +49,8 @@ Run the following in a fresh Bash subshell. It checks the local Release build an
     export TMPDIR="$out" TEMP="$out" TMP="$out" OMP_NUM_THREADS=32
     unset LD_LIBRARY_PATH OMP_PROC_BIND OMP_PLACES GOMP_CPU_AFFINITY
     unset GGML_CPU_MOE_AFFINITY GGML_CPU_REPACK_PAGES GGML_CPU_DISABLE_BARRIER_SKIP
-    cmake --build build --parallel 16 --target llama-bench test-tiled-mulmat
+    unset LLAMA_ARG_NUMA LLAMA_ARG_THREADS LLAMA_ARG_REPACK
+    cmake --build build --parallel 16 --target llama-app llama-cli llama-bench test-tiled-mulmat
     ldd build/bin/llama-bench | grep 'libggml-cpu'
     build/bin/test-tiled-mulmat --numa > "$out/pages.log" 2>&1
     grep -F 'across 4 NUMA nodes' "$out/pages.log"
@@ -57,7 +58,10 @@ Run the following in a fresh Bash subshell. It checks the local Release build an
     GGML_CPU_NUMA_EXPERTS=1 ./run-fastest.sh --dry-run qwen4 | grep -F -- '--numa distribute'
     repo="$HOME/.cache/huggingface/hub/models--OpenUncensored--Qwen4-35B-A3B-Uncensored-GGUF"
     model="$repo/snapshots/81a0b3d826fcfb27cdc3a04ee91df94218a451d7/Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf"
-    test -s "$model"
+    test "$(stat -Lc %s "$model")" = 36007915296
+    GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=all build/bin/llama-bench -m "$model" -ngl 0 -lm none -t 32 --numa distribute --poll 100 -fa on -p 0 -n 1 -r 1 --no-warmup -v -o jsonl > "$out/preflight.txt" 2> "$out/preflight.log"
+    grep -F 'across 4 NUMA nodes' "$out/preflight.log"
+    if grep -E 'CPU_REPACK: (failed to bind|existing pages|.*affinity failed)' "$out/preflight.log"; then exit 1; fi
     i=0
     for split in 0 1 1 0; do
         GGML_CPU_NUMA_EXPERTS=$split numactl --interleave=all build/bin/llama-bench -m "$model" -ngl 0 -lm none -t 32 --numa distribute --poll 100 -fa on -p 512 -n 64 -r 3 -o jsonl > "$out/$i-$split.jsonl" 2> "$out/$i-$split.log"
@@ -65,10 +69,13 @@ Run the following in a fresh Bash subshell. It checks the local Release build an
     done
     python3 - "$out" <<'PY'
 import json, pathlib, statistics, sys
-files = sorted(pathlib.Path(sys.argv[1]).glob("*.jsonl"))
+files = [pathlib.Path(sys.argv[1]) / name for name in ("0-0.jsonl", "1-1.jsonl", "2-1.jsonl", "3-0.jsonl")]
 runs = [[json.loads(line) for line in path.read_text().splitlines()] for path in files]
-assert len(runs) == 4 and all(len(run) == 2 for run in runs)
+for run in runs:
+    assert [(r["n_prompt"], r["n_gen"], r["n_depth"]) for r in run] == [(512, 0, 0), (0, 64, 0)]
+    assert all(r["n_threads"] == 32 and r["repack"] and len(r["samples_ts"]) == 3 for r in run)
 for i, label in enumerate(("pp512", "tg64")):
+    print(label, "raw samples", [run[i]["samples_ts"] for run in runs])
     a, b, c, d = (run[i]["avg_ts"] for run in runs)
     print(label, "process means", a, b, c, d)
     print("control", statistics.mean([a,d]), "split", statistics.mean([b,c]))
