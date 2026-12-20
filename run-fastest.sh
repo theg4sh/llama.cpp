@@ -13,6 +13,7 @@ Usage: ./run-fastest.sh [--dry-run] MODEL [serve|cli] [llama arguments...]
 
   qwen4           Qwen4 35B-A3B Q4_K_M           port 18280
   qwen2.5         Qwen2.5 1.5B Q4_K_M            port 18282
+  qwen2.5-short   Qwen2.5 with two draft tokens   port 18283
   gemma           Gemma 4 12B IT QAT Q4_0        port 18284
   glm             GLM-5.3-Flash Q4_K             port 18285
 
@@ -30,6 +31,8 @@ For custom thread counts, also pass --numa distribute.
 On dedicated Linux cores, --poll 100 lets eligible OpenMP graphs spin between operations.
 This reduces wakeups and keeps workers busy. Set OMP_WAIT_POLICY=PASSIVE to prefer sleeping.
 Use --spec-type none to disable speculation or -c N to change the context size.
+qwen2.5-short keeps batched prompts and verifies at most three tokens in a single request.
+Use qwen2.5 for long copies or --spec-type none for the serial decoding path.
 
   ./run-fastest.sh qwen4 --port 8080
   GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=0,1 ./run-fastest.sh qwen4 --load-mode none
@@ -56,6 +59,7 @@ shards=1
 threads=32
 batch_threads=32
 lookup=true
+ngram_m=8
 assistant=
 load_mode=
 place_experts=false
@@ -69,11 +73,15 @@ case ${1:-} in
         model=$(snapshot "$repo" Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf)
         port=18280
         ;;
-    qwen2.5)
+    qwen2.5|qwen2.5-short)
         model="$HOME/models/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf"
         threads=16
         batch_threads=28
         port=18282
+        if [[ $1 == qwen2.5-short ]]; then
+            ngram_m=2
+            port=18283
+        fi
         ;;
     gemma)
         model=$(snapshot "$hub/models--google--gemma-4-12B-it-qat-q4_0-gguf" gemma-4-12b-it-qat-q4_0.gguf)
@@ -158,7 +166,6 @@ fi
 if "$lookup" && [[ -z ${LLAMA_ARG_SPEC_TYPE:-} ]]; then
     spec=ngram-map-k
     ngram_n=4
-    ngram_m=8
     # Ignore partial downloads of the pinned assistant.
     if [[ -f $assistant && -r $assistant && $(stat -Lc %s -- "$assistant") == 253708960 ]]; then
         spec+=,draft-mtp
