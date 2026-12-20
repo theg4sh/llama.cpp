@@ -1337,7 +1337,7 @@ The regular and non-OpenMP CPU builds passed `test-barrier` and all 48 `test-til
 
 Both solvers returned all six expected pairs. In six separate temporary copies I changed one expression at a time as described above. Each solver found a counterexample for precisely the changed property. These are proofs of the encoded fixed-width operations under the stated assumptions. They do not model compiler output, OS scheduling, page placement or model quality. The runtime checks above exercise those implementation boundaries.
 
-To repeat on a system with Python wheels for both solvers, use a tmpfs directory. The Python binding runs Bitwuzla's SMT-LIB parser on the same file that Z3 reads.
+To repeat on a system with Python wheels for both solvers, use a tmpfs directory. The Python binding runs Bitwuzla's SMT-LIB parser on the same file that Z3 reads. The script compares both results to the exact expected sequence. For the independent Rocq check, install Rocq with Stdlib and set `ROCQPATH` to the parent of `Stdlib` if needed.
 
 ```bash
 (
@@ -1345,10 +1345,12 @@ To repeat on a system with Python wheels for both solvers, use a tmpfs directory
     test "$(stat -f -c %T /tmp)" = tmpfs
     export TMPDIR=/tmp TEMP=/tmp TMP=/tmp
     work=$(mktemp -d "$TMPDIR/llama-proof-XXXXXXXX")
+    trap 'rm -r -- "$work"' EXIT
+    export TMPDIR="$work" TEMP="$work" TMP="$work" PIP_DISABLE_PIP_VERSION_CHECK=1
     python3 -m venv "$work/venv"
     bin="$work/venv/bin"
     "$bin/python" -m pip install --no-cache-dir --only-binary=:all: z3-solver==4.16.0.0 bitwuzla==0.11.1
-    for spec in DecodeKernels:7 CpuSyscalls:4 CpuKernels:13; do
+    for spec in DecodeKernels:7 CpuSyscalls:4 CpuKernels:13 PageFaults:6; do
         proof=tests/${spec%:*}.smt2
         pairs=${spec#*:}
         timeout 135 "$bin/z3" "$proof" >"$work/z3"
@@ -1357,6 +1359,14 @@ To repeat on a system with Python wheels for both solvers, use a tmpfs directory
         diff -u "$work/expected" "$work/z3"
         diff -u "$work/expected" "$work/bitwuzla"
     done
+    cp tests/{CpuKernels,DecodeKernels,PageFaults}.v "$work/"
+    (
+        cd "$work"
+        rocq compile -q CpuKernels.v
+        rocq compile -q DecodeKernels.v
+        rocq compile -q PageFaults.v
+        rocq check -silent -o CpuKernels DecodeKernels PageFaults
+    )
 )
 ```
 
@@ -1450,7 +1460,7 @@ I also ran all 48 NUMA cases in test-tiled-mulmat, its page fallback tests, 50 C
 
 ## AVX2 kernel proofs and compact Q4_K logic, 2026-12-20
 
-[CpuKernels.smt2](tests/CpuKernels.smt2) adds 13 witness and counterexample pairs. Z3 4.16.0 and Bitwuzla 0.11.1 returned all 13 expected pairs. For each row I changed one expression in a separate tmpfs copy. Both solvers then returned `sat` for exactly that counterexample query. The [Rocq proofs](tests/DecodeKernels.v) use integer arithmetic for the corresponding bounds, column mapping, interleave and signed-byte exception. Rocq 9.3.0 checked `CpuKernels` and `DecodeKernels` with no axioms. The [solver commands](#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) run all three SMT files.
+[CpuKernels.smt2](tests/CpuKernels.smt2) adds 13 witness and counterexample pairs. Z3 4.16.0 and Bitwuzla 0.11.1 returned all 13 expected pairs. For each row I changed one expression in a separate tmpfs copy. Both solvers then returned `sat` for exactly that counterexample query. The [Rocq proofs](tests/DecodeKernels.v) use integer arithmetic for the corresponding bounds, column mapping, interleave and signed-byte exception. Rocq 9.3.0 checked `CpuKernels` and `DecodeKernels` with no axioms. The [solver commands](#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) run all four SMT files.
 
 | Path | Claim | Change detected |
 | --- | --- | --- |
@@ -1513,3 +1523,69 @@ I ran `llama-bench` in the order baseline, shuffle, combined, combined, shuffle,
 | Qwen4 35B-A3B | 117.563 / 17.416 | 120.660 / 17.460 | 120.127 / 17.408 | -0.04% |
 
 Qwen2.5 baseline decode varied from 46.445 to 47.030 t/s and the combined runs from 46.617 to 47.272. The small differences in generation, the regression on the largest matrix and the single CPU tested give insufficient evidence for changing the default. The prompt measurements include other kernels. They cannot isolate the effect of this GEMV change.
+
+## Page faults during loading and generation, 2026-12-20
+
+**Keep the default repack page policy on this two-node host.** It performed like an explicit 2 MiB transparent huge page request during startup. Keeping the model loaded avoided the repeated load cost. Forcing 4 KiB pages for those weights made startup slower. The only tested configuration that removed all first-pass Qwen4 decode faults used private loading with lazy loading disabled. It needed about 13 GiB more memory and gave little change in decode time.
+
+### What the counters cover
+
+I used the [output check](#output-checks) on the same EPYC 7D12 with Linux 7.3.8-arch1-1, two memory nodes, 4 KiB base pages and `always` in `/sys/kernel/mm/transparent_hugepage/enabled`. The production library was unchanged from `f0901e1`. All temporary libraries, traces and logits were on tmpfs. I did not flush the page cache or change host settings.
+
+1. For each configuration, start a fresh CPU-only process with `numactl --interleave=0,1`. Set `GGML_CPU_NUMA_EXPERTS=1` and `GGML_NUMA_STRATEGY_DISTRIBUTE` for Qwen4, with 32 threads for both phases. For the Qwen2.5 control use 16 threads and no split. Pass the table's load and lazy modes in `llama_model_params`. Use the existing `GGML_CPU_REPACK_PAGES` environment variable for the page-size comparison.
+2. Sample [getrusage(RUSAGE_SELF)](https://man7.org/linux/man-pages/man2/getrusage.2.html) and the steady clock around model loading, context creation and each `llama_process` through `llama_synchronize`. Subtract `ru_minflt`, `ru_majflt` and `ru_inblock` separately. `ru_maxrss` is the peak for the process. Minor faults require no I/O to service the fault. Major faults require I/O. Explicit file reads can cause block input even with zero major faults.
+3. Use a 512-token context, 128 batch and microbatch slots and the same repeated 128-token prompt as the output check. Record the last-position logits and greedy token after the prompt and after 23 one-token calls. Exclude tokenization, logit writes and argmax from the timed calls. Clear the sequence with `llama_memory_clear(llama_get_memory(ctx), true)` and repeat in the same process, resetting positions to zero.
+4. Compare both passes and every configuration byte for byte within each model. I checked 48 greedy IDs and 47,677,440 bytes of F32 logits per Qwen4 process and 48 IDs and 29,171,712 bytes per Qwen2.5 process. All 18 Qwen4 runs, including the three traced controls, and all three Qwen2.5 runs matched. The first Qwen4 pass also matched the earlier `a908d26b...` digest.
+
+### Loading mode and page size
+
+The first four private-load runs used lazy mode auto, off, off, auto. The first eager run read from storage, so the table separates it. The two mmap rows are single observations. Ranges give individual runs. The decode columns cover the first 23 single-token calls together.
+
+| Qwen4 load / lazy | Load seconds | Load minor faults | Prompt minor faults | Decode minor faults | Decode seconds | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| none / auto | 9.924-9.930 | 171783-171785 | 2293-3536 | 264 | 1.328-1.332 | 21151-21187 |
+| none / off, block input | 20.495 | 178506 | 1581 | 0 | 1.323 | 34580 |
+| none / off, warm | 13.153 | 179016 | 3725 | 0 | 1.325 | 34581 |
+| mmap / auto | 8.190 | 466666 | 68733 | 275 | 1.316 | 40077 |
+| mmap / off | 8.140 | 466343 | 66840 | 312 | 1.323 | 40076 |
+
+Each of these six processes recorded zero major faults. Only the first private eager load recorded block input (`ru_inblock` increased by 27,345,128). Replaying the same prompt and continuation in each process recorded zero prompt and decode faults. This repeated an identical row set with no competing memory pressure. A different request can need new rows. With `none / auto`, the loader mapped the 13,428 MiB `per_layer_token_embd.weight` lazily. With `none / off`, it read the tensor into private memory. Disabling lazy mode alone did not remove demand faults on mmap. Qwen2.5 recorded zero decode faults even on its first pass under both load modes.
+
+I then changed only the repack page request with `--load-mode none --lazy-mode auto`. The order was 4K, 2M, 2M, 4K. The [Linux THP policy](https://docs.kernel.org/admin-guide/mm/transhuge.html) and mapping alignment affect the page sizes actually allocated.
+
+| Repack page request | Load minor faults, two runs | Mean load seconds | Mean first prompt seconds | Mean first decode seconds |
+| --- | ---: | ---: | ---: | ---: |
+| 4K | 4925615, 4926657 | 18.634 | 1.108 | 1.315 |
+| 2M | 173312, 172804 | 9.914 | 1.108 | 1.324 |
+
+The 2M request reduced mean load faults from 4,926,136 to 173,058 (-96.49%) and mean load time by 46.80% relative to forced 4K. The two default runs above averaged 171,784 load faults and 9.927 seconds. First decode still incurred 263-264 minor faults. These figures measure setup cost for repacked weights. There is no demonstrated generation speedup over the default.
+
+### Prefaulting just the selected rows
+
+For a separate temporary variant, I used the existing sorted, page-aligned batches in [llama_prefetch](src/llama-mmap.cpp). For vectors up to 1 MiB I tried [process_madvise](https://man7.org/linux/man-pages/man2/process_madvise.2.html) with `PIDFD_SELF` and [MADV_POPULATE_READ](https://man7.org/linux/man-pages/man2/madvise.2.html) in place of `MADV_WILLNEED`. Linux permits this advice on the calling process since 6.13. The byte limit was an experimental cap on synchronous work. The probe checked each next length against the remaining capacity before adding it. For oversized batches, errors or any incomplete reply, it ran the existing hint for the entire batch. Single-range requests and the original fallback stayed unchanged.
+
+With private loading, lazy mode auto and default repack pages, I ran the original library, the probe twice and the original again. No timing run used strace.
+
+| Advice | First decode minor faults | Mean first decode seconds | Replay minor faults | Mean replay seconds |
+| --- | ---: | ---: | ---: | ---: |
+| WILLNEED | 263, 265 | 1.3225 | 0, 0 | 1.3243 |
+| POPULATE_READ | 264, 264 | 1.3255 | 0, 0 | 1.3246 |
+
+A separate diagnostic build sampled process counters directly around each population call. **All 264 first-pass decode faults occurred inside the 23 calls.** The seven first-pass prompt calls accounted for 400 minor faults. In both replay phases the calls accounted for zero. A separate `strace -qq -v -e trace=process_madvise` run showed 60 full replies across the two passes. Injecting a 4,097-byte result or `EINVAL` on call two caused one `MADV_WILLNEED` retry with the same 270,336-byte vector in each run. Both retained every token and logit. Synchronous population moved work into the hint without reducing the measured fault count. I kept the original advice.
+
+Related upstream work covers [startup under memory pressure](https://github.com/ggml-org/llama.cpp/pull/34869), [delaying the embedding gather](https://github.com/ggml-org/llama.cpp/pull/34015) and [caching frequently read rows](https://github.com/ggml-org/llama.cpp/pull/33976). This experiment kept loading policy and gather order fixed during the hint comparison.
+
+### What the page proofs establish
+
+[PageFaults.v](tests/PageFaults.v) and [PageFaults.smt2](tests/PageFaults.smt2) model read-only mappings with valid nonempty ranges and a representable rounded end. The first four checks passed before the population experiment. The page-count and cap arithmetic checks followed. Use the [verification commands](#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) above.
+
+| Property | Deliberate error detected by Z3 and Bitwuzla |
+| --- | --- |
+| Outward rounding selects exactly the 4 KiB pages intersecting a half-open row. | Include the next page when the end is aligned |
+| Merging overlapping or touching intervals preserves their union. | Take the smaller end |
+| Only a full reply within the cap suppresses the original hint. | Accept a result one byte short |
+| For one page without eviction, installing a translation cannot add a first-use miss. Rocq covers arbitrary finite traces. | Forget an already present translation |
+| A nonempty contiguous byte interval intersects at least one naturally aligned 2 MiB page and at most as many as 4 KiB pages. The small-page count is at most 512 times the large-page count. | Lower 512 to 256 |
+| Testing each length against remaining capacity agrees with a wider exact sum. | Reject a batch exactly at the limit |
+
+The model assumes successful population installs the translation and the mapping remains stable through use. It counts first accesses that still need a translation. Linux can charge faults while installing it, reclaim pages or decline huge pages. The proofs establish address coverage and conditional accounting. Measurements establish the observed fault counts and timings.

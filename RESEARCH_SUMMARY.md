@@ -1,6 +1,6 @@
 # CPU inference and model research on `mz32-devel`
 
-This summary covers the 144 commits and 145 changed files from `origin/HEAD` (`origin/master` at `06e5baa`) through `9546361`, with author dates from December 14 to 20, 2026. The [research log](RESEARCH_HISTORY.md) contains the detailed runs and reproduction commands. [Administrator settings](USER_ACTIONS.md) and [local presets](run-fastest.sh) describe the tested host.
+This summary covers the 147 commits and 147 changed files from `origin/HEAD` (`origin/master` at `06e5baa`) through `4216c23`, with author dates from December 14 to 20, 2026. The 148th commit records the page-fault experiments in this summary and the research log. The [research log](RESEARCH_HISTORY.md) contains the detailed runs and reproduction commands. [Administrator settings](USER_ACTIONS.md) and [local presets](run-fastest.sh) describe the tested host.
 
 **For ordinary Qwen4 generation on this host, expert placement and adaptive CPU binding made the biggest difference.** Splitting experts raised throughput by 17.2% with worker order held constant. On an already split model, adaptive binding recovered most of the throughput lost to a competing process. The syscall work cut kernel entries by 96.67% with little change in generation speed.
 
@@ -29,6 +29,18 @@ To reproduce [split expert placement](RESEARCH_HISTORY.md#choosing-a-qwen4-comma
 ```bash
 GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=0,1 ./run-fastest.sh qwen4 --load-mode none
 ```
+
+### Page faults during inference
+
+[Phase-by-phase measurements](RESEARCH_HISTORY.md#page-faults-during-loading-and-generation-2026-12-20) used Qwen4 on the two-node host, 32 workers and split experts. Private loading with default lazy reads gave the best balance of startup faults and peak memory in these trials. All six loading-mode comparisons recorded zero major faults. A process can still issue explicit file reads during loading.
+
+| Comparison | Measured result | Decision for this host |
+| --- | --- | --- |
+| [Forced 4K vs requested 2M repack pages](RESEARCH_HISTORY.md#loading-mode-and-page-size) | Mean load minor faults fell from 4,926,136 to 173,058 (-96.49%). Mean load time fell from 18.634 to 9.914 s. The default averaged 171,784 faults and 9.927 s. | Keep `GGML_CPU_REPACK_PAGES=auto`. Decode time did not improve. |
+| Private loading, lazy auto vs off | First-pass decode fell from 264 minor faults to zero over 23 calls. Warm load time rose from 9.927 to 13.153 s and peak RSS rose by about 13 GiB. | Use `--load-mode none --lazy-mode off` only if avoiding first-use faults warrants the cost. With mmap, disabling lazy reads still left 312 faults. |
+| [Populate selected rows synchronously](RESEARCH_HISTORY.md#prefaulting-just-the-selected-rows) | Both variants averaged 264 first-pass decode faults. The probe incurred all 264 inside the population calls. Mean time for 23 calls rose from 1.3225 to 1.3255 s. | Retain `MADV_WILLNEED`. Repeating the same tokens in the same process produced zero decode faults under either policy. |
+
+The CPU library and launcher defaults remain unchanged by these experiments. All 18 Qwen4 trials and three Qwen2.5 controls produced byte-identical logits and greedy token IDs within each model. Other row sets, memory pressure and cold storage can change the results.
 
 ## CPU kernels and correctness fixes
 
@@ -101,8 +113,9 @@ The [`hyperword` drafter](docs/speculative.md#experimental-graph-words-hyperword
 | [Decode and scheduling](tests/DecodeKernels.smt2) | 6 | Worker placement, backoff, expert rotation, signed Q4_0 arithmetic |
 | [Syscalls](tests/CpuSyscalls.smt2) | 4 | Barrier generations, publication and incomplete page-hint retries, checked before the runtime changes |
 | [AVX2 kernels](tests/CpuKernels.smt2) | 13 | Packed codes, signed products, saturation, scales and minima, lane order, input addresses, BF16 and F32 block indexing |
+| [Page faults](tests/PageFaults.smt2) | 6 | Page coverage and merging, incomplete replies, first use without eviction, page counts and batch size limits |
 
-Both solvers detected each of the 24 deliberate mutations across the three suites. Rocq checked the integer results in `CpuKernels.v` and `DecodeKernels.v` without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
+Both solvers detected each of the 30 deliberate mutations across the four suites. Rocq checked `CpuKernels.v`, `DecodeKernels.v` and [PageFaults.v](tests/PageFaults.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
 
 **[Q8_0 input limit](RESEARCH_HISTORY.md#q8_0-input-boundary).** All 65,280 byte products in the activation quantizer's target range matched the generic kernel. The remaining 256 inputs exposed 128 differences, exactly when the weight was negative and the activation was -128. This affects the AVX2 sign trick for externally supplied bytes.
 
@@ -110,7 +123,7 @@ Both solvers detected each of the 24 deliberate mutations across the three suite
 
 ### Research behind the changes
 
-The method papers explain the algorithms used or explored on this branch. The two solver papers describe the verification tools. The last three rows identify the evaluation datasets. All throughput, latency and quality figures come from local experiments. The CPU layout, placement and syscall changes use the linked hardware and operating system specifications and local measurements.
+The method papers explain the algorithms used or explored on this branch. The systems papers provide context for interpreting the page measurements. The two solver papers describe the verification tools. The last three rows identify the evaluation datasets. All throughput, latency and quality figures come from local experiments. The CPU layout, placement and syscall changes use the linked hardware and operating system specifications and local measurements.
 
 | Paper | How it relates to the branch |
 | --- | --- |
@@ -119,6 +132,8 @@ The method papers explain the algorithms used or explored on this branch. The tw
 | Feher et al. (2025), [Retrofitting Large Language Models with Dynamic Tokenization](https://aclanthology.org/2025.acl-long.1444/) | Motivated the [local vocabulary experiments](pocs/hyperwords/PROSE.md#model-decisions) with a frozen model. |
 | Geng et al. (2025), [zip2zip](https://arxiv.org/abs/2506.01084) | Motivated adapting the dictionary to repeated spans at inference time. |
 | Lan et al. (2026), [Distilling Sequential Computation in Transformer Language Models](https://arxiv.org/abs/2609.27233) | Motivated comparing the [ordered embeddings](pocs/hyperwords/ADAPTER.md#what-the-checkpoint-learned) with the original predictive distribution. |
+| Navarro et al. (2002), [Practical, Transparent Operating System Support for Superpages](https://www.usenix.org/conference/osdi-02/practical-transparent-operating-system-support-superpages) | Explains how larger pages increase translation lookaside buffer (TLB) coverage. We measured OS page faults. TLB misses would need separate counters. |
+| Kwon et al. (2016), [Coordinated and Efficient Huge Page Management with Ingens](https://www.usenix.org/conference/osdi16/technical-sessions/presentation/kwon) | Explains why physical contiguity and access patterns matter for huge page allocation. The experiments used stock Linux page policies. |
 | de Moura and Bjorner (2008), [Z3](https://link.springer.com/chapter/10.1007/978-3-540-78800-3_24) | One of two independent solvers used to search for counterexamples to the bit-vector claims. |
 | Niemetz and Preiner (2023), [Bitwuzla](https://link.springer.com/chapter/10.1007/978-3-031-37703-7_1) | Checked the same SMT-LIB formulas and deliberately perturbed versions. |
 | Rajpurkar et al. (2016), [SQuAD](https://aclanthology.org/D16-1264/) | [Question answering](pocs/hyperwords/PROSE.md#evaluation-design) with exact match and word overlap F1. |
@@ -126,7 +141,7 @@ The method papers explain the algorithms used or explored on this branch. The tw
 | Merity et al. (2016), [Pointer Sentinel Mixture Models](https://arxiv.org/abs/1609.07843) | Introduced WikiText. The conversion tests used WikiText-2 validation and test excerpts. |
 
 <details>
-<summary>Index of all 144 commits through 9546361</summary>
+<summary>Index of all 147 commits through 4216c23</summary>
 
 Each range excludes its left endpoint. Run `git log --reverse --oneline RANGE` with any range below.
 
@@ -145,5 +160,6 @@ Each range excludes its left endpoint. Run `git log --reverse --oneline RANGE` w
 | `43366fd..7b5ab7d` | 12 | Expert teams, adaptive binding, activation rows, Q4_0 kernels and checked models |
 | `7b5ab7d..f0901e1` | 8 | Administrator notes, physical host results, split backoff, solver proofs and syscall changes |
 | `f0901e1..9546361` | 3 | Branch summary, AVX2 kernel proofs, compact shuffle validation and signed-byte limits |
+| `9546361..4216c23` | 3 | Kernel research log, page coverage, first-use model and bounded population requests |
 
 </details>
