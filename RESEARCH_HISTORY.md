@@ -1350,7 +1350,7 @@ To repeat on a system with Python wheels for both solvers, use a tmpfs directory
     python3 -m venv "$work/venv"
     bin="$work/venv/bin"
     "$bin/python" -m pip install --no-cache-dir --only-binary=:all: z3-solver==4.16.0.0 bitwuzla==0.11.1
-    for spec in DecodeKernels:7 CpuSyscalls:4 CpuKernels:29 PageFaults:6 InferenceData:21; do
+    for spec in DecodeKernels:7 CpuSyscalls:4 CpuKernels:29 PageFaults:6 InferenceData:25; do
         proof=tests/${spec%:*}.smt2
         pairs=${spec#*:}
         timeout 135 "$bin/z3" "$proof" >"$work/z3"
@@ -2191,3 +2191,39 @@ With two barriers and 16 rows, scattering added 0.068 ms. Increasing the scatter
 I compared the Gemma 4 12B QAT Q4_0 model with projection pairing disabled for Q4_0 on both sides. The legacy build also bypassed the grouped selector in `ggml-cpu/repack.cpp`. Both used the Qwen2.5 CPU flags above with `-p 0 -n 48`. Run order was legacy, grouped, grouped, legacy, grouped, legacy, legacy, grouped. Process rates were 7.548, 7.607, 7.604, 7.616, 7.598, 7.624, 7.624 and 7.630 t/s. Median paired change was -0.04%. This test includes changes in data order and arithmetic layout. It does not isolate a cache miss cost. Keep the existing guarded format and fallback. Padding each 144-byte tile to 192 would add one third to the weight footprint.
 
 [Projection tests](tests/test-tiled-mulmat.cpp) now cover K=96, 128 and 160 for Q4_0 and K=2,048 and 2,304 for routed Q4_K. The tests passed with both Q4_0 variants and the two Qwen4 variants, including `--numa` with 1, 3 and 8 workers. A second driver used `The capital of France is`, context 2,048, batch and microbatch 512, Flash Attention on and 24 greedy steps. All 25 output rows matched byte for byte within each model across variants. Counts were 6,208,000 FP32 logits on Qwen4 (private, shared and skip disabled), 3,798,400 on Qwen2.5 (skip enabled and disabled) and 6,553,600 on Gemma (legacy, grouped and default).
+
+## Why Qwen2.5 speculation changed greedy text (2026-12-20)
+
+I reproduced the fresh-code symptom with Qwen2.5 1.5B Q4_K_M at `2233690`. The earlier notes describe the prompt without preserving its exact text. This reproduction used:
+
+```bash
+prompt='Write a C++ function to find the longest repeated substring using a suffix array. Explain its time and space complexity.'
+numactl -i 0,1 ./run-fastest.sh qwen2.5 cli -st --reasoning off --temp 0 --seed 123 -n 128 -p "$prompt"
+```
+
+I traced the inputs of `llama_process` and copied every output of `llama_get_logits_ith` before sampling in a temporary build. The initial 52-token prompt and first four one-token inputs were identical. At position 56, verification processed tokens 11504, 38449, 1667, 264, 20525, 1334, 13, 81917 and 1181 together. The logits changed on the first row. The next row, at position 57, changed the seventh generated token. I replayed the same prompt and prefix with `llama_batch_ext` and no sampler, requesting every logit row for generation. The following table compares the same two choices at position 57. Future tokens are masked.
+
+| Target rows | Logit 1667 | Logit 304 | Greedy choice |
+| --- | ---: | ---: | ---: |
+| 1 at a time, 2 or 3 together | 29.897476 | 29.725096 | 1667 |
+| 4 or 5 | 29.665653 | 29.626060 | 1667 |
+| 8 or 9 | 29.649679 | 29.955513 | 304 |
+| 9 with only the repacked Q4_K path forced to GEMV | 30.031437 | 30.014801 | 1667 |
+| 9 with only the tiled threshold raised from 8 to 10 | 29.665653 | 29.626060 | 1667 |
+| 9 with both controls | 29.897476 | 29.725096 | 1667 |
+
+The two controls applied only below ten rows. The [Q4_K control](ggml/src/ggml-cpu/repack.cpp) used individual row conversions and GEMV together in `forward_mul_mat` and `forward_mul_mat_one_chunk`. Changing only one would interpret the activation bytes incorrectly. The [tiled control](ggml/src/ggml-cpu/tiled/tiled.cpp) changed `ggml_tiled_min_batch`. With both, the first seven output rows matched the serial FP32 bytes. Holding both thread counts at 16, forcing Flash Attention on, and bypassing both llamafile calls for these short batches did not remove the original switch. Different matrix evaluation paths can change the ranking before any sampler runs. This result identifies the two dispatch boundaries for this reproduction. It does not imply a universal logit error bound.
+
+[DraftVerification](tests/InferenceData.v) and checks 22-23 prove the single-request draft bound and an argmax stability condition. A leader stays ahead when the gap exceeds twice the per-logit error. At position 57 the ranking actually reversed. Both solvers detected allowing a third draft token or neglecting one of the two error terms.
+
+For normal use, `./run-fastest.sh qwen2.5-short` limits the n-gram draft to two. With one request and the current token this stays below both matrix thresholds. It preserves prompt batching. In the trace it matched all 19,447,808 FP32 logits from the 128 serial outputs. With `-ub 1` the serial and eight-token draft also matched one another, but changing prompt batching changed the baseline text. Long contexts, different backends, other models or multiple simultaneous requests can still diverge. For serial verification use `--spec-type none`.
+
+The timing runs used uninstrumented executables and the command above, in the order off, two, eight, eight, two, off. The copy prompt was `Copy the following C++ source exactly without any changes:` followed by a newline and the first 40 lines of `common/ngram-map.cpp` at `a270dfd`. Values are the means of two runs. All copy texts matched.
+
+| Draft limit | Fresh prompt t/s | Fresh generation t/s | Copy prompt t/s | Copy generation t/s |
+| --- | ---: | ---: | ---: | ---: |
+| Off | 323.9 | 43.4 | 357.3 | 41.75 |
+| Two | 325.0 | 45.25 | 380.75 | 89.85 |
+| Eight | 313.9 | 42.5 | 369.85 | 142.05 |
+
+Keep eight as the existing Qwen2.5 copy preset. The fresh eight-token run followed a different output sequence. These short runs describe this prompt pair only.

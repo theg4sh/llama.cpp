@@ -96,6 +96,7 @@ With `ngram-map-k` off vs on in the **same build** (four-token key, eight-token 
 | Presets | Threads | Behavior and measurements |
 | --- | ---: | --- |
 | `qwen4` | 32 / 32 | N-gram lookup and optional split experts. |
+| [`qwen2.5-short`](RESEARCH_HISTORY.md#why-qwen25-speculation-changed-greedy-text-2026-12-20) | 16 / 28 | Two draft tokens kept the verification batch below the four-row repack and eight-row tiled thresholds. All 128 greedy logit rows matched serial decoding on the fresh code prompt. Copy generation was 89.85 t/s versus 142.05 with eight drafts. Use `--spec-type none` for serial decoding. |
 | `qwen2.5` | 16 / 28 | Prompt lookup with eight draft tokens. |
 | `gemma` | 16 / 32 | Uses the cached Q4_0 multi-token prediction assistant with eight draft threads and up to three proposals. It tries a six-token key and 15-token lookup first. Without the assistant it uses lookup alone. [Nine requests](RESEARCH_HISTORY.md#end-to-end-comparison) took 72.34 vs 50.82 s. Eight answers matched. One near tie changed the greedy answer. |
 | `glm` | 32 / 32 | [Direct I/O](RESEARCH_HISTORY.md#glm-53-flash-q4_k-startup-on-local-nvme-2026-12-19) with two shards and no lookup. Startup fell from 383.23 to 105.29 s and peak RSS from 237.95 to 170.42 GiB. Cache pressure differed. Decode was 3.88 vs 3.96 t/s. |
@@ -125,9 +126,9 @@ Rocq/Coq specifications cover [routing, block order and slot reuse](tests/CpuKer
 | [Syscalls](tests/CpuSyscalls.smt2) | 4 | Barrier generations, publication and incomplete page-hint retries, checked before the runtime changes |
 | [x86 kernels](tests/CpuKernels.smt2) | 29 | Packed codes, signed products, saturation, scales and minima, lane order, input addresses, BF16 and F32 indexing, Q2_K shift schedules and Q4_K shuffle limits, full-range Q8_0 reconstruction, lookahead bounds, cache lines, overlapping Q4_K loads and scale decoding, SSSE3 pair and tail bounds |
 | [Page faults](tests/PageFaults.smt2) | 6 | Page coverage and merging, incomplete replies, first use without eviction, page counts and batch size limits |
-| [Inference data](tests/InferenceData.smt2) | 21 | Expert windows, Q4_0 crossings, private activations, routing, workspace, routed counts, split KV traversal, file and view bounds, transfer ownership, rollback, output addresses, cache lines, setup cost and destination width |
+| [Inference data](tests/InferenceData.smt2) | 25 | Draft verification, quality limits, expert windows, Q4_0 crossings, private activations, routing, workspace, routed counts, split KV traversal, file and view bounds, transfer ownership, rollback, output addresses, cache lines, setup cost and destination width |
 
-Both solvers passed all 67 pairs. They detected the 36 earlier deliberate errors, three in the updated Q4_K and Q8_0 checks, seven in the pipeline checks, two in the SSSE3 bounds and 22 in the inference data checks. Rocq checked `CpuKernels.v`, `DecodeKernels.v`, [PageFaults.v](tests/PageFaults.v) and [InferenceData.v](tests/InferenceData.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
+Both solvers passed all 71 pairs. They detected the 36 earlier deliberate errors, three in the updated Q4_K and Q8_0 checks, seven in the pipeline checks, two in the SSSE3 bounds and 26 in the inference data checks. Rocq checked `CpuKernels.v`, `DecodeKernels.v`, [PageFaults.v](tests/PageFaults.v) and [InferenceData.v](tests/InferenceData.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
 
 **[Production AVX2 kernels](RESEARCH_HISTORY.md#production-avx2-kernels-2026-12-20).** The following changes require no flags. The speed figures compare paired runs on the EPYC host. The research log gives separate stock benchmark results.
 

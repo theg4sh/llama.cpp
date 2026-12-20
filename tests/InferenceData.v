@@ -580,3 +580,24 @@ Proof.
 Qed.
 
 End ExpertWindows.
+
+Module DraftVerification.
+
+(* One current token plus a short draft stays below both matrix dispatch thresholds. *)
+Theorem short_batch draft :
+  0 <= draft <= 2 -> 1 <= draft + 1 < 4 /\ draft + 1 < 8.
+Proof. lia. Qed.
+
+(* Argmax is stable when the leader beats every competitor by more than twice the per-logit error. *)
+Theorem stable leader other batched rival error :
+  -error <= batched - leader <= error -> -error <= rival - other <= error ->
+  2*error < leader - other -> rival < batched.
+Proof. lia. Qed.
+
+Theorem can_flip :
+  let serial := (29897476, 29725096) in
+  let batch  := (29649679, 29955513) in
+  fst serial > snd serial /\ fst batch < snd batch.
+Proof. cbn. lia. Qed.
+
+End DraftVerification.
