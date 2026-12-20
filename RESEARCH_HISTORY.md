@@ -2418,3 +2418,26 @@ For each model below, the CPU API processed `The capital of France is` with spec
 | `glm` (GLM-5.3 Flash Q4_K) | 9 | 1,393,920 | 126 | 20,901,888 |
 
 All 7,601,920 logits matched byte for byte. Both snapshots for every model had zero misplaced pages. The snapshots cover the bound regions at those two times. They cannot establish continuous residency or the latency of individual memory channels. The [single-turn CLI check](NPS4_CONTINUATION.md) with reasoning and speculation disabled returned `Paris`.
+
+## NPS4 with default kernel scheduling (2026-12-20)
+
+The second physical NPS4 boot kept Linux `7.3.9-arch1-1` on the EPYC 7D12 and GIGABYTE MZ32-AR1-00 R50. Both the running command line and `/etc/kernel/cmdline` omitted `preempt=`, `rcu_nocbs=`, `irqaffinity=`, `kthread_cpus=` and `nohz_full=`. The isolated and tickless CPU lists were empty. The running command line confirms the result of the reboot. The EFI image itself required administrator access. The `schedutil` governor, NUMA balancing, transparent huge pages set to `always` and empty HugeTLB pool matched the previous boot.
+
+The process could use CPUs 0-63 and RAM on nodes 1-2. Nodes 0 and 3 still reported zero memory. The native OpenMP Release build 487 at `7dbf7cd` passed the 80 routed placement cases and a verbose split preflight with the [same Qwen4 snapshot](NPS4_CONTINUATION.md). Both the workspace and `/opt/llama-dev` reported build 487. The benchmark used the workspace binary and libraries.
+
+### Installed memory and interrupt routing
+
+The supplied SMBIOS type 17 inventory reported eight dual-rank 32 GiB registered DDR4 modules. The rated speed was 3200 MT/s and the configured speed was 2933 MT/s. Each module had 64 data bits and 72 total bits. No device serial numbers are included here.
+
+| Firmware channel | Populated slots | Capacity |
+|---|---|---:|
+| C | C0 and C1 | 64 GiB |
+| D | D0 and D1 | 64 GiB |
+| G | G0 and G1 | 64 GiB |
+| H | H0 and H1 | 64 GiB |
+
+EDAC reported four 16 GiB ranks on each controller channel 2, 3, 4 and 5, totalling 256 GiB. EDAC numbers and board slot letters are different naming schemes. The two inventories agree on capacity and the number of active channels. Four 64-bit channels at 2933 MT/s have a theoretical data rate of 93.856 GB/s. This calculation excludes overhead and does not measure physical traffic. No Data Fabric or memory controller performance counters were exposed under `/sys/bus/event_source/devices` during these tests.
+
+The [board manual, pp. 10-13](https://download.gigabyte.com/FileList/Manual/server_manual_MZ32-AR1_3001.pdf#page=13) lists 16 slots across eight channels. [AMD's EPYC 7002 guide, p. 10](https://www.amd.com/content/dam/amd/en/documents/epyc-technical-docs/tuning-guides/2019-amd-epyc-7002-tg-bios-workload-56745_0_80.pdf#page=10) describes the NPS4 channel pairs. The [7D12 listing](https://ecomputertips.com/database/cpu/epyc-7d12-c2300) describes four channels but is a secondary source. The eight SMBIOS records do not establish that the processor can use the other four channels. Confirm the OEM limit before planning any slot change.
+
+`irqbalance` was inactive. The [default IRQ mask](https://docs.kernel.org/core-api/irq/irq-affinity.html) allowed CPUs 0-63. Of 130 numbered sources in `/proc/interrupts`, the timer allowed all CPUs, 64 NVMe data queues had one target each, and 65 device IRQs used node masks. The 65 were distributed as 31, 16, 9 and 9 on nodes 0 through 3. No active source retained the old `0-3,32-35` mask. A boot with default IRQ routing and an experiment permitting all CPUs on each individual IRQ are distinct controls.

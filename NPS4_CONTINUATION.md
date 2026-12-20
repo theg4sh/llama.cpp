@@ -2,7 +2,7 @@
 
 The [physical NPS4 boot](RESEARCH_HISTORY.md#physical-nps4-boot-with-two-populated-nodes-2026-12-20) succeeded on the GIGABYTE MZ32-AR1-00 R50. CPU nodes 0-3 were online, with RAM on 1-2. The two-way split used nodes 1 and 2. A physical four-way comparison still needs RAM on all four nodes. Only KVM has tested the four-way split.
 
-To repeat the test, use `mz32-devel` in `/home/devel/llama.cpp`. Record CPU and memory nodes separately in both research files. Keep the kernel and boot arguments fixed for a comparison across firmware modes. The original NPS2 and NPS4 boots used different kernel patch releases.
+To repeat the test, use `mz32-devel` in `/home/devel/llama.cpp`. Record CPU and memory nodes separately in both research files. Use the [NPS4 boot with default scheduling](RESEARCH_HISTORY.md#nps4-with-default-kernel-scheduling-2026-12-20) as the reference for a new NPS2 boot. Keep Linux `7.3.9-arch1-1` and the same boot arguments without the experimental overrides. The original NPS2 and NPS4 boots used different kernel patch releases.
 
 ## Physical NPS2 reference
 
@@ -29,6 +29,9 @@ git status -sb
 git rev-parse HEAD
 uname -r
 cat /proc/cmdline
+cat /sys/devices/system/cpu/{isolated,nohz_full}
+cat /proc/irq/default_smp_affinity
+grep -H . /proc/irq/[0-9]*/{smp_affinity_list,effective_affinity_list}
 cat /sys/devices/system/node/{online,has_cpu,has_memory}
 grep MemTotal /sys/devices/system/node/node*/meminfo
 grep -E '^(Cpus|Mems)_allowed_list' /proc/self/status
