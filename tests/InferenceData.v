@@ -675,3 +675,28 @@ Proof.
 Qed.
 
 End NodeSlices.
+
+Module RowCallbacks.
+
+Inductive Element := F32 | F16 | BF16 | I32.
+Definition width t := match t with F16 | BF16 => 2 | _ => 4 end.
+Definition rhs t := match t with BF16 => BF16 | _ => F32 end.
+
+(* The last chunk writes exactly the remaining output elements. *)
+Theorem tail t first block stop :
+  0 <= first <= stop -> 0 < block ->
+  let count := Z.min (first + block) stop - first in
+  0 <= count <= block /\
+  first * width t + count * width t = Z.min (first + block) stop * width t /\
+  first * width t + count * width t <= stop * width t.
+Proof. intros. destruct t; cbn; lia. Qed.
+
+(* A half-precision weight row still uses a full-precision input. *)
+Theorem operands t n i :
+  t <> I32 -> 0 <= i < n ->
+  let left := width t in let right := width (rhs t) in
+  (i+1)*left <= n*left /\ (i+1)*right <= n*right /\
+  (t = F16 -> right = 2*left).
+Proof. intros. destruct t; cbn; intuition congruence || lia. Qed.
+
+End RowCallbacks.

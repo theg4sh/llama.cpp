@@ -216,16 +216,32 @@ typedef pthread_t ggml_thread_t;
 #include <TargetConditionals.h>
 #endif
 
+static void ggml_cpu_from_float_fp32(const float * x, void * y, int64_t n) {
+    ggml_cpu_fp32_to_fp32(x, y, n);
+}
+
+static void ggml_cpu_from_float_fp16(const float * x, void * y, int64_t n) {
+    ggml_cpu_fp32_to_fp16(x, y, n);
+}
+
+static void ggml_cpu_from_float_bf16(const float * x, void * y, int64_t n) {
+    ggml_cpu_fp32_to_bf16(x, y, n);
+}
+
+static void ggml_cpu_from_float_i32(const float * x, void * y, int64_t n) {
+    ggml_cpu_fp32_to_i32(x, y, n);
+}
+
 static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_F32] = {
-        .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp32,
-        .vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_f32,
+        .from_float               = ggml_cpu_from_float_fp32,
+        .vec_dot                  = ggml_vec_dot_f32,
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
     [GGML_TYPE_F16] = {
-        .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp16,
-        .vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_f16_f32,
+        .from_float               = ggml_cpu_from_float_fp16,
+        .vec_dot                  = ggml_vec_dot_f16_f32,
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
@@ -403,8 +419,8 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q8_K,
     },
     [GGML_TYPE_BF16] = {
-        .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_bf16,
-        .vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_bf16,
+        .from_float               = ggml_cpu_from_float_bf16,
+        .vec_dot                  = ggml_vec_dot_bf16,
         .vec_dot_type             = GGML_TYPE_BF16,
         .nrows                    = 1,
     },
@@ -427,7 +443,7 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .nrows                    = 1,
     },
     [GGML_TYPE_I32] = {
-        .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_i32,
+        .from_float               = ggml_cpu_from_float_i32,
     },
 };
 

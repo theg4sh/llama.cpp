@@ -1350,7 +1350,7 @@ To repeat on a system with Python wheels for both solvers, use a tmpfs directory
     python3 -m venv "$work/venv"
     bin="$work/venv/bin"
     "$bin/python" -m pip install --no-cache-dir --only-binary=:all: z3-solver==4.16.0.0 bitwuzla==0.11.1
-    for spec in DecodeKernels:7 CpuSyscalls:4 CpuKernels:29 PageFaults:6 InferenceData:27; do
+    for spec in DecodeKernels:7 CpuSyscalls:4 CpuKernels:29 PageFaults:6 InferenceData:29; do
         proof=tests/${spec%:*}.smt2
         pairs=${spec#*:}
         timeout 135 "$bin/z3" "$proof" >"$work/z3"
@@ -2269,3 +2269,12 @@ I also varied the number of tokens already in the KV cache using `llama-bench -d
 | 12,288 | 102.182 | 14.497 |
 
 Preliminary trials overlapped solver work and gave 94.67 and 98.19 prompt t/s at the two longer depths. The table uses repeats without competing compute during the measured samples. The cost of reading a longer KV history and changing CPU placement can both move the prompt rate through 99 t/s. A stable displayed rate alone cannot distinguish them. Compare the same request depth, model, phase, concurrency and worker settings. Server averages include other effects such as prompt reuse and the number of accepted draft tokens.
+
+
+## Review of row callbacks (2026-12-20)
+
+Clang with UBSan stopped in the routed matrix path when the CPU trait called `ggml_cpu_fp32_to_fp32` through a pointer taking `void *` for the output. The implementation takes `float *`. The two function types differ even on targets with the same pointer representation. Four CPU conversion adapters now forward the element count to the typed functions. The internal F32, F16 x F32 and BF16 dot functions take the same input pointer types as the table. The casts now apply to data inside each function.
+
+[RowCallbacks](tests/InferenceData.v) proves bounds for a final short chunk and the byte widths of both operands. Checks 26 and 27 of [InferenceData.smt2](tests/InferenceData.smt2) cover these calculations with a 33-element witness. Both solvers rejected a change that wrote one extra element and another that read the F16 right operand as half precision. These checks cover indexing. The compiler and UBSan check the callback types.
+
+The new [test-quantize-fns](tests/test-quantize-fns.cpp) cases compare each output including untouched padding against the typed function. They use small integers for exact dot products. On NPS2 all 80 routed cases passed with address and undefined behavior sanitizers. The Release build passed all 81 CTest tests. The full sanitized quantization test then found the same kind of mismatch in the separate shared row table, starting at `dequantize_row_f8_e4m3`.

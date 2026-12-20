@@ -134,6 +134,36 @@ static float dot_product_error(const ggml_type_traits_cpu * qfns_cpu, ggml_type 
     return std::max({err(result[0], ref00), err(result[1], ref10), err(result[bs], ref01), err(result[bs + 1], ref11)});
 }
 
+template<typename T>
+static int test_cpu_row_callbacks(ggml_type type, void (*convert)(const float *, T *, int64_t)) {
+    const auto * traits = ggml_get_type_traits_cpu(type);
+    constexpr int n = 33;
+    float input[n];
+    for (int i = 0; i < n; ++i) {
+        input[i] = (float) (i % 7 - 3);
+    }
+
+    T expected[n + 1], actual[n + 1];
+    memset(expected, 0x55, sizeof(expected));
+    memset(actual,   0x55, sizeof(actual));
+    convert(input, expected, n);
+    traits->from_float(input, actual, n);
+    if (memcmp(expected, actual, sizeof(actual)) != 0) {
+        fprintf(stderr, "%s: row conversion or padding mismatch\n", ggml_type_name(type));
+        return 1;
+    }
+    if (type != GGML_TYPE_I32) {
+        const void * rhs = type == GGML_TYPE_BF16 ? (const void *) expected : (const void *) input;
+        float result = 0.0f;
+        traits->vec_dot(n, &result, 0, actual, 0, rhs, 0, 1);
+        if (result != dot_product(input, input, n)) {
+            fprintf(stderr, "%s: row dot product mismatch\n", ggml_type_name(type));
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int test_vec_dot_f32(bool verbose) {
     const auto * f32 = ggml_get_type_traits_cpu(GGML_TYPE_F32);
     int num_failed = 0;
@@ -602,6 +632,10 @@ int main(int argc, char * argv[]) {
 
     int num_failed = 0;
 
+    num_failed += test_cpu_row_callbacks(GGML_TYPE_F32,  ggml_cpu_fp32_to_fp32);
+    num_failed += test_cpu_row_callbacks(GGML_TYPE_F16,  ggml_cpu_fp32_to_fp16);
+    num_failed += test_cpu_row_callbacks(GGML_TYPE_BF16, ggml_cpu_fp32_to_bf16);
+    num_failed += test_cpu_row_callbacks(GGML_TYPE_I32,  ggml_cpu_fp32_to_i32);
     num_failed += test_vec_dot_f32(verbose);
     num_failed += test_f8_e4m3(verbose);
     num_failed += test_vec_dot_q(verbose);

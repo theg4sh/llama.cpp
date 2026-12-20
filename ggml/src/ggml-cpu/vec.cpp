@@ -81,7 +81,10 @@ void ggml_gemv_bf16_avx2(int n, float * GGML_RESTRICT s, const char * GGML_RESTR
 }
 #endif
 
-void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc) {
+void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const float * x = (const float *) vx;
+    const float * y = (const float *) vy;
+
    assert(nrc == 1);
    GGML_UNUSED(nrc);
    GGML_UNUSED(bx);
@@ -192,7 +195,10 @@ void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * G
     *s = sumf;
 }
 
-void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc) {
+void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const ggml_bf16_t * x = (const ggml_bf16_t *) vx;
+    const ggml_bf16_t * y = (const ggml_bf16_t *) vy;
+
     assert(nrc == 1);
     GGML_UNUSED(nrc);
     GGML_UNUSED(bx);
@@ -408,7 +414,10 @@ void ggml_vec_dot_f16(int n, float * GGML_RESTRICT s, size_t bs, ggml_fp16_t * G
     *s = sumf;
 }
 
-void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_fp16_t * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc) {
+void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const ggml_fp16_t * x = (const ggml_fp16_t *) vx;
+    const float * y = (const float *) vy;
+
     assert(nrc == 1);
     GGML_UNUSED(nrc);
     GGML_UNUSED(bx);
