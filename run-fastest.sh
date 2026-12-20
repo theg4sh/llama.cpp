@@ -25,6 +25,7 @@ Automatic binding backs off for 5 seconds under contention. Use GGML_CPU_MOE_AFF
 GGML_CPU_REPACK_PAGES=auto|4K|2M|1G selects the page policy for large repacked CPU weights.
 The 1G mode needs a HugeTLB pool and falls back to transparent huge pages.
 On two Linux memory nodes, set GGML_CPU_NUMA_EXPERTS=1 to split Qwen4 or GLM expert rows.
+Under contention, split workers can move within their node during the 5-second backoff.
 For custom thread counts, also pass --numa distribute.
 Use --spec-type none to disable speculation or -c N to change the context size.
 
