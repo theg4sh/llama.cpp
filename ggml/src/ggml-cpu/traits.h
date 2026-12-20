@@ -13,7 +13,8 @@ extern "C" {
 #if defined(__gnu_linux__) && defined(__x86_64__)
 #define GGML_REPACK_NUMA_EXPERTS
 int  ggml_cpu_expert_nodes(void);
-bool ggml_cpu_numa_probe(int nodes);
+int  ggml_cpu_first_expert_node(void);
+bool ggml_cpu_numa_probe(int first, int nodes);
 #endif
 bool ggml_cpu_can_pair_projections(const struct ggml_tensor * a, const struct ggml_tensor * b);
 void ggml_cpu_compute_paired_projections(const struct ggml_compute_params * params, struct ggml_tensor * a, struct ggml_tensor * b);

@@ -26,7 +26,8 @@ Automatic binding backs off for 5 seconds under contention. Use GGML_CPU_MOE_AFF
 GGML_CPU_REPACK_PAGES=auto|4K|2M|1G selects the page policy for large repacked CPU weights.
 The 1G mode needs a HugeTLB pool and falls back to transparent huge pages.
 On two or four Linux memory nodes, set GGML_CPU_NUMA_EXPERTS=1 to split Qwen4 or GLM expert rows.
-Under contention, split workers can move within their node during the 5-second backoff.
+With CPUs on 0-3 and RAM on 1-2, workers on 0-1 use RAM on 1 and workers on 2-3 use RAM on 2.
+Under contention, split workers can move within their CPU group during the 5-second backoff.
 For custom thread counts, also pass --numa distribute.
 On dedicated Linux cores, --poll 100 lets eligible OpenMP graphs spin between operations.
 This reduces wakeups and keeps workers busy. Set OMP_WAIT_POLICY=PASSIVE to prefer sleeping.
@@ -157,10 +158,11 @@ for arg in "$@"; do
 done
 if "$place_experts" && [[ -z ${LLAMA_ARG_NUMA:-}${LLAMA_ARG_THREADS:-}${LLAMA_ARG_REPACK:-}${OMP_PLACES:-}${OMP_PROC_BIND:-}${GOMP_CPU_AFFINITY:-} ]]; then
     if [[ ${GGML_CPU_NUMA_EXPERTS:-} == 1 && -r /sys/devices/system/node/has_memory && -r /sys/devices/system/node/online ]]; then
-        nodes=$(</sys/devices/system/node/has_memory)
-        if [[ ( $nodes == 0-1 || $nodes == 0-3 ) && $(</sys/devices/system/node/online) == "$nodes" ]]; then
-            args+=(--numa distribute)
-        fi
+        online=$(</sys/devices/system/node/online)
+        memory=$(</sys/devices/system/node/has_memory)
+        case "$online/$memory" in
+            0-1/0-1|0-3/0-3|0-3/1-2) args+=(--numa distribute) ;;
+        esac
     fi
 fi
 if [[ -n $load_mode && -z ${LLAMA_ARG_LOAD_MODE:-} ]]; then
