@@ -1862,6 +1862,235 @@ bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+struct moe_group {
+    int id, count;
+    uint64_t pairs;
+};
+
+struct moe_plan {
+    int used;
+    moe_group groups[40];
+};
+
+// Compact in the graph. Every slot belongs to exactly one group, including skipped slots.
+static __global__ void group_moe_ids(const int *ids, int stride, int cols, moe_plan *plan) {
+    __shared__ int keys[64];
+    __shared__ int next;
+    const int i = threadIdx.x;
+    const int n = 8 * cols;
+    ggml_cuda_pdl_sync();
+    if (i == 0) {
+        next = 0;
+    }
+    int x = i < n ? ids[(i / 8) * stride + i % 8] : -1;
+    keys[i] = x < 0 ? -1 - i / 8 : x;
+    __syncthreads();
+    // Each leader packs up to eight (token, slot) indices, including duplicate slots.
+    if (i < n) {
+        uint64_t mask = 0;
+#pragma unroll
+        for (int j = 0; j < 40; ++j) {
+            if (j < n && keys[j] == keys[i]) {
+                mask |= 1ull << j;
+            }
+        }
+        const int before = __popcll(mask & ((1ull << i) - 1));
+        if (before % 8 == 0) {
+            mask &= ~0ull << i;
+            uint64_t pairs = 0;
+            const int count = min(8, __popcll(mask));
+#pragma unroll
+            for (int a = 0; a < 8; ++a) {
+                if (mask && a < count) {
+                    pairs |= uint64_t(__ffsll(mask) - 1) << (8 * a);
+                    mask &= mask - 1;
+                }
+            }
+            plan->groups[atomicAdd(&next, 1)] = {x, count, pairs};
+        }
+    }
+    __syncthreads();
+    if (i == 0) {
+        plan->used = next;
+    }
+    ggml_cuda_pdl_lc();
+}
+
+template <ggml_type type, int cap>
+static __device__ __forceinline__ void group_dot(const void *w, int bx, int iq, const block_q8_1 *y, const int (&offset)[cap],
+                                                 int count, float (&acc)[cap]) {
+    if constexpr (type == GGML_TYPE_IQ2_S) {
+        const auto &b = ((const block_iq2_s *)w)[bx];
+        const int q = iq / 2;
+        const uint32_t qs = get_int_b2(b.qs, q);
+        const uint32_t signs = get_int_b2(b.qs, QK_K / 32 + q);
+        const int scale = b.scales[q], hi = b.qh[q];
+        const float d = __half2float(b.d);
+        int v[8];
+#pragma unroll
+        for (int l = 0; l < 8; l += 2) {
+            const int *grid = (const int *)(iq2s_grid + (((qs >> (4 * l)) & 255) | ((hi << (8 - l)) & 0x300)));
+            const int s = (signs >> (4 * l)) & 255;
+            const int a = __vcmpne4(((s & 3) << 7) | ((s & 12) << 21), 0);
+            const int b1 = __vcmpne4(((s & 48) << 3) | ((s & 192) << 17), 0);
+            v[l] = __vsub4(grid[0] ^ a, a);
+            v[l + 1] = __vsub4(grid[1] ^ b1, b1);
+        }
+#pragma unroll
+        for (int t = 0; t < cap; ++t) {
+            if (t < count) {
+                const auto &u = y[offset[t] + q];
+                int a = 0, c = 0;
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    a = ggml_cuda_dp4a(v[l], get_int_b4(u.qs, l), a);
+                    c = ggml_cuda_dp4a(v[l + 4], get_int_b4(u.qs, l + 4), c);
+                }
+                const int sum = (a * (scale & 15) + c * (scale >> 4) + (a + c) / 2) / 4;
+                acc[t] += (d * __low2float(u.ds)) * sum;
+            }
+        }
+    } else if constexpr (type == GGML_TYPE_IQ4_XS) {
+        const auto &b = ((const block_iq4_xs *)w)[bx];
+        const int scale = ((b.scales_l[iq / 8] >> (iq & 4)) & 15) | (((b.scales_h >> (iq / 2)) & 3) << 4);
+        const float d = __half2float(b.d);
+        int2 v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            v[j] = get_int_from_table_16(get_int_b4(b.qs, iq + j), kvalues_iq4nl);
+        }
+#pragma unroll
+        for (int t = 0; t < cap; ++t) {
+            if (t < count) {
+                const auto &u = y[offset[t] + iq / 4];
+                int sum = 0;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    sum = ggml_cuda_dp4a(v[j].x, get_int_b4(u.qs, j), sum);
+                    sum = ggml_cuda_dp4a(v[j].y, get_int_b4(u.qs, j + 4), sum);
+                }
+                const float scale8 = d * __low2float(u.ds);
+                const float dot = float(sum * (scale - 32));
+                acc[t] = __fmaf_rn(scale8, dot, acc[t]);
+            }
+        }
+    }
+}
+
+struct moe_strides {
+    int row, expert, yc, yt, dc, dt;
+};
+
+template <ggml_type type, int cap, bool fused>
+static __device__ __forceinline__ void run_group(const moe_group &g, int row, int k, const void *up, const void *gate,
+                                                 const block_q8_1 *y, float *dst, moe_strides s) {
+    constexpr int width =
+        type == GGML_TYPE_IQ4_XS && !fused ? ggml_cuda_get_physical_warp_size() / 2 : ggml_cuda_get_physical_warp_size();
+    const int lane = threadIdx.x % width;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int lanes = ggml_cuda_type_traits<type>::qi / vdr;
+    int offset[cap];
+    float sum[cap] = {}, gs[cap] = {};
+#pragma unroll
+    for (int t = 0; t < cap; ++t) {
+        const int pair = (g.pairs >> (8 * t)) & 63;
+        offset[t] = (pair / 8) * s.yt + (pair % 8) * s.yc;
+    }
+    const int iq = vdr * (lane % lanes);
+    const int start = g.id * s.expert + row * s.row;
+    for (int b = lane / lanes; b < k / QK_K; b += width / lanes) {
+        const auto *yb = y + b * (QK_K / QK8_1);
+        group_dot<type, cap>(up, start + b, iq, yb, offset, g.count, sum);
+        if constexpr (fused) {
+            group_dot<type, cap>(gate, start + b, iq, yb, offset, g.count, gs);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < cap; ++t) {
+        if (t < g.count) {
+            float v = warp_reduce_sum<width>(sum[t]);
+            if constexpr (fused) {
+                v *= ggml_cuda_op_silu_single(warp_reduce_sum<width>(gs[t]));
+            }
+            const int pair = (g.pairs >> (8 * t)) & 63;
+            if (lane == 0) {
+                dst[(pair / 8) * s.dt + (pair % 8) * s.dc + row] = v;
+            }
+        }
+    }
+}
+
+template <ggml_type type, bool fused>
+static __global__ void grouped_moe(const moe_plan *plan, const void *up, const void *gate, const block_q8_1 *y, float *dst, int k,
+                                   moe_strides s, const void *shared_up, const void *shared_gate, float *shared_dst,
+                                   int shared_stride) {
+    ggml_cuda_pdl_sync();
+    constexpr int rows = type == GGML_TYPE_IQ4_XS && !fused ? 2 : 1;
+    constexpr int width = ggml_cuda_get_physical_warp_size() / rows;
+    const int lane = threadIdx.x % width;
+    const int row = (blockIdx.x * blockDim.y + threadIdx.y) * rows + threadIdx.x / width;
+    moe_group g;
+    // Shared output uses channel zero of each token (packed indices 0, 8, ..., 56).
+    if (shared_up && blockIdx.y == gridDim.y - 1) {
+        up = shared_up;
+        gate = shared_gate;
+        dst = shared_dst;
+        s.dt = shared_stride;
+        g = {0, int(blockIdx.y / 8), 0x3830282018100800ull};
+    } else {
+        if (blockIdx.y >= plan->used) {
+            return;
+        }
+        g = plan->groups[blockIdx.y];
+    }
+    if (g.id < 0) {
+        if (lane < g.count) {
+            const int pair = (g.pairs >> (8 * lane)) & 63;
+            dst[(pair / 8) * s.dt + (pair % 8) * s.dc + row] = 0.0f;
+        }
+        return;
+    }
+#define RUN_GROUP(n) run_group<type, n, fused>(g, row, k, up, gate, y, dst, s)
+    if (g.count == 1) {
+        RUN_GROUP(1);
+    } else if (g.count == 2) {
+        RUN_GROUP(2);
+    } else if (g.count <= 4) {
+        RUN_GROUP(4);
+    } else {
+        RUN_GROUP(8);
+    }
+#undef RUN_GROUP
+    ggml_cuda_pdl_lc();
+}
+#endif
+
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static __global__ void mul_mat_vec_q6_k_half_warp(const void * x, const block_q8_1 * y, float * dst, int sx, int sy, int sd) {
+    // One Q6_K block uses 16 lanes. Keep the same reduction order within each row.
+    constexpr int width = ggml_cuda_get_physical_warp_size()/2;
+    const unsigned row = 2*blockIdx.x + threadIdx.x/width;
+    const int lane = threadIdx.x % width;
+    ggml_cuda_pdl_sync();
+    float val[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        val[j] = vec_dot_q6_K_q8_1(x, y + j*sy, row*sx, 2*lane);
+    }
+    ggml_cuda_pdl_lc();
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const float sum = warp_reduce_sum<width>(val[j]);
+        if (lane == 0) {
+            dst[j*sd + row] = sum;
+        }
+    }
+}
+#endif
+
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -1985,6 +2214,38 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t stride_channel_y   = ids ? s11  : s12;
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (!ids && src0->type == GGML_TYPE_Q6_K && dst->type == GGML_TYPE_F32 && ne00 == 256 && ne01 == 8192 &&
+        ncols_dst == 3 && ne2 == 1 && ne3 == 1 && !fusion && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_ADA_LOVELACE) {
+        const ggml_cuda_kernel_launch_params lp(dim3(ne01/2), dim3(ggml_cuda_info().devices[ctx.device].warp_size), 0, stream);
+        ggml_cuda_kernel_launch(mul_mat_vec_q6_k_half_warp, lp, src0->data, (const block_q8_1 *)src1_q8_1_d, (float *)dst_d,
+                                int(s01), int(stride_col_y), int(stride_col_dst));
+        return;
+    }
+#endif
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const bool group_up = src0->type == GGML_TYPE_IQ2_S && ne00 == 2048 && ne01 == 512 && nchannels_y == 1 && fusion_local.gate &&
+                          fusion_local.glu_op == GGML_GLU_OP_SWIGLU;
+    const bool group_down = src0->type == GGML_TYPE_IQ4_XS && ne00 == 512 && ne01 == 2048 && nchannels_y == 8 && !fusion_local.gate;
+    if (ids && nchannels_dst == 8 && ncols_dst == 5 && (group_up || group_down) && dst->type == GGML_TYPE_F32 && ne3 == 1 && ne02 == 256 &&
+        !fusion_local.x_bias && !fusion_local.gate_bias && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_ADA_LOVELACE) {
+        ggml_cuda_pool_alloc<moe_plan> plan(ctx.pool(), 1);
+        const ggml_cuda_kernel_launch_params prep(dim3(1), dim3(64), 0, stream);
+        ggml_cuda_kernel_launch(group_moe_ids, prep, ids_d, int(ids_stride), int(ncols_dst), plan.get());
+        const moe_strides st = {
+            int(s01), int(s02), group_up ? 0 : int(stride_channel_y), int(stride_col_y), int(stride_channel_dst), int(stride_col_dst)};
+        const dim3 grid(ne01 / 4, 8 * ncols_dst + (fusion_local.shared_up != nullptr));
+        const ggml_cuda_kernel_launch_params lp(grid, dim3(ggml_cuda_info().devices[ctx.device].warp_size, group_up ? 4 : 2), 0, stream);
+        const auto kernel = group_up ? grouped_moe<GGML_TYPE_IQ2_S, true> : grouped_moe<GGML_TYPE_IQ4_XS, false>;
+        ggml_cuda_kernel_launch(kernel, lp, plan.get(), src0->data, fusion_local.gate, (const block_q8_1 *)src1_q8_1_d, (float *)dst_d,
+                                int(ne00), st, fusion_local.shared_up, fusion_local.shared_gate, (float *)fusion_local.shared_dst,
+                                int(fusion_local.shared_stride_col_dst));
+        return;
+    }
+#endif
+
 
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
