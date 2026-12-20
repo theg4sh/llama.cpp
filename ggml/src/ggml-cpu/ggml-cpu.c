@@ -1589,7 +1589,7 @@ UseGgmlGemm1:;
     }
 
 #if defined(__AVX2__)
-    if (!params->use_ref && ne11 == 1 && ne12 == 1 && ne13 == 1 && ne00 <= INT32_MAX && ne01 <= INT32_MAX) {
+    if (!params->use_ref && dst->type == GGML_TYPE_F32 && ne11 == 1 && ne12 == 1 && ne13 == 1 && ne00 <= INT32_MAX && ne01 <= INT32_MAX) {
         ggml_gemv_rows_t gemv = ggml_gemv_rows_avx2(src0->type);
 #if !defined(__AVX512F__)
         if (ne00 % 32 == 0) {
@@ -1945,7 +1945,7 @@ static void ggml_compute_forward_mul_mat_id(
     const ggml_gemv_rows_t gemv = type == GGML_TYPE_Q2_K ? ggml_gemv_q2_K_q8_K_avx2 : ggml_gemv_rows_avx2(type);
     compact = compact || gemv;
 #endif
-    if (ne12 == 1 && ne01 % 16 == 0 && !params->use_ref && compact && !ggml_tiled_matmul_forced()) {
+    if (ne12 == 1 && ne01 % 16 == 0 && dst->type == GGML_TYPE_F32 && !params->use_ref && compact && !ggml_tiled_matmul_forced()) {
         const char * inputs = src1->type == vec_dot_type ? src1->data : params->wdata;
         const size_t stride = src1->type == vec_dot_type ? nb11 : ggml_row_size(vec_dot_type, ne10);
         const ggml_vec_dot_t vec_dot = type_traits_cpu[type].vec_dot;

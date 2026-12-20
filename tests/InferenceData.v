@@ -439,3 +439,22 @@ Proof. vm_compute. auto. Qed.
 Example routed_decode : 32 * (Scratch.reserve 256 256 16 1 false * 4 + 64) = 100352.
 Proof. vm_compute. reflexivity. Qed.
 End Storage.
+
+Module Destination.
+
+(* Dense GEMV and compact expert rows both store float. Other paths convert at writeback. *)
+Definition width (f32 : bool) : Z := if f32 then 4 else 2.
+Definition stores (candidate f32 : bool) :=
+  if (candidate && f32)%bool then 4 else width f32.
+
+Theorem typed_store candidate f32 count first rows :
+  0 <= first -> 0 <= rows -> first + rows <= count ->
+  let bytes := stores candidate f32 in
+  bytes = width f32 /\ first*bytes + rows*bytes <= count*width f32.
+Proof. unfold stores, width. destruct candidate, f32; cbn; intros; split; lia. Qed.
+
+Theorem float_into_bf16 count :
+  0 < count -> count*width false < count*4.
+Proof. unfold width. lia. Qed.
+
+End Destination.
