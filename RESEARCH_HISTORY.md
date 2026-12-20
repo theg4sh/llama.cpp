@@ -2441,3 +2441,78 @@ EDAC reported four 16 GiB ranks on each controller channel 2, 3, 4 and 5, totall
 The [board manual, pp. 10-13](https://download.gigabyte.com/FileList/Manual/server_manual_MZ32-AR1_3001.pdf#page=13) lists 16 slots across eight channels. [AMD's EPYC 7002 guide, p. 10](https://www.amd.com/content/dam/amd/en/documents/epyc-technical-docs/tuning-guides/2019-amd-epyc-7002-tg-bios-workload-56745_0_80.pdf#page=10) describes the NPS4 channel pairs. The [7D12 listing](https://ecomputertips.com/database/cpu/epyc-7d12-c2300) describes four channels but is a secondary source. The eight SMBIOS records do not establish that the processor can use the other four channels. Confirm the OEM limit before planning any slot change.
 
 `irqbalance` was inactive. The [default IRQ mask](https://docs.kernel.org/core-api/irq/irq-affinity.html) allowed CPUs 0-63. Of 130 numbered sources in `/proc/interrupts`, the timer allowed all CPUs, 64 NVMe data queues had one target each, and 65 device IRQs used node masks. The 65 were distributed as 31, 16, 9 and 9 on nodes 0 through 3. No active source retained the old `0-3,32-35` mask. A boot with default IRQ routing and an experiment permitting all CPUs on each individual IRQ are distinct controls.
+
+### Worker sweep without boot-time CPU isolation
+
+Each row below represents a fresh `llama-bench` process on the same host, in launch order. Rates are tokens/s. The reported process means use the unrounded timing data. The command used the [model and preflight checks](NPS4_CONTINUATION.md), normal warmup, CPU only, private loading, F16 KV, a 2,048-token batch, a 512-token microbatch, zero existing tokens and no speculation. The initial scheduler run left both CPU and memory placement to Linux. All other runs used `numactl --interleave=all` on memory nodes 1 and 2. A plain invocation set `OMP_NUM_THREADS` equal to `-t` and used these flags.
+
+```bash
+GGML_CPU_MOE_AFFINITY=0 GGML_CPU_NUMA_EXPERTS=0 OMP_NUM_THREADS=32 build/bin/llama-bench -m "$model" -ngl 0 -lm none -t 32 --poll 100 -fa on -p 512 -n 64 -r 3 -o jsonl
+```
+
+- **Scheduler** left worker masks at 0-63. **Distribute** added `--numa distribute` to spread workers across the four CPU nodes.
+- **Pinned** added `--cpu-strict 1 --cpu-mask MASK`. The masks in 16, 28, 32 and 64 worker order were `0x0f0f0f0f`, `0x7f7f7f7f`, `0xffffffff` and `0xffffffffffffffff`. These select the same CPUs as the split when all workers are pinned. The other pinned rows tested `0x00ffff00`, `0xff0000ff` and `0xfffffff0`.
+- **Split** used `--numa distribute` with `GGML_CPU_NUMA_EXPERTS=1` and left `GGML_CPU_MOE_AFFINITY` unset for the normal adaptive policy. Eligible expert rows were split between nodes 1 and 2.
+
+I sampled worker affinity through `/proc/PID/task/*/status` every two seconds. The numbered IRQ column sums system-wide interrupt counter changes across all CPUs over each full launch, including loading and warmup. It excludes local timer interrupts and does not attribute any interrupt to inference. The requested and effective device IRQ masks matched between the start and end of each run.
+
+
+| Run | Workers | Prompt samples | Mean | Generation samples | Mean | Numbered IRQs |
+|---|---:|---|---:|---|---:|---:|
+| Default memory | 32 | 119.01, 119.634, 119.666 | 119.437 | 10.2646, 10.4798, 10.6609 | 10.468 | 38,744 |
+| Scheduler | 32 | 123.12, 123.773, 123.335 | 123.409 | 15.0246, 14.985, 14.9748 | 14.995 | 6,741 |
+| Distribute | 32 | 122.155, 122.626, 122.458 | 122.413 | 15.9763, 16.0652, 16.1172 | 16.053 | 3,690 |
+| Split | 32 | 122.829, 122.402, 122.896 | 122.709 | 17.1849, 17.1593, 17.1525 | 17.166 | 22,572 |
+| Split | 32 | 123.403, 123.109, 123.323 | 123.278 | 17.1225, 17.1265, 17.1613 | 17.137 | 1,243 |
+| Distribute | 32 | 121.707, 119.678, 120.828 | 120.738 | 15.9682, 16.0159, 15.9796 | 15.988 | 6,595 |
+| Pinned | 32 | 127.098, 126.711, 126.449 | 126.753 | 15.7454, 15.7669, 15.7632 | 15.758 | 5,672 |
+| Scheduler | 32 | 125.069, 124.252, 123.816 | 124.379 | 15.0253, 14.9702, 14.986 | 14.994 | 3,213 |
+| Pinned | 32 | 126.834, 127.485, 127.554 | 127.291 | 15.8093, 15.781, 15.7908 | 15.794 | 2,962 |
+| Scheduler | 16 | 93.0229, 92.6299, 93.0545 | 92.902 | 13.4706, 13.4693, 13.4804 | 13.473 | 4,092 |
+| Pinned 8-23 | 16 | 95.0568, 94.8321, 95.0591 | 94.983 | 13.0436, 13.0556, 13.0592 | 13.053 | 3,770 |
+| Split | 16 | 93.4536, 93.6053, 93.7208 | 93.593 | 18.014, 17.9799, 18.0236 | 18.006 | 3,841 |
+| Pinned | 16 | 96.0249, 95.9154, 95.9234 | 95.955 | 14.2155, 14.2648, 14.2894 | 14.257 | 3,833 |
+| Pinned 0-7 and 24-31 | 16 | 95.0495, 94.853, 94.8818 | 94.928 | 13.1949, 13.1918, 13.1839 | 13.190 | 4,231 |
+| Scheduler | 28 | 111.966, 112.173, 112.075 | 112.071 | 14.0312, 14.0156, 14.0368 | 14.028 | 5,527 |
+| Pinned | 28 | 115.04, 115.009, 115.073 | 115.041 | 14.9781, 14.9376, 14.9656 | 14.960 | 3,106 |
+| Split | 28 | 109.189, 109.084, 109.16 | 109.144 | 15.7624, 15.7232, 15.7791 | 15.755 | 3,682 |
+| Pinned 4-31 | 28 | 116.555, 116.353, 116.744 | 116.551 | 15.2175, 15.2009, 15.1844 | 15.201 | 3,494 |
+| Scheduler | 64 | 121.126, 117.729, 119.323 | 119.393 | 12.5577, 12.6683, 12.6887 | 12.638 | 3,234 |
+| Pinned | 64 | 121.002, 122.694, 123.117 | 122.271 | 13.2479, 13.2863, 13.2762 | 13.270 | 5,692 |
+| Split | 64 | 109.476, 115.871, 116.018 | 113.788 | 13.1696, 13.2073, 13.2249 | 13.201 | 5,232 |
+
+At 32 workers the two distributed runs averaged **121.575 prompt and 16.020 generation t/s**. The two split runs averaged **122.993 and 17.151 t/s**. The changes were +1.17% for prompts and +7.06% for generation. The generation changes in the two pairs were +6.93% and +7.19%. Against 32 strictly pinned workers (127.022 and 15.776 t/s), the split changed prompt processing by -3.17% and generation by +8.72%. The strictly pinned and distributed controls both disabled automatic expert affinity. The split combines binding and data placement, so this comparison cannot separate their costs.
+
+At 16 workers, using only the two CPU nodes with attached RAM did not improve generation over using only the other two. Interleaving still put data on both memory nodes in either case. Spreading the 16 pinned workers across all four CPU nodes did better than either restricted set. **16 split workers** gave the highest first-pass generation rate, while **32 pinned workers** gave the highest prompt rate. Enabling both hardware threads on each core with 64 workers reduced generation in every matched 32-to-64 comparison. The first-pass rows outside 32 workers are single launches.
+
+On the [previous NPS4 boot](#physical-nps4-boot-with-two-populated-nodes-2026-12-20), the split improved prompt processing by 28.92% and generation by 9.18% against distributed placement. The unrestricted distributed prompt rate rose substantially, shrinking the split advantage. Several kernel arguments and the boot changed together, so this difference cannot be attributed to IRQ placement alone.
+
+### Device IRQ affinity on the same boot
+
+With administrator assistance, the experiment saved all 130 requested IRQ masks and effective CPU lists in tmpfs. For each of 65 device IRQs it requested CPUs `0-63` (A), then `0-3,32-35` (B), then `0-63` again. The middle phase ran twice. The timer, 64 NVMe data queues, global default affinity and all kernel arguments stayed unchanged. Every process used the 32-worker split command above with `GGML_CPU_MOE_AFFINITY=1` to hold binding fixed. Only the routing operations needed root. All benchmark processes ran as the regular user.
+
+| Run | Workers | Prompt samples | Mean | Generation samples | Mean | Numbered IRQs |
+|---|---:|---|---:|---|---:|---:|
+| All | 32 | 124.463, 124.268, 124.391 | 124.374 | 17.0607, 17.0678, 17.07 | 17.066 | 1,009 |
+| Restricted | 32 | 124.573, 124.433, 124.539 | 124.515 | 17.151, 17.1437, 17.1533 | 17.149 | 1,564 |
+| Restricted | 32 | 124.444, 124.165, 124.475 | 124.361 | 17.0871, 17.0597, 17.0254 | 17.057 | 1,576 |
+| All | 32 | 124.35, 124.353, 124.154 | 124.285 | 17.0503, 17.0587, 17.0746 | 17.061 | 1,813 |
+
+All 65 requests took effect in the requested-mask files. The effective CPU changed on 40 devices. Nine effective targets remained outside the narrower mask and none of those nine fired. Only the USB controller (IRQ 74) fired among the 65 devices, with 996, 1,531, 1,540 and 1,716 interrupts in launch order. Its effective CPU changed from 21 to 3 and back to 21. The other 13, 33, 36 and 97 numbered interrupts came from NVMe. The requested and effective values matched the phase snapshots both before and after each process. After restoration an independent read of all 130 entries matched the original records exactly.
+
+Allowing all CPUs averaged 124.330 prompt and 17.064 generation t/s. Restricting the masks averaged 124.438 and 17.103 t/s (+0.09% and +0.23%). The individual generation differences were +0.49% and -0.02%. These four runs provide no consistent reason to restrict IRQ affinity on this workload. They say little about sustained network or disk traffic.
+
+### Interleaving versus default memory placement
+
+The first unrestricted 32-worker run was much slower than the interleaved scheduler control. Four fresh processes repeated the comparison in reverse order for the second pair. Worker affinity was unrestricted in all four, with both automatic binding and splitting disabled. The two middle runs used `numactl --interleave=all`.
+
+| Run | Workers | Prompt samples | Mean | Generation samples | Mean | Numbered IRQs |
+|---|---:|---|---:|---|---:|---:|
+| Default memory | 32 | 119.4, 118.999, 119.085 | 119.161 | 10.3486, 10.4143, 10.4504 | 10.404 | 5,436 |
+| Interleaved | 32 | 123.684, 123.465, 123.067 | 123.405 | 15.0746, 15.0836, 15.1022 | 15.087 | 3,688 |
+| Interleaved | 32 | 123.787, 124.023, 123.431 | 123.747 | 14.9839, 14.9699, 14.9651 | 14.973 | 3,523 |
+| Default memory | 32 | 119.739, 119.4, 119.77 | 119.636 | 10.3122, 10.3501, 10.4071 | 10.356 | 5,232 |
+
+Interleaving raised the two-process means from **119.399 to 123.576 prompt t/s (+3.50%)** and **10.380 to 15.030 generation t/s (+44.79%)**. Both pairs improved generation (+45.00% and +44.58%). This is a separate control from the split comparison, which already used interleaving on both sides.
+
+A single read of `/proc/PID/numa_maps` about 16 seconds into each process counted large anonymous mappings with at least 256 anonymous pages and no file backing. The two default-policy snapshots had 4,355,470 and 4,342,462 pages, all on node 2. Interleaving put 50.10% and 50.07% of the sampled pages on node 1 and the rest on node 2. These are partial snapshots during startup. The processes had reached different points in loading, and the counts include allocations other than weights. They show a placement difference on this boot. They cannot measure DRAM traffic or predict how Linux will place another launch.
