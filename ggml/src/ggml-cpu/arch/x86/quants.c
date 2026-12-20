@@ -1721,6 +1721,7 @@ void ggml_vec_dot_tq2_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #if defined(__AVX2__)
 static inline float dot_q2_K_q8_K_avx2(int nb, const block_q2_K * GGML_RESTRICT x, const block_q8_K * GGML_RESTRICT y) {
     const __m256i m3 = _mm256_set1_epi8(3);
+    const __m256i m30 = _mm256_set1_epi8(0x30);
     const __m128i m4 = _mm_set1_epi8(0xF);
 
     __m256 acc = _mm256_setzero_ps();
@@ -1746,7 +1747,8 @@ static inline float dot_q2_K_q8_K_avx2(int nb, const block_q2_K * GGML_RESTRICT 
         const __m128i h_scales = _mm256_extracti128_si256(all_scales, 1);
         const __m256i scales[2] = {MM256_SET_M128I(l_scales, l_scales), MM256_SET_M128I(h_scales, h_scales)};
 
-        __m256i sumi = _mm256_setzero_si256();
+        __m256i sum_lo = _mm256_setzero_si256();
+        __m256i sum_hi = _mm256_setzero_si256();
 
         for (int j = 0; j < QK_K/128; ++j) {
 
@@ -1757,10 +1759,12 @@ static inline float dot_q2_K_q8_K_avx2(int nb, const block_q2_K * GGML_RESTRICT 
             const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
             const __m256i q8_3 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
 
-            const __m256i q2_0 = _mm256_and_si256(q2bits, m3);
-            const __m256i q2_1 = _mm256_and_si256(_mm256_srli_epi16(q2bits, 2), m3);
-            const __m256i q2_2 = _mm256_and_si256(_mm256_srli_epi16(q2bits, 4), m3);
-            const __m256i q2_3 = _mm256_and_si256(_mm256_srli_epi16(q2bits, 6), m3);
+            // Keep the high fields scaled by 16. Each signed pair fits in 16 bits (2 * 48 * 128).
+            const __m256i shifted = _mm256_srli_epi16(q2bits, 2);
+            const __m256i q2_0 = _mm256_and_si256(q2bits,  m3);
+            const __m256i q2_1 = _mm256_and_si256(shifted, m3);
+            const __m256i q2_2 = _mm256_and_si256(q2bits,  m30);
+            const __m256i q2_3 = _mm256_and_si256(shifted, m30);
 
             __m256i p0 = _mm256_maddubs_epi16(q2_0, q8_0);
             __m256i p1 = _mm256_maddubs_epi16(q2_1, q8_1);
@@ -1772,12 +1776,11 @@ static inline float dot_q2_K_q8_K_avx2(int nb, const block_q2_K * GGML_RESTRICT 
             p2 = _mm256_madd_epi16(_mm256_shuffle_epi8(scales[j], get_scale_shuffle_q3k(2)), p2);
             p3 = _mm256_madd_epi16(_mm256_shuffle_epi8(scales[j], get_scale_shuffle_q3k(3)), p3);
 
-            p0 = _mm256_add_epi32(p0, p1);
-            p2 = _mm256_add_epi32(p2, p3);
-
-            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p0, p2));
+            sum_lo = _mm256_add_epi32(sum_lo, _mm256_add_epi32(p0, p1));
+            sum_hi = _mm256_add_epi32(sum_hi, _mm256_add_epi32(p2, p3));
         }
 
+        const __m256i sumi = _mm256_add_epi32(sum_lo, _mm256_srai_epi32(sum_hi, 4));
         acc = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(sumi), acc);
 
     }
