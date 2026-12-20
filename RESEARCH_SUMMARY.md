@@ -1,6 +1,6 @@
 # CPU inference and model research on `mz32-devel`
 
-This summary covers the 147 commits and 147 changed files from `origin/HEAD` (`origin/master` at `06e5baa`) through `4216c23`, with author dates from December 14 to 20, 2026. The 148th commit records the page-fault experiments in this summary and the research log. The [research log](RESEARCH_HISTORY.md) contains the detailed runs and reproduction commands. [Administrator settings](USER_ACTIONS.md) and [local presets](run-fastest.sh) describe the tested host.
+This summary covers the 150 commits and 147 changed files from `origin/HEAD` (`origin/master` at `06e5baa`) through `3f69e58`, with author dates from December 14 to 20, 2026. This reporting checkpoint adds the compact AVX2 shift study. The [research log](RESEARCH_HISTORY.md) contains the detailed runs and reproduction commands. [Administrator settings](USER_ACTIONS.md) and [local presets](run-fastest.sh) describe the tested host.
 
 **For ordinary Qwen4 generation on this host, expert placement and adaptive CPU binding made the biggest difference.** Splitting experts raised throughput by 17.2% with worker order held constant. On an already split model, adaptive binding recovered most of the throughput lost to a competing process. The syscall work cut kernel entries by 96.67% with little change in generation speed.
 
@@ -112,14 +112,16 @@ The [`hyperword` drafter](docs/speculative.md#experimental-graph-words-hyperword
 | --- | ---: | --- |
 | [Decode and scheduling](tests/DecodeKernels.smt2) | 6 | Worker placement, backoff, expert rotation, signed Q4_0 arithmetic |
 | [Syscalls](tests/CpuSyscalls.smt2) | 4 | Barrier generations, publication and incomplete page-hint retries, checked before the runtime changes |
-| [AVX2 kernels](tests/CpuKernels.smt2) | 13 | Packed codes, signed products, saturation, scales and minima, lane order, input addresses, BF16 and F32 block indexing |
+| [AVX2 kernels](tests/CpuKernels.smt2) | 19 | Packed codes, signed products, saturation, scales and minima, lane order, input addresses, BF16 and F32 indexing, Q2_K shift schedules and Q4_K shuffle limits |
 | [Page faults](tests/PageFaults.smt2) | 6 | Page coverage and merging, incomplete replies, first use without eviction, page counts and batch size limits |
 
-Both solvers detected each of the 30 deliberate mutations across the four suites. Rocq checked `CpuKernels.v`, `DecodeKernels.v` and [PageFaults.v](tests/PageFaults.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
+Both solvers detected each of the 36 deliberate mutations across the four suites. Rocq checked `CpuKernels.v`, `DecodeKernels.v` and [PageFaults.v](tests/PageFaults.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
 
 **[Q8_0 input limit](RESEARCH_HISTORY.md#q8_0-input-boundary).** All 65,280 byte products in the activation quantizer's target range matched the generic kernel. The remaining 256 inputs exposed 128 differences, exactly when the weight was negative and the activation was -128. This affects the AVX2 sign trick for externally supplied bytes.
 
 **[Compact Q4_K experiment](RESEARCH_HISTORY.md#q4_k-packed-shuffle-experiment).** Shuffling packed weights before splitting nibbles and simplifying the scale mask reduced the current function from 5,005 to 4,087 bytes. Each temporary variant matched 109,296 baseline outputs bit for bit. Median paired time fell 20.65% for a 2048 x 512 product and rose 3.82% at 4096 x 16384. Qwen2.5 decode went from 46.738 to 46.945 t/s and Qwen4 from 17.416 to 17.408. The production kernel remains unchanged.
+
+**[Compact Q2_K and Q4_K logic](RESEARCH_HISTORY.md#compact-avx2-shifts-and-shuffle-limits-2026-12-20).** The two Q4_K rearrangements per stripe are minimal with the existing layout and broadcasts. For Q2_K, two schedules reduce six field shifts to three per 256 weights. Both matched all 389,120 outputs from 24 DeepSeek expert matrices. With eight routed experts, the variant that shifts by two bits first and four bits after accumulation reduced median paired times by 3.29-4.54% at 32 workers and 0.83-3.67% at 16 workers. These are isolated projection results. The [regression test](tests/test-quantize-fns.cpp) is part of the branch. Both kernel variants were experimental.
 
 ### Research behind the changes
 
@@ -141,7 +143,7 @@ The method papers explain the algorithms used or explored on this branch. The sy
 | Merity et al. (2016), [Pointer Sentinel Mixture Models](https://arxiv.org/abs/1609.07843) | Introduced WikiText. The conversion tests used WikiText-2 validation and test excerpts. |
 
 <details>
-<summary>Index of all 147 commits through 4216c23</summary>
+<summary>Index of all 150 commits through 3f69e58</summary>
 
 Each range excludes its left endpoint. Run `git log --reverse --oneline RANGE` with any range below.
 
@@ -161,5 +163,6 @@ Each range excludes its left endpoint. Run `git log --reverse --oneline RANGE` w
 | `7b5ab7d..f0901e1` | 8 | Administrator notes, physical host results, split backoff, solver proofs and syscall changes |
 | `f0901e1..9546361` | 3 | Branch summary, AVX2 kernel proofs, compact shuffle validation and signed-byte limits |
 | `9546361..4216c23` | 3 | Kernel research log, page coverage, first-use model and bounded population requests |
+| `4216c23..3f69e58` | 3 | Page-fault results, compact shift and shuffle proofs, Q2_K field regression test |
 
 </details>
