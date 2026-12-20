@@ -214,7 +214,7 @@ static void test_multi_graph(int n_threads, int n_rounds) {
 }
 
 
-static void test_row_storage_reuse(int n_threads, int mode) {
+static void test_row_storage_reuse(int n_threads, int mode, bool spin) {
     ggml_context * ctx = ggml_init({16*1024*1024, nullptr, false});
     ggml_tensor * storage = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 4096);
     ggml_tensor * narrow = ggml_view_2d(ctx, storage, 1, 4096, sizeof(float), 0);
@@ -240,6 +240,9 @@ static void test_row_storage_reuse(int n_threads, int mode) {
     ggml_cgraph * graph = ggml_new_graph(ctx);
     ggml_build_forward_expand(graph, out);
     auto tpp = ggml_threadpool_params_default(n_threads);
+    if (spin) {
+        tpp.poll = 100;
+    }
     ggml_threadpool_t pool = ggml_threadpool_new(&tpp);
     ggml_cplan plan = ggml_graph_plan(graph, n_threads, pool);
     std::vector<uint8_t> work(plan.work_size);
@@ -269,7 +272,8 @@ int main(int argc, char *argv[]) {
     }
 
     for (int mode = 0; mode < 3; ++mode) {
-        test_row_storage_reuse(n_threads, mode);
+        test_row_storage_reuse(n_threads, mode, false);
+        test_row_storage_reuse(n_threads, mode, true);
     }
 
     test_barrier(n_threads, n_rounds);

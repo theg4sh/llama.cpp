@@ -1370,3 +1370,22 @@ Before changing either runtime path, I checked [CpuSyscalls.smt2](tests/CpuSysca
 - Prefetch. Assume positive merged range lengths and a prefix byte count from [process_madvise](https://man7.org/linux/man-pages/man2/process_madvise.2.html). With [PIDFD_SELF](https://github.com/torvalds/linux/blob/master/include/uapi/linux/pidfd.h) this targets the caller's own mappings. In each batch of up to 64 ranges, advance only over complete ranges. A full batch advances the cursor, while errors or short counts send the remaining suffix to madvise. A partial range may receive the hint again. The last two checks prove the 64-bit partition and subtraction invariants. They do not require all ranges to have equal lengths.
 
 The solvers check the stated bit-vector properties. The C memory-order argument, task eligibility, scheduler progress and kernel semantics are assumptions or separate reasoning. The checks do not prove the generated machine code or a speedup.
+
+### 2026-12-20 - OpenMP wakeups at maximum polling
+
+For eligible graphs, `--poll 100` now reuses the existing ggml atomic barrier between operations inside the OpenMP parallel region. The selector checks each graph, even if the pool is reused. It requires GNU/Linux with OpenMP 4.0 or later at compile time. Abort callbacks, custom callbacks, OpenMP cancellation, an explicit OMP_WAIT_POLICY or GOMP_SPINCOUNT, and polling below 100 retain the runtime barrier. No preset enables continuous spinning. Use dedicated cores for this option because preemption can leave the entire team spinning.
+
+On Qwen4, changing only the CPU library reduced the same trace to 116 syscalls per single-token call. Each call made three futex wakeups and kept the 16 separate prefetch hints. The 24 token IDs and all 5,959,680 F32 logits matched the previous binary byte for byte.
+
+For timing, I used two separate processes per build in baseline, candidate, candidate, baseline order without strace. With the [same host setup](#set-up-the-same-benchmark-after-each-boot), each process ran the following command. The bound expert regions held 9,300 MiB per node with zero off-node pages at both snapshots.
+
+```bash
+GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=0,1 build/bin/llama-bench -m "$model" --offline -ngl 0 -t 32 --load-mode none --numa distribute --poll 100 -p 128 -n 64 -r 5 -o jsonl --verbose
+```
+
+| CPU library | Prompt tokens/s, run means | Decode tokens/s, run means |
+| --- | --- | --- |
+| Original | 115.483, 116.699 | 17.429, 17.431 |
+| Maximum polling with ggml barrier | 116.215, 117.025 | 17.460, 17.567 |
+
+The new row storage checks ran with both default and maximum polling. I ran test-barrier with 1, 2, 3, 8 and 32 workers, with OMP_THREAD_LIMIT=3 on a seven-thread request, with OMP_WAIT_POLICY=PASSIVE and with OMP_CANCELLATION=TRUE. An eight-worker build without OpenMP also passed. A separate four-worker test alternated an ordinary graph, a map callback creating deferred OpenMP tasks, an abort callback returning false and the original graph on one pool. All outputs matched. Only the ordinary graph at poll 100 used fewer wakeups. I also checked poll 50, poll 99 and explicit GOMP_SPINCOUNT.
