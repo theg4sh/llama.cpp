@@ -1746,7 +1746,7 @@ GGML_CPU_NUMA_EXPERTS=1 "${bench[@]}" -m "$qwen4" --load-mode none --numa distri
 
 ## Overlapping Q4_K preparation and products (2026-12-20)
 
-**The best general candidate in this experiment decodes two scale records together and prepares one group ahead.** It reduced median time per AVX2 kernel call by 4.28-8.77% across eight shapes. For Qwen2.5 1.5B Q4_K_M, the median paired change in generation rate was +0.61% on one core and -0.27% at 16 threads. Keep the current dispatch and kernel for now. The optional patch below reproduces the experiment against `b3ae74f`. There is no new runtime flag.
+**The best general candidate in this experiment decodes two scale records together and prepares one group ahead.** It reduced median time per AVX2 kernel call by 4.28-8.77% across eight shapes. For Qwen2.5 1.5B Q4_K_M, the median paired change in generation rate was +0.61% on one core and -0.27% at 16 threads. The [integration results](#ssse3-bounds-and-default-avx2-pipeline-2026-12-20) cover the default implementation in `b054161` and the separate SSSE3 fix.
 
 ### What can overlap
 
@@ -1786,7 +1786,7 @@ For example, with `L=15`, `B=7` and `C=8`, an interval of 8 needs a two-item lea
 
 Test `i < n && d < n-i` for unsigned indices before forming `i+d`. The test `i+d < n` alone accepts a wrapped sum for `i=2^64-2`, `n=2^64-1`, `d=2`. Restrict `n` to the current contiguous worker range. Start a new window after a stride gap or a change of expert.
 
-**Open SSSE3 issue.** In [ggml_vec_dot_q4_0_q8_0](ggml/src/ggml-cpu/arch/x86/quants.c), the SSSE3 fallback adds `sizeof(block_q4_0)` and `sizeof(block_q8_0)` to typed pointers. That advances 18 and 34 blocks respectively, then 36 and 68 at the second hint. With two blocks and `ib=0`, the first addresses are at byte offsets 324 and 1,156 in rows of 36 and 68 bytes. Forming such pointers can exceed a standalone array even if the hint causes no fault. [GCC's prefetch documentation](https://gcc.gnu.org/onlinedocs/gcc/Other-Builtins.html) requires valid address expressions. A fix can remove the four hints or use guarded block offsets, such as `&x[ib+d]` and `&y[ib+d]` after checking `d < nb-ib`. The experiment and patch cover the AVX2 path only.
+**SSSE3 issue fixed in `5e53cf2`.** In [ggml_vec_dot_q4_0_q8_0](ggml/src/ggml-cpu/arch/x86/quants.c), the old SSSE3 fallback added `sizeof(block_q4_0)` and `sizeof(block_q8_0)` to typed pointers. That advances 18 and 34 blocks respectively, then 36 and 68 at the second hint. With two blocks and `ib=0`, the first addresses are at byte offsets 324 and 1,156 in rows of 36 and 68 bytes. Forming such pointers can exceed a standalone array even if the hint causes no fault. [GCC's prefetch documentation](https://gcc.gnu.org/onlinedocs/gcc/Other-Builtins.html) requires valid address expressions. The [fix and checks](#ssse3-q4_0-fix) remove all four hints and verify the remaining loads.
 
 For a contiguous range starting at `base`, the first valid byte of the line containing `x` is `max(base, floor(x/64)*64)`. Emit the base once, then the aligned starts strictly inside the range. A 1,152-byte tile at offset 32 intersects 19 lines. Its last line also contains the beginning of the next contiguous tile. A fixed sequence of 18 hints at 64-byte offsets misses that last line in isolation. Keep address bounds separate from whether a hint merits its cost.
 
@@ -1825,11 +1825,11 @@ I swapped only the CPU library under the same `llama-bench` executable, which re
 | Paired one ahead | 16 | 40 | 47.1136 | 46.9980 | -0.27% | 2/6 |
 | Paired one ahead | 1 | 24 | 11.7347 | 11.7771 | +0.61% | 4/6 |
 
-For the paired decoder the six changes were -1.45%, +1.81%, +2.25%, -0.47%, -0.90% and -0.07% at 16 threads, and +0.56%, +0.70%, +1.13%, -0.23%, -0.10% and +0.67% at one thread. This is weak evidence for a generation improvement on a single core. The 16-thread comparison gives no reason to switch the default. Neither model test isolates the effect of scheduling from the paired decoder.
+For the paired decoder the six changes were -1.45%, +1.81%, +2.25%, -0.47%, -0.90% and -0.07% at 16 threads, and +0.56%, +0.70%, +1.13%, -0.23%, -0.10% and +0.67% at one thread. This is weak evidence for a generation improvement on a single core. The original 16-thread comparison showed no benefit. Neither model test isolates the effect of scheduling from the paired decoder.
 
 The experimental CPU library passed `test-tiled-mulmat`, `test-quantize-fns -v` and 50/50 cases of `test-backend-ops test -b CPU -o MUL_MAT_ID -p n_mats=13`. The earlier 80-test Release result applies to the production kernel. No model logits were compared in these timing runs.
 
-[CpuKernels.smt2](tests/CpuKernels.smt2) adds seven witness and counterexample pairs. Z3 4.16.0 and Bitwuzla 0.11.1 returned `sat` then `unsat` on all 28 pairs in this file and 45 across the four files. Both returned `sat` twice on each isolated mutation below. Rocq 9.3.0 compiled and checked the three modules with no axioms. The [proof commands](#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) include the updated count.
+At `b3ae74f`, [CpuKernels.smt2](tests/CpuKernels.smt2) added seven witness and counterexample pairs. Z3 4.16.0 and Bitwuzla 0.11.1 returned `sat` then `unsat` on all 28 pairs in this file and 45 across the four files. Both returned `sat` twice on each isolated mutation below. Rocq 9.3.0 compiled and checked the three modules with no axioms. The [proof commands](#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) include the updated count.
 
 | Check | Property | Mutation detected |
 | --- | --- | --- |
@@ -1851,7 +1851,7 @@ The experimental CPU library passed `test-tiled-mulmat`, `test-quantize-fns -v` 
 <details>
 <summary>Reproduce the two-library Qwen2.5 comparison on this host</summary>
 
-Run from the repository root with the existing Release `build/bin/llama-bench` and the local model. The script builds the unchanged and experimental CPU libraries in a private tmpfs directory. It applies the diff only to an exported source tree. Read `avg_ts` from each JSON result and pair consecutive processes. The ratio is always trial divided by control, including reversed rounds.
+Run from the repository root with the existing Release `build/bin/llama-bench` and the local model. The script builds the previous and integrated CPU libraries in a private tmpfs directory. It applies the diff only to an exported source tree. Read `avg_ts` from each JSON result and pair consecutive processes. The ratio is always trial divided by control, including reversed rounds.
 
 ```bash
 (
@@ -1861,8 +1861,8 @@ work=$(mktemp -d /tmp/llama-q4-pipeline-XXXXXXXX)
 trap 'rm -r -- "$work"' EXIT
 export TMPDIR="$work" TEMP="$work" TMP="$work" XDG_CACHE_HOME="$work/cache"
 mkdir "$work/src" "$work/control" "$work/ahead"
-git archive b3ae74f | tar -xf - -C "$work/src"
-awk '/^```diff$/ { copy=1; next } copy && /^```$/ { exit } copy' RESEARCH_HISTORY.md > "$work/changes.diff"
+git archive 8e618b9 | tar -xf - -C "$work/src"
+git diff 8e618b9..b054161 -- ggml/src/ggml-cpu/arch/x86/{quants.c,repack.cpp} > "$work/changes.diff"
 cmake -S "$work/src" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
     -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DGGML_CCACHE=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
 for version in control ahead; do
@@ -1892,118 +1892,70 @@ done
 
 </details>
 
-<details>
-<summary>Optional experimental patch for b3ae74f</summary>
+## SSSE3 bounds and default AVX2 pipeline (2026-12-20)
 
-The patch changes the metadata preparation and its order. For an immediate-use control, move each `gemv_q4_K_prepare` call directly above the matching sub-dot. The experimental version below produced the same x86 object code for this kernel as the timed prototype. A clean archive rebuild matched the instruction sequence after normalizing constant addresses.
+### SSSE3 Q4_0 fix
 
-```diff
---- a/ggml/src/ggml-cpu/arch/x86/repack.cpp
-+++ b/ggml/src/ggml-cpu/arch/x86/repack.cpp
-@@ -1566,12 +1566,24 @@
+Commit `5e53cf2` removed the four explicit hints from [ggml_vec_dot_q4_0_q8_0](ggml/src/ggml-cpu/arch/x86/quants.c). The paired loop reads blocks `ib` and `ib+1` under `ib+1 < nb`. At most one scalar block remains. The scale loads, SIMD arithmetic and reduction order are unchanged.
 
- #if defined(__AVX2__)
+To observe invalid hints even when the CPU ignores them, a temporary build recorded the addresses passed to `_mm_prefetch`. The two arrays each had 256 allocated blocks so even the old addresses were inside the backing storage. The observer checked them against the logical row size. For each block count from 0 through 129, both builds returned the exact scalar result. The old loop issued 16,640 hints, including 8,030 outside the logical rows. For two blocks, it requested Q4_0 offsets 324 and 648 and Q8_0 offsets 1,156 and 2,312. The corrected build issued zero hints. A separate Clang ASan and UBSan run with exactly sized arrays passed for block counts 1 through 129.
 
--static inline __m128i gemv_q4_K_scales(const uint8_t * src) {
--    uint32_t words[3];
--    memcpy(words, src, sizeof(words));
--    const uint32_t scales = (words[2] & 0x0f0f0f0fu) | ((words[0] >> 2) & 0x30303030u);
--    const uint32_t mins = ((words[2] >> 4) & 0x0f0f0f0fu) | ((words[1] >> 2) & 0x30303030u);
--    return _mm_set_epi32(mins, words[1] & 0x3f3f3f3fu, scales, words[0] & 0x3f3f3f3fu);
-+static inline __m256i gemv_q4_K_scales(const uint8_t * src) {
-+    // The two lanes read bytes 0..15 and 8..23 of the same group.
-+    const __m256i pair = _mm256_inserti128_si256(
-+            _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *) src)),
-+            _mm_loadu_si128((const __m128i *) (src + 8)), 1);
-+    // Each lane needs the first two words twice and the two nibbles of the last word.
-+    const __m256i ab = _mm256_shuffle_epi8(pair, _mm256_setr_epi32(
-+        0x03020100, 0x03020100, 0x07060504, 0x07060504,
-+        0x07060504, 0x07060504, 0x0b0a0908, 0x0b0a0908));
-+    const __m256i c = _mm256_shuffle_epi8(pair, _mm256_setr_epi32(
-+        -1, 0x0b0a0908, -1, 0x0b0a0908, -1, 0x0f0e0d0c, -1, 0x0f0e0d0c));
-+    const __m256i high = _mm256_and_si256(_mm256_srlv_epi32(ab,
-+        _mm256_setr_epi32(0, 2, 0, 2, 0, 2, 0, 2)),
-+        _mm256_setr_epi32(0x3f3f3f3f, 0x30303030, 0x3f3f3f3f, 0x30303030,
-+                          0x3f3f3f3f, 0x30303030, 0x3f3f3f3f, 0x30303030));
-+    const __m256i low = _mm256_and_si256(_mm256_srlv_epi32(c,
-+        _mm256_setr_epi32(0, 0, 0, 4, 0, 0, 0, 4)), _mm256_set1_epi8(15));
-+    return _mm256_or_si256(high, low);
- }
+[Ssse3Row in CpuKernels.v](tests/CpuKernels.v) proves bounds for the 18-byte and 34-byte records, pair advancement and the scalar tail for a valid nonnegative 32-bit element count. [Check 29](tests/CpuKernels.smt2) compares the signed branch, indices and exclusive byte ends against the block sizes. Z3 and Bitwuzla each rejected two deliberate changes, permitting a pair at the final block and moving the second Q8_0 read one byte too far. Across the four suites, each solver returned 46 witness and no-counterexample pairs. Rocq checked all three modules without axioms. The [commands](#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) run the current suites.
 
- template <bool wide>
-@@ -1623,26 +1635,37 @@
-     return _mm256_add_epi32(_mm256_madd_epi16(lo, scales_0), _mm256_madd_epi16(hi, scales_1));
- }
+The following build isolates SSSE3 on x86-64. Confirm that the disassembled dot contains `pmaddubsw` and no prefetch instructions. The [short-row regression](tests/test-quantize-fns.cpp) covers one to five blocks with exact integer dot products. The numerical test alone cannot detect an ignored hint.
 
-+struct gemv_q4_K_params {
-+    __m256i scales_0;
-+    __m256i scales_1;
-+    __m256i mins_01;
-+};
-+
-+static inline gemv_q4_K_params gemv_q4_K_prepare(const block_q4_Kx8 * b, int64_t sb) {
-+    // rearrange the scales into lane order and widen to 16-bit
-+    const __m128i scalemask = _mm_set_epi8(7, 7, 6, 6, 3, 3, 2, 2, 5, 5, 4, 4, 1, 1, 0, 0);
-+    const __m256i decoded = gemv_q4_K_scales(b->scales + 24 * sb);
-+    const __m128i mins_and_scales_0 = _mm256_castsi256_si128(decoded);
-+    const __m256i scales_0 = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(mins_and_scales_0, scalemask));
-+
-+    const __m128i mins_and_scales_1 = _mm256_extracti128_si256(decoded, 1);
-+    const __m256i scales_1 = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(mins_and_scales_1, scalemask));
-+
-+    // mins of the two sub-blocks, placed side by side
-+    const __m256i mins_01 = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(_mm_shuffle_epi32(mins_and_scales_0, 78), _mm_shuffle_epi32(mins_and_scales_1, 78)));
-+
-+    return {scales_0, scales_1, mins_01};
-+}
-+
- template <bool wide>
- static inline void gemv_q4_K_8x8_sub_dot_avx2(const block_q4_Kx8 * GGML_RESTRICT b,
-         const block_q8_K * GGML_RESTRICT a, const int64_t sb, const __m256i q8s,
--        __m256i * GGML_RESTRICT iacc, __m256i * GGML_RESTRICT iacc_min) {
--
--    // rearrange the scales into lane order and widen to 16-bit
--    const __m128i scalemask = _mm_set_epi8(7, 7, 6, 6, 3, 3, 2, 2, 5, 5, 4, 4, 1, 1, 0, 0);
--    const __m128i mins_and_scales_0 = gemv_q4_K_scales(b->scales + 24 * sb);
--    const __m256i scales_0 = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(mins_and_scales_0, scalemask));
--
--    const __m128i mins_and_scales_1 = gemv_q4_K_scales(b->scales + 24 * sb + 12);
--    const __m256i scales_1 = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(mins_and_scales_1, scalemask));
--
--    // mins of the two sub-blocks, placed side by side
--    const __m256i mins_01 = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(_mm_shuffle_epi32(mins_and_scales_0, 78), _mm_shuffle_epi32(mins_and_scales_1, 78)));
--
--    const __m256i products = gemv_q4_K_8x8_products<wide>(b, a, sb, scales_0, scales_1);
-+        gemv_q4_K_params data, __m256i * GGML_RESTRICT iacc, __m256i * GGML_RESTRICT iacc_min) {
-+
-+    const __m256i products = gemv_q4_K_8x8_products<wide>(b, a, sb, data.scales_0, data.scales_1);
-
-     // multiply the Q8_K block sums (bsums) by the Q4_K mins
--    const __m256i iacc_min_sb = _mm256_madd_epi16(_mm256_shuffle_epi32(q8s, 0), mins_01);
-+    const __m256i iacc_min_sb = _mm256_madd_epi16(_mm256_shuffle_epi32(q8s, 0), data.mins_01);
-
-     *iacc     = _mm256_add_epi32(*iacc,     products);
-     *iacc_min = _mm256_add_epi32(*iacc_min, iacc_min_sb);
-@@ -1661,10 +1684,15 @@
-     __m256i iacc     = _mm256_setzero_si256();
-     __m256i iacc_min = _mm256_setzero_si256();
-
--    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 0, q8s,                          &iacc, &iacc_min);
--    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 1, _mm256_bsrli_epi128(q8s, 4),  &iacc, &iacc_min);
--    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 2, _mm256_bsrli_epi128(q8s, 8),  &iacc, &iacc_min);
--    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 3, _mm256_bsrli_epi128(q8s, 12), &iacc, &iacc_min);
-+    // Prepare the next group before using the current one.
-+    const gemv_q4_K_params p0 = gemv_q4_K_prepare(b, 0);
-+    const gemv_q4_K_params p1 = gemv_q4_K_prepare(b, 1);
-+    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 0, q8s,                          p0, &iacc, &iacc_min);
-+    const gemv_q4_K_params p2 = gemv_q4_K_prepare(b, 2);
-+    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 1, _mm256_bsrli_epi128(q8s, 4),  p1, &iacc, &iacc_min);
-+    const gemv_q4_K_params p3 = gemv_q4_K_prepare(b, 3);
-+    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 2, _mm256_bsrli_epi128(q8s, 8),  p2, &iacc, &iacc_min);
-+    gemv_q4_K_8x8_sub_dot_avx2<wide>(b, a, 3, _mm256_bsrli_epi128(q8s, 12), p3, &iacc, &iacc_min);
-
-     const __m256 row_scale_f32 = _mm256_set1_ps(a->d);
-
+```bash
+(
+set -euo pipefail
+test "$(stat -f -c %T /tmp)" = tmpfs
+work=$(mktemp -d /tmp/llama-ssse3-XXXXXXXX)
+trap 'rm -r -- "$work"' EXIT
+export TMPDIR="$work" TEMP="$work" TMP="$work" XDG_CACHE_HOME="$work/cache"
+cmake -S . -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+    -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF -DGGML_SSE42=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF \
+    -DGGML_AVX512=OFF -DGGML_AVX_VNNI=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_BMI2=OFF \
+    -DCMAKE_C_FLAGS=-mssse3 -DCMAKE_CXX_FLAGS=-mssse3 -DLLAMA_BUILD_TESTS=ON \
+    -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF
+cmake --build "$work/build" --target test-quantize-fns test-tiled-mulmat -j 8
+ctest --test-dir "$work/build" -R '^(test-quantize-fns|test-tiled-mulmat)$' --output-on-failure
+objdump -d --disassemble=ggml_vec_dot_q4_0_q8_0 "$work/build/bin/libggml-cpu.so.1" > "$work/dot"
+grep -q pmaddubsw "$work/dot"
+if grep -qi prefetch "$work/dot"; then exit 1; fi
+)
 ```
 
-</details>
+### Integrated pipeline
+
+Commit `b054161` makes the [one-group schedule](#what-can-overlap) the default in [both AVX2 Q4_Kx8 GEMV variants](ggml/src/ggml-cpu/arch/x86/repack.cpp). The existing call-size threshold still selects the activation load width. Normal CPU repacking selects the kernel for eligible tensors. There is no new flag, intermediate heap allocation or model conversion. The explicit future-tile prefetch experiment stays out of the hot loop.
+
+The [repacked matrix test](tests/test-tiled-mulmat.cpp) packs every six-bit scale and minimum once in a single tile and compares all eight outputs against scalar arithmetic. Substituting group 3's metadata for group 2's in a temporary build failed all eight rows. Release passed 80/80 tests. The SSSE3-only and AVX2-without-F16C builds passed both focused tests. The Clang ASan and UBSan tiled test, 48 two-node NUMA cases and 50 CPU `MUL_MAT_ID` cases selected by `n_mats=13` passed.
+
+For each of native GCC, AVX2 without F16C and sanitized Clang, 1,701,792 outputs plus padding matched the old library byte for byte. The check used three input rows, a stride of `nc+16` floats and weight offsets 0 and 32. Besides the eight shapes below it used one input block with 14,563 and 14,564 tiles, the last narrow and first wide cases at the 16 MiB threshold.
+
+### Integrated timing results
+
+These are new runs on the EPYC 7D12 using the [direct timing method](#direct-cpu-timings). The controls were the previous and integrated Release libraries. Each shape ran on CPU 4 at two alignments with two warmups and 12 alternating pairs per alignment. Each change is the median paired time difference in percent. Negative means less time. Values in nanoseconds are medians per 1,152-byte tile.
+
+| Input x outputs | Previous ns | Integrated ns | Combined | Offset 0 | Offset 32 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 256 x 8 | 67.25 | 61.39 | -9.02% | -7.20% | -10.07% |
+| 512 x 24 | 59.51 | 55.78 | -6.26% | -6.11% | -6.46% |
+| 768 x 152 | 58.24 | 54.92 | -5.71% | -5.48% | -5.75% |
+| 2048 x 512 | 60.00 | 54.91 | -7.48% | -11.06% | -1.94% |
+| 1536 x 8960 | 61.18 | 57.28 | -6.30% | -5.78% | -7.08% |
+| 4096 x 8192 | 97.77 | 88.12 | -10.13% | -11.02% | -9.83% |
+| 4096 x 16384 | 104.72 | 96.04 | -8.31% | -11.52% | -7.50% |
+| 8192 x 16384 | 100.29 | 94.80 | -5.44% | -7.70% | -2.39% |
+
+**The kernel ran faster in isolation. Generation showed mixed results.** Both comparisons used Q4_K_M models, repacking, CPU-only execution, load mode none and interleaved allocations over nodes 0 and 1. Qwen4 35B-A3B used split experts and NUMA distribute. Rates are median tokens/s. Positive changes are faster. Each pair compared the integrated rate to its own control, reversing run order on alternate pairs.
+
+| Model | Threads | Measurement | Steps | Pairs | Previous | Integrated | Paired change | Pairs faster |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5 1.5B | 16 | Separate processes | 40 | 6 | 46.8917 | 46.9014 | +0.22% | 4 |
+| Qwen4 35B-A3B | 32 | Separate processes | 32 | 4 | 17.0085 | 15.9273 | -4.63% | 1 |
+| Qwen2.5 1.5B | 16 | Same loaded model | 32 | 8 | 46.3097 | 46.1168 | -0.27% | 1 |
+| Qwen4 35B-A3B | 32 | Same loaded model | 20 | 8 | 16.3027 | 16.3061 | -0.02% | 3 |
+
+Separate processes used the same `llama-bench` executable with the default warmup, no prompt and three repetitions. The Qwen4 changes were -4.38%, -9.50%, +0.05% and -4.89%. To repeat the Qwen4 comparison with the libraries built above, use two rounds of `control ahead ahead control` with `GGML_CPU_NUMA_EXPERTS=1`, `--numa distribute -t 32 -n 32` and the local Qwen4 GGUF.
+
+A second driver held model weights and context addresses fixed. A temporary wrapper called the actual old or new GEMV function via a function pointer. Warmup counted 263,884 calls per implementation on Qwen2.5 and 760,256 on Qwen4. Timed runs omitted the counter. Each run cleared the context, processed `The capital of France is` with special tokens, then timed greedy generation including logit copies and argmax. Context length was 512 with batch and microbatch 128. Each run matched the baseline's 5,013,888 Qwen2.5 and 5,214,720 Qwen4 FP32 logits, including the final prompt position. Independent launches with the two unmodified libraries also matched all logits and greedy token IDs. The same-model comparison did not reproduce the larger Qwen4 drop seen on separate launches. The sample leaves the cause of that difference unresolved.

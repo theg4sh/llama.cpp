@@ -1,6 +1,6 @@
 # CPU inference and model research on `mz32-devel`
 
-This summary covers the 157 commits and 147 changed files from `origin/HEAD` (`origin/master` at `06e5baa`) through `b3ae74f`, with author dates from December 14 to 20, 2026. The [AVX2 follow-up](RESEARCH_HISTORY.md#production-avx2-kernels-2026-12-20) includes the production results and test limits. The [pipeline study](RESEARCH_HISTORY.md#overlapping-q4_k-preparation-and-products-2026-12-20) includes an experimental AVX2 patch. The [research log](RESEARCH_HISTORY.md) contains the detailed runs and reproduction commands. [Administrator settings](USER_ACTIONS.md) and [local presets](run-fastest.sh) describe the tested host.
+This summary covers the 160 commits and 147 changed files from `origin/HEAD` (`origin/master` at `06e5baa`) through `b054161`, with author dates from December 14 to 20, 2026. The [AVX2 follow-up](RESEARCH_HISTORY.md#production-avx2-kernels-2026-12-20) includes the production results and test limits. The [pipeline follow-up](RESEARCH_HISTORY.md#ssse3-bounds-and-default-avx2-pipeline-2026-12-20) covers the default AVX2 schedule, SSSE3 fix and generation measurements. The [research log](RESEARCH_HISTORY.md) contains the detailed runs and reproduction commands. [Administrator settings](USER_ACTIONS.md) and [local presets](run-fastest.sh) describe the tested host.
 
 **For ordinary Qwen4 generation on this host, expert placement and adaptive CPU binding made the biggest difference.** Splitting experts raised throughput by 17.2% with worker order held constant. On an already split model, adaptive binding recovered most of the throughput lost to a competing process. The syscall work cut kernel entries by 96.67% with little change in generation speed.
 
@@ -113,10 +113,10 @@ Rocq/Coq specifications cover [routing, block order and slot reuse](tests/CpuKer
 | --- | ---: | --- |
 | [Decode and scheduling](tests/DecodeKernels.smt2) | 6 | Worker placement, backoff, expert rotation, signed Q4_0 arithmetic |
 | [Syscalls](tests/CpuSyscalls.smt2) | 4 | Barrier generations, publication and incomplete page-hint retries, checked before the runtime changes |
-| [x86 kernels](tests/CpuKernels.smt2) | 28 | Packed codes, signed products, saturation, scales and minima, lane order, input addresses, BF16 and F32 indexing, Q2_K shift schedules and Q4_K shuffle limits, full-range Q8_0 reconstruction, lookahead bounds, cache lines, overlapping Q4_K loads and scale decoding |
+| [x86 kernels](tests/CpuKernels.smt2) | 29 | Packed codes, signed products, saturation, scales and minima, lane order, input addresses, BF16 and F32 indexing, Q2_K shift schedules and Q4_K shuffle limits, full-range Q8_0 reconstruction, lookahead bounds, cache lines, overlapping Q4_K loads and scale decoding, SSSE3 pair and tail bounds |
 | [Page faults](tests/PageFaults.smt2) | 6 | Page coverage and merging, incomplete replies, first use without eviction, page counts and batch size limits |
 
-Both solvers passed all 45 pairs. They detected the 36 earlier deliberate errors, three errors in the updated Q4_K and Q8_0 checks and seven in the pipeline checks. Rocq checked `CpuKernels.v`, `DecodeKernels.v` and [PageFaults.v](tests/PageFaults.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
+Both solvers passed all 46 pairs. They detected the 36 earlier deliberate errors, three in the updated Q4_K and Q8_0 checks, seven in the pipeline checks and two in the SSSE3 bounds. Rocq checked `CpuKernels.v`, `DecodeKernels.v` and [PageFaults.v](tests/PageFaults.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
 
 **[Production AVX2 kernels](RESEARCH_HISTORY.md#production-avx2-kernels-2026-12-20).** The following changes require no flags. The speed figures compare paired runs on the EPYC host. The research log gives separate stock benchmark results.
 
@@ -128,9 +128,11 @@ Release passed 80/80 tests. Direct sanitized checks passed on all three kernels.
 
 ### Overlapping data preparation with CPU work
 
-**The [Q4_K prototype](RESEARCH_HISTORY.md#overlapping-q4_k-preparation-and-products-2026-12-20) remains experimental.** Two overlapping 16-byte loads decode a 24-byte pair of scale records together. Preparing one group ahead lets the CPU start that work before the current group finishes. On the EPYC 7D12, the combined change reduced median kernel time by 4.28-8.77% across eight shapes. With the new decoder held constant, scheduling alone ranged from a 2.17% saving to a 0.86% slowdown. Qwen2.5 1.5B Q4_K_M generation changed by +0.61% on one core and -0.27% at 16 threads across six pairs each. The default kernel is unchanged.
+**The [AVX2 Q4_K pipeline](RESEARCH_HISTORY.md#integrated-pipeline) is enabled by default for repacked Q4_Kx8 matrix-vector calls.** Two overlapping 16-byte loads cover a 24-byte pair of scale records. Both activation load variants prepare the next group before evaluating the current products. No new option or model conversion is needed. The [original scheduling comparison](RESEARCH_HISTORY.md#overlapping-q4_k-preparation-and-products-2026-12-20) held the decoder constant and measured a 2.17% saving to a 0.86% slowdown from scheduling alone.
 
-Prefetching 18 lines two tiles ahead cut time by 14.19% at 18 MiB and increased it by 12.11% at 36 MiB and 17.92% at 72 MiB. The [address checks](RESEARCH_HISTORY.md#address-checks-and-prefetching) also found an open SSSE3 Q4_0 issue. Adding byte sizes to typed pointers can form out-of-range prefetch addresses on short rows.
+The [integrated kernel](RESEARCH_HISTORY.md#integrated-timing-results) reduced median time by 5.44-10.13% across eight direct tests. On Qwen2.5 1.5B Q4_K_M at 16 threads, generation changed by +0.22% across launches and -0.27% with the same model loaded. For Qwen4 35B-A3B Q4_K_M at 32 threads, the results were -4.63% and -0.02% respectively. The separate-launch Qwen4 regression remains unexplained. All 10,228,608 FP32 logits matched the previous library.
+
+The [SSSE3 Q4_0 fix](RESEARCH_HISTORY.md#ssse3-q4_0-fix) removed four prefetches that added byte counts to typed pointers. The observer counted 8,030 hints outside logical rows before the fix and zero afterwards. The separate AVX2 experiment with 18 explicit hints two tiles ahead slowed the 36 and 72 MiB cases. It stays disabled.
 
 ### Research behind the changes
 
@@ -140,7 +142,7 @@ The method papers explain the algorithms used or explored on this branch. The sy
 | --- | --- |
 | Rau (1994), [Iterative Modulo Scheduling](https://shiftleft.com/mirrors/www.hpl.hp.com/techreports/94/HPL-94-115.pdf#page=24) | Resource and recurrence limits for starting the next iteration. The local proof also bounds slot reuse and finite completion time. |
 | Mowry, Lam and Gupta (1992), [Design and Evaluation of a Compiler Algorithm for Prefetching](https://www.cs.cmu.edu/afs/cs/academic/class/15745-s06/web/handouts/mowry-asplos92.pdf#page=5) | Selective prefetch and the tradeoff between latency hiding and extra instructions. |
-| Goto and van de Geijn (2008), [Anatomy of High-Performance Matrix Multiplication](https://www.cs.utexas.edu/~flame/pubs/GotoTOMS_revision.pdf) | Preparing packed operands for the inner loop. The prototype keeps the existing Q4_Kx8 layout. |
+| Goto and van de Geijn (2008), [Anatomy of High-Performance Matrix Multiplication](https://www.cs.utexas.edu/~flame/pubs/GotoTOMS_revision.pdf) | Preparing packed operands for the inner loop. The AVX2 pipeline keeps the existing Q4_Kx8 layout. |
 | Nguyen et al. (2024), [Turning Up the Heat](https://arxiv.org/abs/2407.01082) | [Min-p sampling](RESEARCH_HISTORY.md#token-selection-and-verification) sets the threshold relative to the most probable token. The branch optimizes candidate storage. |
 | Leviathan, Kalman and Matias (2022), [Fast Inference from Transformers via Speculative Decoding](https://arxiv.org/abs/2211.17192) | Draft acceptance and residual sampling after rejection. The branch indexes draft probabilities to speed up that step. |
 | Feher et al. (2025), [Retrofitting Large Language Models with Dynamic Tokenization](https://aclanthology.org/2025.acl-long.1444/) | Motivated the [local vocabulary experiments](pocs/hyperwords/PROSE.md#model-decisions) with a frozen model. |
@@ -155,7 +157,7 @@ The method papers explain the algorithms used or explored on this branch. The sy
 | Merity et al. (2016), [Pointer Sentinel Mixture Models](https://arxiv.org/abs/1609.07843) | Introduced WikiText. The conversion tests used WikiText-2 validation and test excerpts. |
 
 <details>
-<summary>Index of all 157 commits through b3ae74f</summary>
+<summary>Index of all 160 commits through b054161</summary>
 
 Each range excludes its left endpoint. Run `git log --reverse --oneline RANGE` with any range below.
 
@@ -178,5 +180,6 @@ Each range excludes its left endpoint. Run `git log --reverse --oneline RANGE` w
 | `4216c23..3f69e58` | 3 | Page-fault results, compact shift and shuffle proofs, Q2_K field regression test |
 | `3f69e58..ff77ca8` | 5 | Compact shift study, production Q2_K and Q4_K, Q8_0 endpoint handling and read-only FP16 loads |
 | `ff77ca8..b3ae74f` | 2 | Production AVX2 measurements and formal checks for pipelining, prefetch bounds and scale decoding |
+| `b3ae74f..b054161` | 3 | Pipeline study, SSSE3 bounds fix and default AVX2 Q4_K pipeline with regression tests |
 
 </details>
