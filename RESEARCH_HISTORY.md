@@ -2362,10 +2362,59 @@ In four separate control processes I used the [NPS2 workload](#nps2-control-for-
 | Launcher fallback | 119.183, 109.552, 113.560 | 114.098 | 15.177, 15.229, 15.155 | 15.187 |
 | Distribute | 95.356, 94.425, 97.498 | 95.759 | 15.973, 16.006, 15.921 | 15.967 |
 
-The process means were 96.140 prompt and 15.912 generation t/s with distribution, and 109.059 and 15.075 with the launcher fallback. The next comparison needs two memory targets with their actual Linux IDs.
+The process means were 96.140 prompt and 15.912 generation t/s with distribution, and 109.059 and 15.075 with the launcher fallback. These are controls for the [split on the two populated nodes](#measured-placement-on-memory-nodes-1-and-2).
 
 ### Two memory targets and four CPU groups
 
 [MiddleNodes](tests/InferenceData.v) proves that logical side 0 uses memory node 1 with CPUs from nodes 1 and 0, and side 1 uses memory node 2 with CPUs from nodes 2 and 3. Each pair is in one socket half on this layout. A worker on a CPU-only node still accesses remote RAM. The proof also covers merging unequal allowed CPU lists. After k ranks, the number of entries written is `min(k, local) + min(k, peer)`. Advancing one rank appends exactly the available entries without exceeding the sum of the two lengths. The local list must be nonempty.
 
 [InferenceData queries 29 and 30](tests/InferenceData.smt2) check the inverse mapping for all 32 physical cores on this boot and the prefix bounds for lists totalling at most 512 CPUs. Z3 4.16.0 and Bitwuzla 0.11.1 each returned 78 witness and violation pairs across the five files. Both detected changing the peer index from `3 * side` to `side + 2` and allowing one extra peer at the end of the shorter list. Rocq 9.3.0 checked all four kernel and memory modules without axioms. The cached standard library required the matching OCaml 5.5.0 build of Rocq, extracted from the package cache into tmpfs. The proofs cover the ordering and bounds. Actual CPU masks and physical pages require separate tests.
+
+### Measured placement on memory nodes 1 and 2
+
+In `dc78be2`, the opt-in [launcher](run-fastest.sh) recognizes `online=0-3` with `has_memory=1-2` in addition to the two fully populated layouts. [CPU initialization](ggml/src/ggml-cpu/ggml-cpu.c) checks for an allowed CPU on each memory node and verifies a bound test page on each target. [Repacking](ggml/src/ggml-cpu/repack.cpp) uses two logical slices on this boot. The first is bound to node 1, the second to node 2. Each node stores half the repacked expert rows.
+
+Within each CPU group the scheduler alternates the permitted ranks from the memory node and its CPU-only peer. On this host the first eight workers run on CPUs 8, 16, 0, 24, 9, 17, 1 and 25. At 32 workers this uses CPUs 0-31 once each. During affinity backoff a worker may move within its group. This pairing assumes the host's socket halves. All off-node distances in the firmware table are equal, so it does not establish a lower latency between any two different nodes.
+
+I ran the [continuation procedure](NPS4_CONTINUATION.md) with the native AVX2 OpenMP Release build (GCC 16.2.1), the same 36,007,915,296-byte Qwen4 Q4_K_M snapshot and four fresh processes. The benchmark build reported `6751fbf` plus the uncommitted placement changes. Both modes used 32 threads, interleaved allocations on 1 and 2, private loading, `--numa distribute --poll 100 -fa on`, normal warmup and three repetitions of pp512 and tg64. Setting `GGML_CPU_NUMA_EXPERTS` to 1 enables both worker binding and row placement. The measured change includes both. All rates are tokens/s. Means use the benchmark time measurements before rounding.
+
+| Split | Existing tokens | Prompt samples | Mean | Generation samples | Mean |
+| --- | ---: | --- | ---: | --- | ---: |
+| 0 | 0 | 94.1666, 95.4302, 98.5395 | 96.045 | 15.8355, 15.7153, 15.7295 | 15.760 |
+| 1 | 0 | 125.324, 124.295, 125.444 | 125.021 | 17.3981, 17.3488, 17.3352 | 17.361 |
+| 1 | 0 | 125.704, 125.621, 125.349 | 125.558 | 17.4070, 17.3435, 17.3390 | 17.363 |
+| 0 | 0 | 99.1144, 96.5662, 99.2979 | 98.326 | 16.0494, 16.1072, 15.9743 | 16.044 |
+| 1 | 4,096 | 107.016, 106.808, 106.836 | 106.887 | 15.0556, 15.1372, 15.1663 | 15.120 |
+| 1 | 12,288 | 99.2454, 99.3564, 99.1191 | 99.240 | 14.5378, 14.5558, 14.5696 | 14.554 |
+
+The two paired changes were +30.17% and +27.70% for prompts, and +10.16% and +8.22% for generation. The mean of the process rates changed from 97.186 to 125.289 prompt t/s (+28.92%) and from 15.902 to 17.362 generation t/s (+9.18%). A separate unsplit control with `--cpu-mask 0xffffffff --cpu-strict 1` in place of `--numa distribute` reached 127.378 and 123.411 prompt t/s and 15.926 and 15.946 generation t/s. These exploratory runs overlapped some tool setup. Binding alone is a strong prompt baseline. The split runs had higher generation rates.
+
+The split means at zero depth are 1.60% and 1.62% below the earlier NPS2 control. The longer runs used separate processes with `-d 4096` and `-d 12288` on top of the split settings. At 12,288 existing tokens, all three prompt rates were close to 99 t/s with placement active. These are model evaluation rates. Speculative acceptance and prompt reuse also affect server reports. There is no evidence here of a speed advantage from switching the firmware to NPS4 with the present channel population.
+
+### Strict pinning on the 32 physical cores
+
+I repeated the four launches on a quiet host with Release build 485 at `dc78be2`. This time the unsplit runs used `--cpu-mask 0xffffffff --cpu-strict 1` in place of `--numa distribute`. The two split runs retained the preceding settings. Snapshots of `Cpus_allowed_list` for the worker threads in both split processes and the last pinned process showed one thread per physical core on CPUs 0-31. The pinned process used sequential CPU order. The split workers used the paired order above.
+
+| Policy | Prompt samples | Mean | Generation samples | Mean |
+| --- | --- | ---: | --- | ---: |
+| Pinned | 128.773, 128.485, 128.221 | 128.493 | 15.9163, 15.9114, 15.8644 | 15.897 |
+| Split | 123.750, 123.655, 124.191 | 123.865 | 17.2213, 17.2783, 17.2111 | 17.237 |
+| Split | 124.729, 124.333, 122.838 | 123.967 | 17.2898, 17.2507, 17.2534 | 17.265 |
+| Pinned | 128.180, 127.697, 127.743 | 127.873 | 15.9404, 15.9220, 15.9129 | 15.925 |
+
+Relative to strict pinning, split placement changed prompt rates by -3.60% and -3.06% in the two pairs. The means were 128.183 pinned and 123.916 split (-3.33%). Generation changed by +8.43% and +8.41%, with means of 15.911 pinned and 17.251 split (+8.42%). For Qwen4 on this boot, use the split for generation and consider strict pinning for workloads dominated by prompt processing. The two policies also change worker order, so this comparison cannot isolate the contribution of memory placement alone.
+
+### NPS4 correctness and fallback checks
+
+The [placement test](tests/test-tiled-mulmat.cpp) passed all 80 Q4_K and Q6_K routing cases for each of three CPU masks, `0-63`, `8-23` and `0,8-11,16-19,24-25`. It checked page locations with `move_pages`, worker groups with `getcpu`, allowed CPUs and restoration of the caller's mask. A separate callback checked the exact worker order at 32 and 64 threads and the group assignments at 3, 10 and 16 threads. Hiding the CPUs on either or both memory nodes disabled placement. The page policy test passed. The portable build without AVX2 declined the split.
+
+All 81 Release tests and 1,838 CPU `MUL_MAT_ID` cases passed. A Clang pthread build with AddressSanitizer, leak detection and UndefinedBehaviorSanitizer passed all 80 placement cases. KVM guests with two and four populated nodes each passed all 80 cases. Restricting them to one CPU node disabled the split. Guests with one or three nodes also retained default placement. All five retained launcher presets passed dry runs, including checks that manual CPU and repack options take precedence.
+
+For each model below, the CPU API processed `The capital of France is` with special tokens and greedy decoding, 32 threads, a 2,048-token context, batch and microbatch 512, F16 KV and flash attention. The split build and the saved `81ac5f9` CPU library without splitting both used interleaved allocations and `--numa distribute`. Qwen4 used private loading and GLM used direct I/O. I compared the complete FP32 vocabulary at every step. Before and after generation, I queried every 4 KiB page in the split process's bound regions with `move_pages` and checked it against the policy in `/proc/self/numa_maps`.
+
+| Launcher preset | Steps | Finite logits compared | Bound regions per node | Pages per node in each snapshot |
+| --- | ---: | ---: | ---: | ---: |
+| `qwen4` | 25 | 6,208,000 | 120 | 2,380,800 |
+| `glm` (GLM-5.3 Flash Q4_K) | 9 | 1,393,920 | 126 | 20,901,888 |
+
+All 7,601,920 logits matched byte for byte. Both snapshots for every model had zero misplaced pages. The snapshots cover the bound regions at those two times. They cannot establish continuous residency or the latency of individual memory channels. The [single-turn CLI check](NPS4_CONTINUATION.md) with reasoning and speculation disabled returned `Paris`.
