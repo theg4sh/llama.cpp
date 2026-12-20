@@ -597,6 +597,7 @@ struct ggml_numa_node {
 struct ggml_numa_nodes {
     enum ggml_numa_strategy numa_strategy;
     bool split_experts;
+    uint32_t first_expert_node;
     struct ggml_numa_node nodes[GGML_NUMA_MAX_NODES];
     uint32_t n_nodes;
     uint32_t total_cpus; // hardware threads on system
@@ -682,6 +683,23 @@ static uint32_t ggml_get_numa_affinity(void) {
 }
 #endif
 
+#if defined(GGML_REPACK_NUMA_EXPERTS)
+static struct ggml_numa_node ggml_numa_pair_cpus(const struct ggml_numa_node * local, const struct ggml_numa_node * peer) {
+    struct ggml_numa_node group = {0};
+    GGML_ASSERT(local->n_cpus + peer->n_cpus <= GGML_NUMA_MAX_CPUS);
+    // Alternate CPU ranks so physical cores on both nodes precede their SMT siblings.
+    for (uint32_t i = 0; i < local->n_cpus || i < peer->n_cpus; ++i) {
+        if (i < local->n_cpus) {
+            group.cpus[group.n_cpus++] = local->cpus[i];
+        }
+        if (i < peer->n_cpus) {
+            group.cpus[group.n_cpus++] = peer->cpus[i];
+        }
+    }
+    return group;
+}
+#endif
+
 void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
     if (g_state.numa.n_nodes > 0) {
         fprintf(stderr, "ggml_numa_init: NUMA already initialized\n");
@@ -704,21 +722,29 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
 #if defined(GGML_REPACK_NUMA_EXPERTS)
     const char * opt = getenv("GGML_CPU_NUMA_EXPERTS");
     const bool split = opt && strcmp(opt, "1") == 0 && numa_flag == GGML_NUMA_STRATEGY_DISTRIBUTE;
+    uint32_t first = 0;
     uint32_t parts = 0;
     if (split) {
-        FILE * f = fopen("/sys/devices/system/node/online", "r");
-        char online[32];
-        if (f) {
-            if (fgets(online, sizeof(online), f)) {
-                if (strcmp(online, "0-1\n") == 0) {
-                    parts = 2;
-                } else if (strcmp(online, "0-3\n") == 0) {
-                    parts = 4;
-                }
+        FILE * all = fopen("/sys/devices/system/node/online", "r");
+        FILE * ram = fopen("/sys/devices/system/node/has_memory", "r");
+        char online[32], memory[32];
+        if (all && ram && fgets(online, sizeof(online), all) && fgets(memory, sizeof(memory), ram)) {
+            if (strcmp(online, "0-1\n") == 0 && strcmp(memory, "0-1\n") == 0) {
+                parts = 2;
+            } else if (strcmp(online, "0-3\n") == 0 && strcmp(memory, "0-3\n") == 0) {
+                parts = 4;
+            } else if (strcmp(online, "0-3\n") == 0 && strcmp(memory, "1-2\n") == 0) {
+                first = 1;
+                parts = 2;
             }
-            fclose(f);
         }
-        if (!parts || !ggml_cpu_numa_probe(parts)) {
+        if (all) {
+            fclose(all);
+        }
+        if (ram) {
+            fclose(ram);
+        }
+        if (!parts || !ggml_cpu_numa_probe(first, parts)) {
             GGML_LOG_WARN("CPU_REPACK: need two or four usable memory nodes and permission to bind and query pages, keeping default placement\n");
             return;
         }
@@ -785,17 +811,25 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
 
 #if defined(GGML_REPACK_NUMA_EXPERTS)
     if (split) {
-        bool usable = g_state.numa.n_nodes == parts;
+        bool usable = g_state.numa.n_nodes == (first == 1 ? 4 : parts);
         for (uint32_t i = 0; i < parts; ++i) {
-            usable = usable && g_state.numa.nodes[i].n_cpus > 0;
+            usable = usable && g_state.numa.nodes[first + i].n_cpus > 0;
         }
         if (!usable) {
-            GGML_LOG_WARN("CPU_REPACK: need allowed CPUs on every node, keeping default placement\n");
+            GGML_LOG_WARN("CPU_REPACK: need allowed CPUs on every memory node, keeping default placement\n");
             g_state.numa.n_nodes = 0;
             return;
         }
+        if (first == 1) {
+            // Each socket half has a memory node and a CPU-only peer. Distribute over the two groups.
+            struct ggml_numa_node * nodes = g_state.numa.nodes;
+            nodes[0] = ggml_numa_pair_cpus(&nodes[1], &nodes[0]);
+            nodes[1] = ggml_numa_pair_cpus(&nodes[2], &nodes[3]);
+            g_state.numa.n_nodes = parts;
+        }
+        g_state.numa.first_expert_node = first;
         g_state.numa.split_experts = true;
-        GGML_LOG_INFO("CPU_REPACK: split eligible Q4_K and Q6_K expert rows across %u NUMA nodes\n", parts);
+        GGML_LOG_INFO("CPU_REPACK: split eligible Q4_K and Q6_K expert rows across %u NUMA nodes (%u-%u)\n", parts, first, first + parts - 1);
     }
 #endif
 
@@ -822,6 +856,10 @@ bool ggml_is_numa(void) {
 #if defined(GGML_REPACK_NUMA_EXPERTS)
 int ggml_cpu_expert_nodes(void) {
     return g_state.numa.split_experts ? g_state.numa.n_nodes : 0;
+}
+
+int ggml_cpu_first_expert_node(void) {
+    return g_state.numa.first_expert_node;
 }
 #endif
 

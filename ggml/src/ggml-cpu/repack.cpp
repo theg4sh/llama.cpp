@@ -49,8 +49,8 @@ static bool bind_expert_rows(void * base, size_t size, int node) {
     return syscall(SYS_mbind, base, size, MPOL_BIND | MPOL_F_STATIC_NODES, &mask, 8 * sizeof(mask), 0) == 0;
 }
 
-bool ggml_cpu_numa_probe(int nodes) {
-    if ((nodes != 2 && nodes != 4) || sysconf(_SC_PAGESIZE) != numa_page_size) {
+bool ggml_cpu_numa_probe(int first, int nodes) {
+    if ((nodes != 2 && nodes != 4) || first < 0 || first > 4 - nodes || sysconf(_SC_PAGESIZE) != numa_page_size) {
         return false;
     }
     const size_t size = nodes * numa_page_size;
@@ -63,13 +63,13 @@ bool ggml_cpu_numa_probe(int nodes) {
     bool ok = true;
     for (int i = 0; i < nodes && ok; ++i) {
         pages[i] = p + i * numa_page_size;
-        ok = bind_expert_rows(pages[i], numa_page_size, i);
+        ok = bind_expert_rows(pages[i], numa_page_size, first + i);
     }
     if (ok) {
         memset(p, 1, size);
         ok = syscall(SYS_move_pages, 0, nodes, pages, nullptr, actual, 0) == 0;
         for (int i = 0; i < nodes && ok; ++i) {
-            ok = actual[i] == i;
+            ok = actual[i] == first + i;
         }
     }
     munmap(p, size);
@@ -5136,10 +5136,11 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             slice.nb[3] = slice.nb[2];
             const size_t span = data_size / numa_nodes;
             GGML_ASSERT((uintptr_t) t->data % numa_page_size == 0 && span % numa_page_size == 0 && span == slice.nb[2] * t->ne[2]);
+            const int first = ggml_cpu_first_expert_node();
             for (int side = 0; side < numa_nodes; ++side) {
                 auto * base = (char *) t->data + side * span;
-                if (!bind_expert_rows(base, span, side)) {
-                    GGML_LOG_WARN("CPU_REPACK: failed to bind %s to node %d, using existing memory policy\n", t->name, side);
+                if (!bind_expert_rows(base, span, first + side)) {
+                    GGML_LOG_WARN("CPU_REPACK: failed to bind %s to node %d, using existing memory policy\n", t->name, first + side);
                 }
             }
             // An adjacent allocation can fault a huge page before mbind. Drop only the private destination.
