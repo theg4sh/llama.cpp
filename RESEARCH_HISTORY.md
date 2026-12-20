@@ -1350,7 +1350,7 @@ To repeat on a system with Python wheels for both solvers, use a tmpfs directory
     python3 -m venv "$work/venv"
     bin="$work/venv/bin"
     "$bin/python" -m pip install --no-cache-dir --only-binary=:all: z3-solver==4.16.0.0 bitwuzla==0.11.1
-    for spec in DecodeKernels:7 CpuSyscalls:4 CpuKernels:29 PageFaults:6 InferenceData:19; do
+    for spec in DecodeKernels:7 CpuSyscalls:4 CpuKernels:29 PageFaults:6 InferenceData:21; do
         proof=tests/${spec%:*}.smt2
         pairs=${spec#*:}
         timeout 135 "$bin/z3" "$proof" >"$work/z3"
@@ -2136,3 +2136,58 @@ Median process rates were 17.3565 and 17.4230 t/s. The median paired change was 
 The [cp18d experiment](#cp18d-per-thread-src1-conversion-variant---flat-reverted-2026-12-17t161216z) replicated every converted input. A narrower experiment targets a shared, immutable, one-token gate/up input of at most 2,048 values. Each worker converts the same input to eight or fewer Q8_K blocks on its own stack and walks immutable expert IDs. It advances the row schedule once per live slot, including repeated experts, and skips -1. Only worker zero clears skipped destinations. The graph completion barrier remains required.
 
 [LocalProjection](tests/InferenceData.v) proves that walking slots directly gives the same ordered slot and rank sequence as filtering first, that deterministic local and published conversions give the same products, and that one worker's write preserves another worker's storage. The byte bound uses 256 elements and 292 bytes per block. [Checks 17-19](tests/InferenceData.smt2) model the bound, the rank rotation and worker-indexed storage. Z3 and Bitwuzla returned a witness and excluded violations in each case. Both found violations for a 2,335-byte buffer, rotating on a skipped slot and aliasing a peer's row. These models assume distinct stacks, immutable inputs and unique output slots. They cannot establish those C++ conditions or timing.
+
+## Barrier, expert access and Q4_0 controls (2026-12-20)
+
+### Quiet host and conversion
+
+Each cell is the median of two fresh processes, each reporting the mean of three repetitions. I used the Release build from `2233690` on the two-node EPYC with no other inference, compilation or proof jobs during the retained barrier runs. The Qwen4 test order was BAAB, the dense and private-buffer comparisons ABBA. An earlier Qwen4 run overlapped proof jobs and dropped to 113.26 prompt t/s. The independent repeat below excludes that whole first series. Flags were `-ngl 0 -lm none -o jsonl -r 3 -p 512 -n 64 -fa on --poll 100` under `numactl -i 0,1`. Qwen4 used `GGML_CPU_NUMA_EXPERTS=1 -t 32 --numa distribute`. Qwen2.5 used `-t 16 -C 0xffff --cpu-strict 1`. For the first two comparisons, A sets `GGML_CPU_DISABLE_BARRIER_SKIP=1` and B unsets it. This switch affects safe graph boundaries only.
+
+| A and B | A prompt | B prompt | A generation | B generation |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4 forced and automatic graph barriers | 127.604 | 127.431 | 17.586 | 17.610 |
+| Qwen2.5 forced and automatic graph barriers | 328.762 | 329.033 | 45.496 | 45.400 |
+| Qwen4 shared and private gate/up input | 127.948 | 127.443 | 17.632 | 17.629 |
+
+The private version implemented the [one-token conversion](#qwen4-launch-repeat-and-private-activation-proof-2026-12-20) in a temporary build of `repack_expert_pair_q4_K`. It used an aligned local array of eight Q8_K blocks and a direct ID walk per slice. The first generation-only test at 48 tokens moved by -0.25% and +1.00%. At 64 tokens it moved by +0.13% and -0.16%. There is no reason to replicate conversion work across all workers. The branch retains the shared activation and route publication barrier. Other repack barriers publish dense conversions, initialize chunk scheduling, publish prefill routes or synchronize a dense pair. Simply deleting any of them can expose unfinished data. The [earlier race](#cp18c-bug---dropped-mul_mat_id-barrier-raced-src1-restored-2026-12-17t155117z) is a concrete example.
+
+### Isolating expert access
+
+The [active payload correction](#qwen4-bandwidth-correction) gives 2,729,697,280 bytes per token, or 45.9 GB/s at 16.8 t/s and 48.1 GB/s at 17.61 t/s. The early 28.5 GB/s figure undercounted the active weights. I tested three proposed explanations for the remaining variation on the Q4_K gate/up component. This is a controlled CPU experiment, with no DRAM counters.
+
+I ran the real AVX2 `ggml_gemv_q4_K_8x8_one` and spin `ggml_barrier` in a temporary driver. CPUs 0-15 and 16-31 first-touched their local halves under `numactl --localalloc`, with transparent huge pages requested. Each of 40 layers has two matrices, 64 experts per matrix, 256 output rows per half and K=2,048. Eight contiguous experts and eight randomly scattered copies carry the same data. The scattered IDs use the first eight entries after shuffling 8 through 63 for each layer with libstdc++ and `std::mt19937(31)`. Each sweep reads 377,487,360 bytes, writes 327,680 floats and checks every output byte against the reference. Every run includes a final barrier. Extra barriers per layer are zero, one after computation, or one before and one after. Inputs are already converted. Zero is a control with independent layers only.
+
+For each group count `g` in 1, 4 and 8, use this schedule on each side. The [Rocq owner theorem](tests/InferenceData.v) recovers the worker from the row and slot. [SMT check 20](tests/InferenceData.smt2) also checks the fixed-width indices. Replacing the lane remainder by division produces a counterexample.
+
+```cpp
+const int group_size = 16 / g;
+const int nc = 16 * g;
+const int first = tid % group_size * nc;
+for (int slot = tid / group_size; slot < 8; slot += g) {
+    for (int z = 0; z < 2; ++z) {
+        const auto * matrix = weights + ((layer * 2 + z) * 64 + ids[layer][slot]) * 256 * 1152;
+        ggml_gemv_q4_K_8x8_one(2048, output[layer][z][slot][side] + first, matrix + first * 1152, row, nc);
+    }
+}
+```
+
+Median milliseconds per sweep over two launches, each with a randomized warmup round and 12 randomized rounds of all 18 cases. The preliminary run during a compilation was discarded.
+
+| Expert order | Rows per call | No layer barrier | Completion only | Before and after |
+| --- | ---: | ---: | ---: | ---: |
+| Contiguous | 16 | 5.078 | 5.066 | 4.963 |
+| Scattered | 16 | 5.122 | 4.929 | 5.031 |
+| Contiguous | 64 | 5.209 | 5.170 | 5.255 |
+| Scattered | 64 | 5.105 | 5.089 | 5.145 |
+| Contiguous | 128 | 5.167 | 5.180 | 5.382 |
+| Scattered | 128 | 5.165 | 5.198 | 5.257 |
+
+With two barriers and 16 rows, scattering added 0.068 ms. Increasing the scattered slice to 64 or 128 rows added 0.114 or 0.226 ms. Adding a pre-compute barrier to the scattered 16-row completion case added 0.102 ms across 40 layers. The effects interact. Removing all intermediate synchronization was sometimes slower. These timings do not justify a wider Q4_K split or extrapolation to Q6_K down projections, KV reads or the entire model.
+
+### Q4_0 cache lines
+
+[ExpertWindows.legacy_cycle](tests/InferenceData.v) proves that four of 16 legacy 32-byte payload loads cross a 64-byte line in each group of four 144-byte blocks, for either residue of a 32-byte-aligned base. The legacy layout uses offsets `144*b + 16 + 32*stripe`. The [existing grouped kernel](ggml/src/ggml-cpu/arch/x86/repack.cpp) uses `64 + 128*b + 32*stripe` in the same 576 bytes. Check 21 and [GroupedQ4](tests/CpuKernels.v) exclude line crossings in that case. Moving the grouped payload to byte 48 fails both solvers. Unaligned loads remain valid for the fallback.
+
+I compared the Gemma 4 12B QAT Q4_0 model with projection pairing disabled for Q4_0 on both sides. The legacy build also bypassed the grouped selector in `ggml-cpu/repack.cpp`. Both used the Qwen2.5 CPU flags above with `-p 0 -n 48`. Run order was legacy, grouped, grouped, legacy, grouped, legacy, legacy, grouped. Process rates were 7.548, 7.607, 7.604, 7.616, 7.598, 7.624, 7.624 and 7.630 t/s. Median paired change was -0.04%. This test includes changes in data order and arithmetic layout. It does not isolate a cache miss cost. Keep the existing guarded format and fallback. Padding each 144-byte tile to 192 would add one third to the weight footprint.
+
+[Projection tests](tests/test-tiled-mulmat.cpp) now cover K=96, 128 and 160 for Q4_0 and K=2,048 and 2,304 for routed Q4_K. The tests passed with both Q4_0 variants and the two Qwen4 variants, including `--numa` with 1, 3 and 8 workers. A second driver used `The capital of France is`, context 2,048, batch and microbatch 512, Flash Attention on and 24 greedy steps. All 25 output rows matched byte for byte within each model across variants. Counts were 6,208,000 FP32 logits on Qwen4 (private, shared and skip disabled), 3,798,400 on Qwen2.5 (skip enabled and disabled) and 6,553,600 on Gemma (legacy, grouped and default).

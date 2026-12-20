@@ -522,14 +522,13 @@ static void test_q4_K_scale_groups(ggml_backend_t backend) {
 }
 
 static void test_projection_pair(ggml_backend_t backend, ggml_type type, int64_t rows, bool shared,
-                                 const int32_t * ids_a = nullptr, const int32_t * ids_b = nullptr, int64_t expert_width = 80) {
+                                 const int32_t * ids_a = nullptr, const int32_t * ids_b = nullptr, int64_t expert_width = 80, int64_t k = 512) {
     const bool packed = type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_K;
     auto buft = packed ? get_cpu_repack_buft() : ggml_backend_cpu_buffer_type();
     if (!buft) {
         return;
     }
     const int64_t width = ids_a ? expert_width : (rows == 4 ? 1152 : 384);
-    const int64_t k = 512;
     const int64_t experts = ids_a ? 8 : 1;
     ggml_context * ctx = ggml_init({ 1024*1024, nullptr, true });
     ggml_tensor * w[] = { ggml_new_tensor_3d(ctx, type, k, width, experts),
@@ -1024,6 +1023,7 @@ int main(int argc, char ** argv) {
             cpu_set_n_threads(backend, threads);
             test_projection_pair(backend, GGML_TYPE_Q4_K, 1, true, repeated, repeated, 256);
             test_projection_pair(backend, GGML_TYPE_Q4_K, 1, true, skipped, skipped, 256);
+            test_projection_pair(backend, GGML_TYPE_Q4_K, 1, true, repeated, repeated, 512, 2048);
             for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
                 for (int batch : {1, 9}) {
                     for (int routing = 0; routing < 4; ++routing) {
@@ -1042,6 +1042,13 @@ int main(int argc, char ** argv) {
     cpu_set_n_threads(backend, 8);
     test_q4_0_reload(backend);
     test_q4_K_scale_groups(backend);
+    for (int k : { 96, 128, 160 }) {
+        test_projection_pair(backend, GGML_TYPE_Q4_0, 1, true, nullptr, nullptr, 0, k);
+    }
+    for (int k : { 2048, 2304 }) {
+        test_projection_pair(backend, GGML_TYPE_Q4_K, 1, true, repeated, repeated, 512, k);
+        test_projection_pair(backend, GGML_TYPE_Q4_K, 1, true, skipped, skipped, 512, k);
+    }
     for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
         for (int64_t rows : { 1, 4, 5 }) {
             test_projection_pair(backend, type, rows, true);

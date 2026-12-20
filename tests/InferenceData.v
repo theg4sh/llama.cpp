@@ -523,3 +523,60 @@ Proof.
 Qed.
 
 End LocalProjection.
+
+Module ExpertWindows.
+
+(* On one NUMA node, g worker groups share 16 cores. Each slice holds 16*g rows. *)
+Theorem owner g slot row :
+  (g = 1 \/ g = 4 \/ g = 8) -> 0 <= slot < 8 -> 0 <= row < 256 ->
+  let width := 16/g in
+  let group := slot mod g in
+  let lane := row / (16*g) in
+  let worker := group*width + lane in
+  0 <= worker < 16 /\ worker/width = group /\ worker mod width = lane /\
+  group + g*(slot/g) = slot /\ 16*g*lane <= row < 16*g*(lane+1).
+Proof.
+  intros G S R width group lane worker.
+  assert (W : 0 < width /\ width*g = 16) by (unfold width; destruct G as [E | [E | E]]; subst g; vm_compute; auto).
+  assert (P : 0 < g) by lia.
+  assert (H : 0 <= group < g) by (apply Z.mod_pos_bound; lia).
+  assert (L : 0 <= lane < width).
+  { unfold lane. split; [apply Z.div_pos | apply Z.div_lt_upper_bound]; nia. }
+  assert (A : worker = width*group + lane) by (unfold worker; nia).
+  split; [nia|]. split; [symmetry; apply (Z.div_unique _ _ _ lane); lia|].
+  split; [symmetry; apply (Z.mod_unique _ _ group); lia|].
+  split.
+  - unfold group. pose proof (Z.div_mod slot g ltac:(lia)). lia.
+  - unfold lane. pose proof (Z.div_mod row (16*g) ltac:(lia)).
+    pose proof (Z.mod_pos_bound row (16*g) ltac:(lia)). nia.
+Qed.
+
+(* For four legacy blocks the 32-byte payload reads split four times per 16 reads. *)
+Definition crosses (address : Z) := if (32 <? address mod 64) then 1 else 0.
+Definition block (start : Z) :=
+  crosses (start+16) + crosses (start+48) + crosses (start+80) + crosses (start+112).
+Lemma shift start n : block (start+64*n) = block start.
+Proof.
+  unfold block, crosses.
+  repeat match goal with
+    | |- context[(start + 64*n + ?x) mod 64] =>
+        replace (start+64*n+x) with (start+x+n*64) by ring;
+        rewrite Z.mod_add by lia
+    end. reflexivity.
+Qed.
+
+Definition cycle a := block a + block (a+144) + block (a+288) + block (a+432).
+Theorem legacy_cycle q : cycle (32*q) = 4.
+Proof.
+  pose proof (Z.div_mod q 2 ltac:(lia)).
+  replace (32*q) with (32*(q mod 2) + 64*(q/2)) by lia.
+  unfold cycle. rewrite shift.
+  repeat match goal with
+    | |- context[block (?x + 64*?k + ?y)] =>
+        replace (x+64*k+y) with (x+y+64*k) by ring; rewrite shift
+    end.
+  assert (q mod 2 = 0 \/ q mod 2 = 1) by (pose proof (Z.mod_pos_bound q 2 ltac:(lia)); lia).
+  destruct H0 as [E | E]; rewrite E; reflexivity.
+Qed.
+
+End ExpertWindows.

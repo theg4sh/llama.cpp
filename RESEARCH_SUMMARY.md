@@ -16,6 +16,8 @@ The [data flow study](RESEARCH_HISTORY.md#cpu-inference-data-flow-and-workspace-
 
 ## Expert placement, memory and synchronization
 
+The [quiet repeat and access controls](RESEARCH_HISTORY.md#barrier-expert-access-and-q4_0-controls-2026-12-20) put Qwen4 at 17.586 t/s with forced graph barriers and 17.610 with automatic skipping. Worker-private conversion gave 17.629 versus 17.632 t/s shared. Keep shared conversion. The corrected payload gives 48.1 logical GB/s at 17.61 t/s. In 40 pairs of Q4_K gate/up products, scattered experts cost 0.068 ms at 16 rows per worker with two barriers. Wider slices cost more. The grouped Q4_0 layout removed four line crossings per 16 payload reads and changed Gemma generation by -0.04% with pairing disabled.
+
 The Qwen4 35B-A3B Q4_K_M runs in this table used 32 workers except for the timer test. Single-node, two-node and virtual machine tests used different setups.
 
 | Change and control | Before | After | Interpretation |
@@ -123,9 +125,9 @@ Rocq/Coq specifications cover [routing, block order and slot reuse](tests/CpuKer
 | [Syscalls](tests/CpuSyscalls.smt2) | 4 | Barrier generations, publication and incomplete page-hint retries, checked before the runtime changes |
 | [x86 kernels](tests/CpuKernels.smt2) | 29 | Packed codes, signed products, saturation, scales and minima, lane order, input addresses, BF16 and F32 indexing, Q2_K shift schedules and Q4_K shuffle limits, full-range Q8_0 reconstruction, lookahead bounds, cache lines, overlapping Q4_K loads and scale decoding, SSSE3 pair and tail bounds |
 | [Page faults](tests/PageFaults.smt2) | 6 | Page coverage and merging, incomplete replies, first use without eviction, page counts and batch size limits |
-| [Inference data](tests/InferenceData.smt2) | 19 | Private activations, routing, workspace, routed counts, split KV traversal, file and view bounds, transfer ownership, rollback, output addresses, cache lines, setup cost and destination width |
+| [Inference data](tests/InferenceData.smt2) | 21 | Expert windows, Q4_0 crossings, private activations, routing, workspace, routed counts, split KV traversal, file and view bounds, transfer ownership, rollback, output addresses, cache lines, setup cost and destination width |
 
-Both solvers passed all 65 pairs. They detected the 36 earlier deliberate errors, three in the updated Q4_K and Q8_0 checks, seven in the pipeline checks, two in the SSSE3 bounds and 20 in the inference data checks. Rocq checked `CpuKernels.v`, `DecodeKernels.v`, [PageFaults.v](tests/PageFaults.v) and [InferenceData.v](tests/InferenceData.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
+Both solvers passed all 67 pairs. They detected the 36 earlier deliberate errors, three in the updated Q4_K and Q8_0 checks, seven in the pipeline checks, two in the SSSE3 bounds and 22 in the inference data checks. Rocq checked `CpuKernels.v`, `DecodeKernels.v`, [PageFaults.v](tests/PageFaults.v) and [InferenceData.v](tests/InferenceData.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
 
 **[Production AVX2 kernels](RESEARCH_HISTORY.md#production-avx2-kernels-2026-12-20).** The following changes require no flags. The speed figures compare paired runs on the EPYC host. The research log gives separate stock benchmark results.
 
