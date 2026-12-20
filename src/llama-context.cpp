@@ -3574,6 +3574,29 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         st.ids = ids;
     }
 
+    using batch_fn = void (*)(ggml_backend_t, void * const *, const void * const *, const size_t *, size_t);
+    auto * dev = ggml_backend_get_device(backend);
+    auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto * host = src->view_src ? src->view_src->buffer : src->buffer;
+    auto * device = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    auto batch = reg && host && device && ggml_backend_buffer_get_type(host) == ggml_backend_dev_host_buffer_type(dev) &&
+            ggml_backend_buffer_get_type(device) == ggml_backend_dev_buffer_type(dev) ?
+        (batch_fn) ggml_backend_reg_get_proc_address(reg, "cuda_upload_expert_ranges") : nullptr;
+    std::vector<void *> dsts;
+    std::vector<const void *> srcs;
+    std::vector<size_t> sizes;
+    auto upload = [&](size_t off, size_t len) {
+        const auto * data = (const uint8_t *) src->data + off;
+        if (!batch) {
+            ggml_backend_tensor_set_async(backend, dst, data, off, len);
+            return;
+        }
+        GGML_ASSERT(dst->data && off <= ggml_nbytes(dst) && len <= ggml_nbytes(dst) - off);
+        dsts.push_back((uint8_t *) dst->data + off);
+        srcs.push_back(data);
+        sizes.push_back(len);
+    };
+
     // group consecutive experts and copy them together
     for (int64_t first = 0; first < n_expert; ) {
         if (!st.used[first]) {
@@ -3594,7 +3617,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 continue;
             }
             if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+                upload(next*expert_size, (e - next)*expert_size);
             }
             e   += n;
             next = e;
@@ -3605,10 +3628,17 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
         if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            upload(offset, size);
         }
 
         first = last + 1;
+    }
+
+    // The ranges skip the cache hits, and padding extends only into an unused expert.
+    if (sizes.size() == 1) {
+        ggml_backend_tensor_set_async(backend, dst, srcs[0], (uint8_t *) dsts[0] - (uint8_t *) dst->data, sizes[0]);
+    } else if (!sizes.empty()) {
+        batch(backend, dsts.data(), srcs.data(), sizes.data(), sizes.size());
     }
 
     if (lctx->moe_cache) {
