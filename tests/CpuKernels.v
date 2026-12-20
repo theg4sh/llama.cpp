@@ -754,3 +754,38 @@ Proof.
   lia.
 Qed.
 End BlockPipeline.
+
+Module Ssse3Row.
+
+(* A Q4_0 block has one 16-byte load after its scale. A Q8_0 block has two. *)
+Definition block_fits (nb k : Z) :=
+  0 <= 18*k /\ 18*k+2+16 <= 18*nb /\
+  0 <= 34*k /\ 34*k+2+16+16 <= 34*nb.
+
+Theorem pair_and_tail n i :
+  0 <= n <= 2147483647 ->
+  let nb := n / 32 in
+  0 <= i <= nb ->
+  i+1 <= 2147483647 /\
+  (i+1 < nb -> block_fits nb i /\ block_fits nb (i+1) /\ i+2 <= nb) /\
+  (nb <= i+1 -> i = nb \/
+    (i+1 = nb /\ forall j, 0 <= j < 16 ->
+      0 <= 18*i+2+j < 18*nb /\
+      0 <= 34*i+2+j < 34*nb /\
+      0 <= 34*i+2+16+j < 34*nb)).
+Proof.
+  intros Hn nb Hi. unfold block_fits.
+  pose proof (Z.div_mod n 32 ltac:(lia)).
+  pose proof (Z.mod_pos_bound n 32 ltac:(lia)).
+  unfold nb in *.
+  split; [lia | ]. split; [lia | ].
+  intros. destruct (Z.eq_dec i nb); [left; lia | ].
+  right. split; [lia | intros; lia].
+Qed.
+
+Example former_hints :
+  18*18 > 18*2 /\ 34*34 > 34*2 /\
+  36*18 > 18*2 /\ 68*34 > 34*2.
+Proof. lia. Qed.
+
+End Ssse3Row.

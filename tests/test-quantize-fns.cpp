@@ -339,6 +339,34 @@ static int test_vec_dot_q2_K() {
     return 0;
 }
 
+static int test_vec_dot_q4_0_short_rows() {
+    const auto * weights = ggml_get_type_traits_cpu(GGML_TYPE_Q4_0);
+    const auto * input = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+    const int block = ggml_blck_size(GGML_TYPE_Q4_0);
+    for (int blocks = 1; blocks <= 5; ++blocks) {
+        const int n = blocks * block;
+        std::vector<float> x(n), y(n);
+        std::vector<uint8_t> qx(ggml_row_size(GGML_TYPE_Q4_0, n));
+        std::vector<uint8_t> qy(ggml_row_size(GGML_TYPE_Q8_0, n));
+        float expected = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            // Including -8 and 127 in each block makes both scales exactly one.
+            x[i] = (i + i / block) % 16 - 8;
+            y[i] = i % block == 0 ? 127 : (i * 43) % 255 - 127;
+            expected += x[i] * y[i];
+        }
+        weights->from_float(x.data(), qx.data(), n);
+        input->from_float(y.data(), qy.data(), n);
+        float actual = INFINITY;
+        weights->vec_dot(n, &actual, 0, qx.data(), 0, qy.data(), 0, 1);
+        if (actual != expected) {
+            printf("Q4_0 dot product failed for %d blocks: %g vs %g\n", blocks, actual, expected);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int test_vec_dot_q8_0_endpoints() {
     const auto * traits = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
     const int n = ggml_blck_size(GGML_TYPE_Q8_0);
@@ -650,6 +678,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);
     num_failed += test_vec_dot_q2_K();
+    num_failed += test_vec_dot_q4_0_short_rows();
     num_failed += test_vec_dot_q8_0_endpoints();
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
