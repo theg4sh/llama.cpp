@@ -6,6 +6,12 @@ The original study covered the 160 commits and 147 changed files from `origin/HE
 
 Most measurements used one AMD EPYC 7D12, 32 physical cores, 64 hardware threads, 251 GiB RAM and the native AVX2 CPU backend. Rates are tokens per second (t/s) unless stated otherwise. Each comparison has its own baseline. The [early comparison with `06e5baa`](RESEARCH_HISTORY.md#checkpoint-5-real-35b-moe-validation-qwen4-35b-a3b-uncensored-q4_k_m-2026-12-14t223336z) tested only the first vocabulary and matrix-vector changes. Qwen4 decode at 32 threads was effectively unchanged (16.87 vs 16.80 t/s). There is no matched base-to-tip run. Adding the percentages would double-count changes.
 
+## Follow-up review
+
+The [final review](RESEARCH_HISTORY.md#final-review-and-repository-status-2026-12-20) covers the follow-up from `2233690`, including two callback fixes. All 81 Release tests and 1,838 CPU routed matrix cases passed. The four listed weight files matched the starting build on 17,953,920 FP32 logits. The rebuilt Qwen4 split preset reached 124.46 prompt and 17.60 generation t/s in a final empty-context check.
+
+Use [the placement controls](RESEARCH_HISTORY.md#nps2-control-for-the-next-boot) to compare like workloads. The [NPS4 continuation](NPS4_CONTINUATION.md) is ready for the administrator's next boot. The [branch and library audit](RESEARCH_HISTORY.md#local-branches-and-builds) explains why both reference branches and the active 1.2.0 libraries remain in place. [Related upstream work](RESEARCH_HISTORY.md#related-upstream-work) is tracked separately.
+
 ## CPU data flow after the rebase
 
 The [data flow study](RESEARCH_HISTORY.md#cpu-inference-data-flow-and-workspace-2026-12-20) follows a request from GGUF storage through graph allocation, layer state, sampling, rollback and teardown. It compares the rebased branch at `d448de1` with the changes through `5d7a199`. The [Rocq model](tests/InferenceData.v) represents buffer ownership, pending reads, persistent state and scratch usage. The runtime changes are active by default.
@@ -123,6 +129,7 @@ The [`hyperword` drafter](docs/speculative.md#experimental-graph-words-hyperword
 
 ## Verification and papers
 
+At the earlier CPU checkpoints, the Release suite passed 80/80 tests. Focused runs covered sanitizer and portable builds, repeated and skipped experts, strided outputs, storage reuse and speculative rejection. The [final syscall comparison](RESEARCH_HISTORY.md#2026-12-20---page-hints-and-combined-results) matched 72 token IDs and 15,897,600 F32 logits byte for byte across Qwen4, Gemma and Qwen2.5. Short and failed page-hint requests exercised the fallback.
 
 Rocq/Coq specifications cover [routing, block order and slot reuse](tests/CpuKernels.v), [decode arithmetic](tests/DecodeKernels.v), [reasoning budgets](tests/ReasoningBudget.v), [draft expansion](tests/Hyperword.v) and [closed call graphs](pocs/hyperwords/CodeGraph.v). The [reproduction commands](RESEARCH_HISTORY.md#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) run the same formulas in Z3 and Bitwuzla. Each pair requires a valid example, then rules out a counterexample under the stated assumptions.
 

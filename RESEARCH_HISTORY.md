@@ -2300,3 +2300,36 @@ The two sanitizer tests below passed on the physical NPS2 host with Clang 23.1.7
     "$tmp/san/bin/test-quantize-fns"
 )
 ```
+
+## Final review and repository status (2026-12-20)
+
+The follow-up starts at `2233690`. The [launch and barrier experiments](#qwen4-launch-repeat-and-private-activation-proof-2026-12-20) are in `2dcde8b` and `efa03ab`. The [short verification preset](#why-qwen25-speculation-changed-greedy-text-2026-12-20) is in `b48f074`. The [NUMA changes](#two-and-four-node-expert-placement-2026-12-20) are in `90fe2cd`, the physical controls in `7563523` and the [reboot checks](NPS4_CONTINUATION.md) in `aa28018`. Review found and fixed two groups of [callback type errors](#review-of-row-callbacks-2026-12-20) in `ff241e9` and `2a0627c`.
+
+### End-to-end checks
+
+I compared the CPU libraries at `2233690` with the updated Release build through `2a0627c`. Each run used a new process with the same model, the native CPU backend, interleaved allocations, 2,048 context positions, batch and microbatch sizes of 512, flash attention and the prompt `The capital of France is` with the model's special tokens. The test recorded the last prompt row and one full vocabulary row after each greedy step. All 84 listed rows matched byte for byte, including 17,953,920 FP32 logits. These checks cover model evaluation without speculative sampling.
+
+| Local preset | Threads | Split experts | Greedy steps | FP32 logits |
+| --- | ---: | --- | ---: | ---: |
+| `qwen2.5` | 16 | No | 24 | 3,798,400 |
+| `qwen4` | 32 | Yes | 24 | 6,208,000 |
+| `gemma` | 16 | No | 24 | 6,553,600 |
+| `glm` | 32 | Yes | 8 | 1,393,920 |
+
+GLM-5.3 Flash used direct I/O with two shards. The other three used load mode `none`. The two- and four-node tests checked all pages of the synthetic routed weights. A fresh four-node KVM comparison after both callback fixes again matched all 3,228,160 Qwen4 logits with splitting off and on. The physical host remained in NPS2.
+
+- `OMP_NUM_THREADS=4 ctest --test-dir build -j 6 --output-on-failure` passed 81/81 tests. `OMP_NUM_THREADS=4 build/bin/test-backend-ops test -b CPU -o MUL_MAT_ID` passed all 1,838 cases. The native page-policy tests and both Clang sanitizer tests passed.
+- The launcher passed Bash syntax checks, dry runs of the listed presets and override checks for explicit NUMA policy, strict affinity, no repacking and custom thread counts. A separate CLI run of `qwen2.5-short` matched all 128 generated tokens of the serial reproduction.
+- The [proof commands](#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) passed 73 pairs in Z3 and the same 73 in Bitwuzla. Both solvers also detected 12 isolated changes to the retained inference checks 17-28. Rocq 9.3.0 checked the four kernel and memory modules with no axioms.
+- Both Bash blocks in the [continuation](NPS4_CONTINUATION.md) passed `bash -n`. Its sample analysis reproduced the two NPS2 process means per setting. The one-token verbose check logged two nodes on this boot. The four-node gate deliberately requires the next physical boot.
+- A final split run at `aa28018` used the [same NPS2 settings](#nps2-control-for-the-next-boot) with an empty context. Qwen4 prompt rates were 121.814, 126.088 and 125.468 t/s (mean 124.456). Generation rates were 17.582, 17.617 and 17.614 t/s (mean 17.604). This single process checks the rebuilt binary. Use the paired runs above to compare placement.
+
+### Local branches and builds
+
+- Keep `research/graph-hyperwords` at `1508cd4` as a reference. `git cherry HEAD research/graph-hyperwords` found 28 equivalent patches and no unique ones. The trees under `pocs/hyperwords` match exactly. There is nothing to merge.
+- Keep `backup/mz32-devel-before-rebase-d3c4899` for rollback. Of 161 patches, 143 have identical patch IDs on the rebased branch. The other 18 differ. All 161 original subjects from `06e5baa..d3c4899` occur in `f8de657..2233690`. Matching subjects alone cannot establish code equivalence, so the backup stays separate.
+- `git check-ignore` confirmed that `build/`, `build-pg/`, `llama-patches/` and the Python caches are ignored. No files in these build or patch directories are tracked. The local loader resolves `libggml`, `libggml-base` and `libggml-cpu` to 1.3.0. It still uses 1.2.0 for `libllama`, `libllama-common` and `libmtmd`. Deleting all 1.2.0 files would break the build. I kept existing artifacts and used tmpfs for temporary builds, checks and benchmark data.
+
+### Related upstream work
+
+The GitHub API reported open work on [sampling candidates](https://github.com/ggml-org/llama.cpp/pull/30659), [GQA reuse](https://github.com/ggml-org/llama.cpp/pull/35128), [multiple sequences and quantized split KV](https://github.com/ggml-org/llama.cpp/pull/35106) and [the signed byte endpoint](https://github.com/ggml-org/llama.cpp/pull/29359) at review time. These remain separate from this branch. The [distributed input conversion proposal](https://github.com/ggml-org/llama.cpp/pull/32946) shares work across threads. The local experiment measured the cost of each worker converting its own copy. The [first](https://github.com/ggml-org/llama.cpp/pull/16000) and [second](https://github.com/ggml-org/llama.cpp/pull/27986) NUMA mirroring proposals replicate weights. This branch splits eligible rows within one copy.
