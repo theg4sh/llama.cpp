@@ -1,0 +1,246 @@
+# CPU inference results for mz32-devel
+
+**The main research, implementation and validation tasks are complete.** The branch includes CPU optimizations, NUMA placement, speculative decoding improvements, quantization experiments and mathematical proofs. Some hardware-dependent experiments and deployment work remain open.
+
+This report covers the branch through `957ece8` on 2026-12-20. Most tests used an AMD EPYC 7D12 with 32 physical cores, 64 hardware threads, 251 GiB of usable RAM and the native AVX2 CPU backend. Rates are tokens per second (t/s). Each comparison has its own baseline. Adding the percentages would double-count changes.
+
+## 1. Overall branch status
+
+| Item | Status at the measured revision |
+|---|---|
+| Branch | `mz32-devel` |
+| Latest tested commit | `957ece8` |
+| Commits since rebased `upstream/master` at `f8de657` | 180 |
+| Changed files since upstream | 155 |
+| Release build | Completed, build 486 |
+| Local model validation | Completed |
+| NPS4 implementation | Completed |
+| Homelab branch | Four commits were pending at the initial review. The subsequent remote check confirmed all four through `957ece8`. |
+| Installed `/opt/llama-dev` | Previous build 482 at `81ac5f9` |
+
+## 2. CPU computation improvements
+
+| Improvement | Measured result |
+|---|---|
+| AVX2 Q4_K matrix-vector optimization | 11.83-19.86% lower kernel latency |
+| AVX2 Q4_K instruction pipelining | 5.44-10.13% lower kernel latency |
+| AVX2 Q2_K shift simplification | 3.29-4.54% lower projection latency |
+| Q6_K expert worker grouping | 33.1 to 51.6 logical GB/s |
+| Specialized single-vector kernels | Qwen2.5 generation +2.76%, Qwen4 +2.04% |
+| Fused activation and arithmetic operations with barrier changes | Qwen4 prompt +5.6%, generation +1.3% |
+| Parallel MoE activation conversion | Qwen4 prompt +1.46% |
+| Shared attention initialization | 0.5-4.1% lower operation latency |
+| Conditional barrier elimination | About +0.9% in the early Qwen4 comparison |
+
+Other changes in the [CPU kernels](RESEARCH_SUMMARY.md#cpu-kernels-and-correctness-fixes) include the following.
+
+- Specialized AVX2 paths for Q6_K, Q8_0 and Q4_K.
+- BF16 and F32 full-block processing.
+- Shared input conversion between independent projections.
+- Fused SiLU, sigmoid, softplus, multiplication, scale and ADD operations.
+- Removal of unnecessary branches, divisions and worker waits.
+- Compact active-expert routing.
+- Improved distribution of partially occupied expert batches.
+
+The [Q4_K pipeline repeat](RESEARCH_HISTORY.md#qwen4-launch-repeat-and-private-activation-proof-2026-12-20) measured a median +0.51% change in Qwen4 generation across eight fresh processes. An earlier 4.63% slowdown did not reproduce. Its cause remains unknown.
+
+## 3. Cache lines, RAM and NUMA
+
+| Improvement | Measured result |
+|---|---|
+| Automatic physical-core binding | +4.0% generation |
+| Two-node expert placement | +17.2% generation with matched worker order |
+| Adaptive binding under contention | 9.08 to 16.59 t/s |
+| NPS4 split versus ordinary distribution | +28.9% prompt, +9.2% generation |
+| NPS4 split versus strict pinning | +8.4% generation, -3.3% prompt |
+| Requested 2 MiB transparent huge pages versus forced 4 KiB | 96.49% fewer minor faults during loading |
+| Loading time with larger repack pages | 18.63 to 9.91 seconds |
+| Qwen4 requested decode workspace | 16,781,696 to 100,352 bytes |
+| Qwen2.5 requested decode workspace | 8,399,936 to 25,600 bytes |
+
+The [placement and memory changes](RESEARCH_SUMMARY.md#expert-placement-memory-and-synchronization) include the following.
+
+- Automatic CPU topology detection.
+- Physical-core selection before SMT siblings on the tested host.
+- L3-aware worker distribution.
+- Five-second adaptive affinity backoff under contention.
+- Two-way and four-way expert row partitioning.
+- Support for four CPU nodes with RAM on nodes 1 and 2.
+- Physical page placement verification.
+- Configurable `4K`, `2M`, `1G` and `auto` page policies.
+- Aligned Q4_0 weight tiles.
+- Compact expert lookup structures.
+- Removal of unsafe misaligned accesses.
+- Reduced temporary memory allocation and fewer writes to adjacent partial rows.
+
+### Physical NPS4 configuration
+
+| NUMA node | Physical CPUs | RAM |
+|---|---|---:|
+| 0 | 0-7 | 0 GiB |
+| 1 | 8-15 | 126 GiB |
+| 2 | 16-23 | 126 GiB |
+| 3 | 24-31 | 0 GiB |
+
+With the split enabled, the backend uses all 32 physical cores. Workers on CPU nodes 0 and 1 use expert rows bound to RAM on node 1. Workers on CPU nodes 2 and 3 use rows on node 2. The workers on CPU-only nodes still access remote RAM. Firmware determines channel interleaving within each memory node.
+
+The [page-size tests](RESEARCH_HISTORY.md#1-gib-pages-on-physical-memory) found that 1 GiB HugeTLB pages reduced generation by 12.9% versus transparent huge pages. Keep `GGML_CPU_REPACK_PAGES=auto` on this host.
+
+## 4. Syscall and operating system improvements
+
+| Metric per generated token | Before | After |
+|---|---:|---:|
+| Futex calls | 2,924 | 3 |
+| Prefetch calls | 16 | 1 |
+| Total syscalls | 3,037 | 101 |
+
+**Total syscall reduction reached 96.67%.** The [combined measurements](RESEARCH_HISTORY.md#2026-12-20---page-hints-and-combined-results) showed a small generation change of +0.50%, within the observed variation.
+
+- Eligible OpenMP graphs reuse the ggml atomic barrier at maximum polling.
+- Linux batches memory prefetch requests and merges adjacent ranges.
+- Incomplete prefetch requests retry the remaining ranges.
+- Workers avoid unnecessary wakeups.
+- Scheduler and tickless CPU tests compared stock and LTS kernels. Suppressing scheduler ticks improved generation by 0.58% in a same-boot test with 28 workers.
+
+## 5. Tokenization, sampling and speculative generation
+
+| Optimization | Before | After |
+|---|---:|---:|
+| BPE lookup and hashing on a 200 KB corpus | 35.9-36.1 ms | 35.3-35.5 ms |
+| AVX greedy argmax, 248,320 logits | 178.1 us | 15.7 us |
+| Min-p filtering, 131,072 candidates | 2,054 us | 481 us |
+| Broad draft rejection verification | 383 ms | 26 ms |
+| N-gram code-copy replay, 32,768 tokens | 17.23 ms | 1.63 ms |
+| N-gram continuation replay, 32,768 tokens | 16.24 ms | 2.67 ms |
+
+The [n-gram implementation](docs/speculative.md) now uses four-way cache-aligned lookup buckets and compact eight-byte key slots. It removes linear statistics scans, indexes complete continuations once, reuses prompt storage and verifies full keys. It adapts draft lengths, honors minimum hits and retries rejected keys with one token.
+
+### Speculative generation results
+
+These [same-build measurements](RESEARCH_HISTORY.md#cpu-generation-in-tokens-per-second) used repetitive copy workloads.
+
+| Model | Ordinary | Speculative | Speedup |
+|---|---:|---:|---:|
+| Qwen2.5 | 50.9 t/s | 150.4 t/s | 2.95x |
+| Qwen4 | 16.6 t/s | 39.9 t/s | 2.40x |
+
+Fresh generation showed much smaller benefits. Speculation depends heavily on repetition and draft acceptance. Batched verification can change a greedy choice near a tie. The [short Qwen2.5 preset](RESEARCH_HISTORY.md#why-qwen25-speculation-changed-greedy-text-2026-12-20) matched serial decoding on all 128 tested rows of the fresh code prompt.
+
+## 6. Branch scope
+
+The separate `poc-ternary` branch contains the experimental formats, converters, CPU kernels, model presets, proofs and measurements. Build that branch before using its GGUF files. The performance figures below and in the [research history](RESEARCH_HISTORY.md) identify the revisions tested before the branch split.
+
+## 7. Correctness bugs fixed
+
+- Race conditions caused by unsafe barrier elimination.
+- Stale shared activation reads.
+- Incorrect fused ADD operands.
+- Incorrect handling of observable intermediate tensors.
+- Output stride and offset errors.
+- BF16 destination buffer overwrites.
+- Incompatible conversion and dot-product callbacks.
+- Signed integer shift and packed-load issues.
+- Q8_0 multiplication errors involving `-128`.
+- Out-of-range SSSE3 prefetch addresses.
+- Repeated and skipped expert IDs.
+- N-gram rejection and minimum-hit handling.
+- Disabled reasoning handling in chat templates.
+- NUMA placement failures on the tested layout with memoryless nodes.
+- Incorrect mixed GGUF model type identification.
+
+The earlier `/opt/llama-dev` crash was traced to incompatible shared libraries loaded from `/opt/llama/lib`.
+
+## 8. Local models and launcher
+
+All eight [launcher presets](run-fastest.sh) resolved their local model files. The launcher checks shards, supports server and CLI modes, preserves explicit overrides and accepts `--dry-run`.
+
+| Preset | Decode / prompt threads | Speculation |
+|---|---:|---|
+| `qwen4` | 32 / 32 | N-gram |
+| `qwen2.5` | 16 / 28 | N-gram |
+| `qwen2.5-short` | 16 / 28 | Short n-gram |
+| `gemma` | 16 / 32 | N-gram + MTP |
+| `glm` | 32 / 32 | Disabled |
+
+- **Gemma 4** took 50.82 seconds for nine requests, down from 72.34 seconds. Eight answers matched and one near tie changed the greedy answer.
+- **GLM-5.3 Flash** startup decreased from 383.23 to 105.29 seconds using direct I/O. Peak memory decreased from 237.95 to 170.42 GiB. Cache pressure differed between runs.
+- **DeepSeek V4.1 Flash** was downloaded and benchmarked. All six shards remained available. Its launcher preset was removed in `861b42e`.
+
+## 9. Formal proofs and validation
+
+| Validation | Result |
+|---|---:|
+| Release tests | 81/81 passed |
+| CPU `MUL_MAT_ID` tests | 1,838/1,838 passed |
+| Checked conversion tests | 16/16 passed |
+| Z3 proof pairs | 78/78 passed |
+| Bitwuzla proof pairs | 78/78 passed |
+| Rocq kernel and memory modules | 4 verified without axioms |
+| Native NUMA routing cases | 80/80 per tested mask |
+| Two-node and four-node KVM cases | 80/80 each |
+| NPS4 full-model FP32 logits | 7,601,920 identical |
+| Misplaced pages in model snapshots | 0 |
+
+The [NPS4 comparison](RESEARCH_HISTORY.md#nps4-correctness-and-fallback-checks) covered Qwen4 and GLM-5.3 Flash. AddressSanitizer and UndefinedBehaviorSanitizer checks also passed for the placement implementation.
+
+The [mathematical proofs](RESEARCH_SUMMARY.md#verification-and-papers) cover arithmetic, memory bounds, scheduling and specified invariants. Runtime tests separately validate compiled behavior and physical placement.
+
+## 10. Experimental research
+
+The branch includes [experimental implementations](RESEARCH_SUMMARY.md#hyperwords-and-graph-experiments) for the following.
+
+- Hyperword speculative drafting.
+- Dynamic vocabulary compression.
+- Ordered embedding composition.
+- Graph-based memory and retrieval.
+- Persistent scoped graph storage.
+- Python source dependency selection.
+- Checked source compression with fallback.
+
+Output quality and reliability vary across workloads. Full context remains the default for source selection.
+
+## 11. Qwen4 performance and recommended launch
+
+The Qwen4 35B-A3B Q4_K_M measurements used 32 workers with `llama-bench`, a 512-token prompt test and a 64-token generation test without speculation. The strict-pinning row comes from a second paired comparison. The NPS2 and NPS4 boots used different kernel patch releases.
+
+| Configuration | Prompt t/s | Generation t/s |
+|---|---:|---:|
+| NPS2 ordinary | 98.42 | 15.69 |
+| NPS2 split | 127.33 | **17.65** |
+| NPS4 ordinary | 97.19 | 15.90 |
+| NPS4 strict pinning | **128.18** | 15.91 |
+| NPS4 split | 125.29 | 17.36 |
+| NPS4 split, 4,096 existing tokens | 106.89 | 15.12 |
+| NPS4 split, 12,288 existing tokens | 99.24 | 14.55 |
+
+The observed prompt rate near 99 t/s is consistent with the measurement at 12,288 existing tokens. In the [separate strict-pinning comparison](RESEARCH_HISTORY.md#strict-pinning-on-the-32-physical-cores), the split measured 123.92 prompt and 17.25 generation t/s. Strict pinning favored prompt processing, while split placement favored generation.
+
+For generation on dedicated cores with the current NPS4 layout, use the following command. The launcher retains n-gram speculation.
+
+```bash
+GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=all \
+  ./run-fastest.sh qwen4 --load-mode none --poll 100 -fa on
+```
+
+## 12. Remaining work
+
+| Task | Status |
+|---|---|
+| Push the four NPS4 commits to homelab | Completed since the initial review, verified through `957ece8` |
+| Update `/opt/llama-dev` with the tested build | Pending |
+| Physical four-memory-node benchmark | Requires RAM in all four quadrants |
+| Matched NPS2 versus NPS4 comparison | Requires another boot with the same kernel |
+| Exact attribution of stock versus LTS kernel differences | Partially resolved |
+| Physical DRAM bandwidth and channel counter measurements | Open research |
+| Complete original-master versus final-branch performance comparison | Not performed |
+| Production-quality hyperword compression | Experimental |
+
+The largest demonstrated practical benefits came from expert placement, adaptive CPU affinity and speculative decoding on repetitive workloads. The remaining opportunities are predominantly memory bandwidth, hardware topology and model compression.
+
+## Documentation
+
+- [RESEARCH_SUMMARY.md](RESEARCH_SUMMARY.md) collects improvements, measurements and references to papers.
+- [RESEARCH_HISTORY.md](RESEARCH_HISTORY.md) contains detailed experiments, results and reproduction procedures.
+- [USER_ACTIONS.md](USER_ACTIONS.md) lists privileged kernel and BIOS settings.
+- [NPS4_CONTINUATION.md](NPS4_CONTINUATION.md) describes the physical NUMA comparison procedure.
+- [run-fastest.sh](run-fastest.sh) contains the tuned local model configurations.
