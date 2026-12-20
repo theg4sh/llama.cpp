@@ -62,4 +62,34 @@ Proof.
   destruct present, populated, (existsb (fun b => b) trace); cbn; intuition congruence || lia.
 Qed.
 
+(* Count pages, including both endpoints. A large page spans 512 small pages. *)
+Definition count size lo hi := hi / size - lo / size + 1.
+
+Theorem coarse_pages lo hi : 0 <= lo <= hi ->
+  let small := count 4096 lo hi in
+  let large := count 2097152 lo hi in
+  1 <= large <= small /\ small <= 512 * large.
+Proof.
+  intros H small large. unfold small, large, count.
+  pose proof (Z.div_mod lo 4096 ltac:(lia)).
+  pose proof (Z.mod_pos_bound lo 4096 ltac:(lia)).
+  pose proof (Z.div_mod hi 4096 ltac:(lia)).
+  pose proof (Z.mod_pos_bound hi 4096 ltac:(lia)).
+  pose proof (Z.div_mod lo 2097152 ltac:(lia)).
+  pose proof (Z.mod_pos_bound lo 2097152 ltac:(lia)).
+  pose proof (Z.div_mod hi 2097152 ltac:(lia)).
+  pose proof (Z.mod_pos_bound hi 2097152 ltac:(lia)).
+  destruct (Z.eq_dec (lo/2097152) (hi/2097152)); lia.
+Qed.
+
+Theorem capped_total bytes len : 0 <= bytes <= 1048576 -> 0 <= len ->
+  let next := if 1048576 - bytes <? len then 1048577 else bytes + len in
+  (next <= 1048576 <-> bytes + len <= 1048576) /\
+  (next <= 1048576 -> next = bytes + len).
+Proof.
+  intros B L next. unfold next. destruct (1048576 - bytes <? len) eqn:E.
+  - apply Z.ltb_lt in E. lia.
+  - apply Z.ltb_ge in E. lia.
+Qed.
+
 End RowPages.
