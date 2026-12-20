@@ -21,7 +21,7 @@ Leave `hugepagesz=1G hugepages=16` off for Qwen4. The **1 GiB page pool** is now
 
 The GIGABYTE MZ32-AR1 (R50) still exposes two memory nodes. No BIOS change is needed for the split expert tests. To reproduce this setup, record the original settings under **Memory Addressing** first.
 
-- Set **NUMA nodes per socket** to **NPS2**.
+- Keep **NUMA nodes per socket** on **NPS2** for the measured baseline. For the planned [NPS4 test](NPS4_CONTINUATION.md), change only this setting to **NPS4**.
 - Set **Memory interleaving** to **Auto**.
 - Set **L3 as NUMA** to **Disabled**.
 

@@ -25,7 +25,7 @@ Use GGML_CPU_MOE_AFFINITY=0 or --cpu-strict 0 to opt out.
 Automatic binding backs off for 5 seconds under contention. Use GGML_CPU_MOE_AFFINITY=1 to keep binding.
 GGML_CPU_REPACK_PAGES=auto|4K|2M|1G selects the page policy for large repacked CPU weights.
 The 1G mode needs a HugeTLB pool and falls back to transparent huge pages.
-On two Linux memory nodes, set GGML_CPU_NUMA_EXPERTS=1 to split Qwen4 or GLM expert rows.
+On two or four Linux memory nodes, set GGML_CPU_NUMA_EXPERTS=1 to split Qwen4 or GLM expert rows.
 Under contention, split workers can move within their node during the 5-second backoff.
 For custom thread counts, also pass --numa distribute.
 On dedicated Linux cores, --poll 100 lets eligible OpenMP graphs spin between operations.
@@ -35,7 +35,7 @@ qwen2.5-short keeps batched prompts and verifies at most three tokens in a singl
 Use qwen2.5 for long copies or --spec-type none for the serial decoding path.
 
   ./run-fastest.sh qwen4 --port 8080
-  GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=0,1 ./run-fastest.sh qwen4 --load-mode none
+  GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=all ./run-fastest.sh qwen4 --load-mode none
   ./run-fastest.sh qwen2.5 cli -st -p "Explain CPU caches."
 HELP
 }
@@ -156,8 +156,11 @@ for arg in "$@"; do
     esac
 done
 if "$place_experts" && [[ -z ${LLAMA_ARG_NUMA:-}${LLAMA_ARG_THREADS:-}${LLAMA_ARG_REPACK:-}${OMP_PLACES:-}${OMP_PROC_BIND:-}${GOMP_CPU_AFFINITY:-} ]]; then
-    if [[ ${GGML_CPU_NUMA_EXPERTS:-} == 1 && -r /sys/devices/system/node/has_memory && $(</sys/devices/system/node/has_memory) == 0-1 ]]; then
-        args+=(--numa distribute)
+    if [[ ${GGML_CPU_NUMA_EXPERTS:-} == 1 && -r /sys/devices/system/node/has_memory && -r /sys/devices/system/node/online ]]; then
+        nodes=$(</sys/devices/system/node/has_memory)
+        if [[ ( $nodes == 0-1 || $nodes == 0-3 ) && $(</sys/devices/system/node/online) == "$nodes" ]]; then
+            args+=(--numa distribute)
+        fi
     fi
 fi
 if [[ -n $load_mode && -z ${LLAMA_ARG_LOAD_MODE:-} ]]; then

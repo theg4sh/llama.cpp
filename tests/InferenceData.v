@@ -601,3 +601,77 @@ Theorem can_flip :
 Proof. cbn. lia. Qed.
 
 End DraftVerification.
+
+Module NodeSlices.
+
+Definition workers n parts side := Z.max 1 ((n + parts - 1 - side) / parts).
+Definition owner n parts side rank := side mod (Z.min n parts) + rank * parts.
+
+(* A small team visits every node by stepping through the sides with stride n. *)
+Theorem small_team n parts side :
+  0 < n < parts -> 0 <= side < parts ->
+  workers n parts side = 1 /\
+  0 <= owner n parts side 0 < n /\
+  side = owner n parts side 0 + n * (side/n).
+Proof.
+  intros N S. unfold workers, owner. rewrite Z.min_l by lia.
+  pose proof (Z.mod_pos_bound side n ltac:(lia)).
+  pose proof (Z.div_mod side n ltac:(lia)).
+  assert ((n+parts-1-side)/parts < 2) by (apply Z.div_lt_upper_bound; nia).
+  lia.
+Qed.
+
+(* For a full team the inverse worker index determines both the side and its rank. *)
+Theorem full_team n parts side rank :
+  0 < parts <= n -> 0 <= side < parts -> 0 <= rank ->
+  (rank < workers n parts side <-> owner n parts side rank < n) /\
+  owner n parts side rank mod parts = side /\ owner n parts side rank / parts = rank.
+Proof.
+  intros N S R. unfold owner, workers.
+  rewrite Z.min_r by lia. rewrite (Z.mod_small side) by lia.
+  assert (W : 1 <= (n+parts-1-side)/parts) by (apply Z.div_le_lower_bound; nia).
+  rewrite Z.max_r by lia. split.
+  - pose proof (Z.div_mod (n+parts-1-side) parts ltac:(lia)).
+    pose proof (Z.mod_pos_bound (n+parts-1-side) parts ltac:(lia)). split; intro; nia.
+  - split.
+    + symmetry. apply (Z.mod_unique _ _ rank); [lia|ring].
+    + symmetry. apply (Z.div_unique _ _ _ side); [lia|ring].
+Qed.
+
+Definition index (width major minor : Z) := major * width + minor.
+Lemma unpack width count major minor :
+  0 <= major < count -> 0 <= minor < width ->
+  let p := index width major minor in
+  0 <= p < count * width /\ p / width = major /\ p mod width = minor.
+Proof.
+  intros A B p. unfold p, index. split; [nia|]. split.
+  - symmetry. apply (Z.div_unique _ _ _ minor); [lia|ring].
+  - symmetry. apply (Z.mod_unique _ _ major); [lia|ring].
+Qed.
+
+(* Reorder (expert, side, byte) to (side, expert, byte) without padding a single expert. *)
+Theorem transposed parts experts stride side expert byte :
+  0 <= side < parts -> 0 <= expert < experts -> 0 <= byte < stride ->
+  let p := index stride (index experts side expert) byte in
+  let src := index stride (index parts expert side) byte in
+  0 <= p < parts * experts * stride /\ 0 <= src < experts * parts * stride /\
+  p / stride / experts = side /\ p / stride mod experts = expert /\ p mod stride = byte.
+Proof.
+  intros S E B p src.
+  destruct (unpack _ _ _ _ S E) as [P [Q R]].
+  destruct (unpack _ _ _ _ E S) as [T _].
+  destruct (unpack _ _ _ _ P B) as [D [L M]].
+  destruct (unpack _ _ _ _ T B) as [A _].
+  unfold p, src. rewrite L. auto 6.
+Qed.
+
+Theorem whole_pages parts pages size :
+  0 < parts -> 0 <= pages -> size = parts * 4096 * pages ->
+  size/parts = 4096*pages /\ (size/parts) mod 4096 = 0.
+Proof.
+  intros N P E. assert (H : size / parts = 4096*pages).
+  { symmetry. apply (Z.div_unique _ _ _ 0); [lia|nia]. }
+  rewrite H. split; [reflexivity|]. rewrite Z.mul_comm. now apply Z.mod_mul.
+Qed.
+
+End NodeSlices.

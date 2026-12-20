@@ -1350,7 +1350,7 @@ To repeat on a system with Python wheels for both solvers, use a tmpfs directory
     python3 -m venv "$work/venv"
     bin="$work/venv/bin"
     "$bin/python" -m pip install --no-cache-dir --only-binary=:all: z3-solver==4.16.0.0 bitwuzla==0.11.1
-    for spec in DecodeKernels:7 CpuSyscalls:4 CpuKernels:29 PageFaults:6 InferenceData:25; do
+    for spec in DecodeKernels:7 CpuSyscalls:4 CpuKernels:29 PageFaults:6 InferenceData:27; do
         proof=tests/${spec%:*}.smt2
         pairs=${spec#*:}
         timeout 135 "$bin/z3" "$proof" >"$work/z3"
@@ -2227,3 +2227,22 @@ The timing runs used uninstrumented executables and the command above, in the or
 | Eight | 313.9 | 42.5 | 369.85 | 142.05 |
 
 Keep eight as the existing Qwen2.5 copy preset. The fresh eight-token run followed a different output sequence. These short runs describe this prompt pair only.
+
+## Two and four node expert placement (2026-12-20)
+
+The owner confirmed **NPS2** on the EPYC 7D12 and GIGABYTE MZ32-AR1-00 R50. Linux `7.3.8-arch1-1` exposes nodes 0 and 1, each with 16 cores. CPUs 0-15 and 32-47 are on node 0, the rest on node 1. The [board manual, p. 73](https://download.gigabyte.com/FileList/Manual/server_manual_MZ32-AR1_3001.pdf#page=73) lists NPS4 as a firmware choice. [AMD's SP3 topology specification](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/specifications/56338-socket-sp3-platform-numa-topology-family-17h-models-30h-3fh.pdf#page=7) omits this OEM SKU. The [continuation](NPS4_CONTINUATION.md) separates the physical NPS4 test from the virtual checks below.
+
+Use `GGML_CPU_NUMA_EXPERTS=1` and `--numa distribute`. The [launcher](run-fastest.sh) adds the NUMA argument for the standard Qwen4 and GLM worker presets if online and memory nodes agree on 0-1 or 0-3. Custom masks or thread counts override placement. Use `numactl --interleave=all` for the other allocations. Passing only 0 and 1 would exclude two nodes from the interleave after a four-node boot.
+
+The [CPU initialization](ggml/src/ggml-cpu/ggml-cpu.c) probes one page per node and verifies allowed CPUs on every node. The [repacker](ggml/src/ggml-cpu/repack.cpp) stores the node count with the weight layout. Each node gets an equal row range from every eligible Q4_K or Q6_K expert. The entire node span must be page aligned. A single expert slice inside it can share a page with the next slice on that same node. For K=512 and 2,048 Q6_K rows, one quarter is 215,040 bytes or 52.5 pages. Grouping four experts gives a whole 210-page span. The row check still requires a multiple of 16 rows per slice.
+
+With N nodes, thread i starts on node i mod N with local rank floor(i/N). A team smaller than N steps by the team size until every slice has an owner. The [NodeSlices proof](tests/InferenceData.v) covers both team cases, reversible byte indexing, page spans and bounds. [Queries 24-25](tests/InferenceData.smt2) check worker ownership for teams up to 512 and nonwrapping 64-bit spans. Both solvers detected a hardcoded two-way rank and accepting half-page alignment. The layout proofs assume the backend supplies a contiguous valid tensor. Page placement is tested with the kernel.
+
+| Linux test | Result |
+| --- | --- |
+| Physical NPS2 | 80 routed cases passed. All 6,208,000 prompt and generation logits matched the previous two-node code. |
+| Two-node and four-node KVM, eight vCPUs | 80 cases passed per topology, including every page checked by `move_pages`. |
+| Four-node KVM, real Qwen4 35B-A3B Q4_K_M | Ordinary and split model loads passed. All 3,228,160 FP32 logits matched. |
+| One or three nodes, or CPUs restricted to node 0 | Backend kept default placement. The placement-specific test returned failure as expected. |
+
+I used the host kernel, QEMU with KVM and `-cpu host`, two cores per virtual socket in the four-node guest, one RAM backend per node and a read-only GGUF disk. The small test guest had 4 GiB. The full model guest had 70 GiB, read the 36,007,915,520-byte file into tmpfs and compared the prompt `The capital of France is` plus 12 greedy steps at eight threads. [test-tiled-mulmat --numa](tests/test-tiled-mulmat.cpp) uses 1, 2, 3, 5 and 8 workers, Q4_K and Q6_K, batches 1 and 9 and four routing patterns. The virtual runs validate mapping and outputs. Only the physical boot can establish a four-node performance result.

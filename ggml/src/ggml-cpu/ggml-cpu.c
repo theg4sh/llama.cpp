@@ -688,15 +688,22 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
 #if defined(GGML_REPACK_NUMA_EXPERTS)
     const char * opt = getenv("GGML_CPU_NUMA_EXPERTS");
     const bool split = opt && strcmp(opt, "1") == 0 && numa_flag == GGML_NUMA_STRATEGY_DISTRIBUTE;
+    uint32_t parts = 0;
     if (split) {
         FILE * f = fopen("/sys/devices/system/node/online", "r");
         char online[32];
-        const bool two_nodes = f && fgets(online, sizeof(online), f) && strcmp(online, "0-1\n") == 0;
         if (f) {
+            if (fgets(online, sizeof(online), f)) {
+                if (strcmp(online, "0-1\n") == 0) {
+                    parts = 2;
+                } else if (strcmp(online, "0-3\n") == 0) {
+                    parts = 4;
+                }
+            }
             fclose(f);
         }
-        if (!two_nodes || !ggml_cpu_numa_probe()) {
-            GGML_LOG_WARN("CPU_REPACK: need two usable memory nodes and permission to bind and query pages, keeping default placement\n");
+        if (!parts || !ggml_cpu_numa_probe(parts)) {
+            GGML_LOG_WARN("CPU_REPACK: need two or four usable memory nodes and permission to bind and query pages, keeping default placement\n");
             return;
         }
     }
@@ -762,13 +769,17 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
 
 #if defined(GGML_REPACK_NUMA_EXPERTS)
     if (split) {
-        if (g_state.numa.n_nodes != 2 || !g_state.numa.nodes[0].n_cpus || !g_state.numa.nodes[1].n_cpus) {
-            GGML_LOG_WARN("CPU_REPACK: need allowed CPUs on both nodes, keeping default placement\n");
+        bool usable = g_state.numa.n_nodes == parts;
+        for (uint32_t i = 0; i < parts; ++i) {
+            usable = usable && g_state.numa.nodes[i].n_cpus > 0;
+        }
+        if (!usable) {
+            GGML_LOG_WARN("CPU_REPACK: need allowed CPUs on every node, keeping default placement\n");
             g_state.numa.n_nodes = 0;
             return;
         }
         g_state.numa.split_experts = true;
-        GGML_LOG_INFO("CPU_REPACK: split eligible Q4_K and Q6_K expert rows across NUMA nodes 0 and 1\n");
+        GGML_LOG_INFO("CPU_REPACK: split eligible Q4_K and Q6_K expert rows across %u NUMA nodes\n", parts);
     }
 #endif
 
@@ -793,8 +804,8 @@ bool ggml_is_numa(void) {
 }
 
 #if defined(GGML_REPACK_NUMA_EXPERTS)
-bool ggml_cpu_numa_experts(void) {
-    return g_state.numa.split_experts;
+int ggml_cpu_expert_nodes(void) {
+    return g_state.numa.split_experts ? g_state.numa.n_nodes : 0;
 }
 #endif
 
@@ -2558,7 +2569,7 @@ static void set_numa_thread_affinity(const struct ggml_compute_state * state) {
     if (g_state.numa.split_experts && !state->threadpool->relax_numa) {
         cpu_set_t cpu;
         CPU_ZERO(&cpu);
-        CPU_SET(node->cpus[(thread_n / 2) % node->n_cpus], &cpu);
+        CPU_SET(node->cpus[(thread_n / g_state.numa.n_nodes) % node->n_cpus], &cpu);
         rv = pthread_setaffinity_np(pthread_self(), sizeof(cpu), &cpu);
         if (rv) {
             GGML_LOG_WARN("CPU_REPACK: worker affinity failed: %s\n", strerror(rv));

@@ -718,10 +718,10 @@ struct bench_row_mmid {
 // cne1 = k * batch / n_experts rows per expert on average. repack is n/a where no repack
 // kernel exists. Errors are vs the vec-only reference (use_ref).
 #if defined(__gnu_linux__) && defined(__x86_64__)
-static void check_expert_pages(const ggml_tensor * w) {
+static void check_expert_pages(const ggml_tensor * w, int parts) {
     const size_t page_size = sysconf(_SC_PAGESIZE);
     const size_t count = ggml_nbytes(w) / page_size;
-    GGML_ASSERT((uintptr_t) w->data % page_size == 0 && ggml_nbytes(w) % (2 * page_size) == 0);
+    GGML_ASSERT((uintptr_t) w->data % page_size == 0 && ggml_nbytes(w) % (parts * page_size) == 0);
     for (size_t i = 0; i < count; i += 256) {
         void * pages[256];
         int nodes[256];
@@ -731,7 +731,7 @@ static void check_expert_pages(const ggml_tensor * w) {
         }
         GGML_ASSERT(syscall(SYS_move_pages, 0, n, pages, nullptr, nodes, 0) == 0);
         for (size_t j = 0; j < n; ++j) {
-            const int expected = i + j < count / 2 ? 0 : 1;
+            const int expected = (i + j) / (count / parts);
             if (nodes[j] != expected) {
                 GGML_ABORT("expert page %zu of %zu at %p: expected node %d, move_pages returned %d",
                            i + j, count, pages[j], expected, nodes[j]);
@@ -743,7 +743,7 @@ static void check_expert_pages(const ggml_tensor * w) {
 
 static bench_row_mmid bench_mul_mat_id(ggml_backend_t backend, int64_t K, int64_t R, int64_t n_experts,
                                        int64_t k, int64_t b_slots, int64_t batch, ggml_type quant_type,
-                                       int routing = 0, bool benchmark = true, bool check_numa = false) {
+                                       int routing = 0, bool benchmark = true, int numa_nodes = 0) {
     bench_row_mmid row;
     row.name = ggml_type_name(quant_type);
     row.time_std = row.time_repack = row.time_tiled = 0.0;
@@ -802,12 +802,12 @@ static bench_row_mmid bench_mul_mat_id(ggml_backend_t backend, int64_t K, int64_
         fill_tensor(src0_rep, as_data, R * n_experts, K, quant_type);
     }
 #if defined(__gnu_linux__) && defined(__x86_64__)
-    if (check_numa) {
+    if (numa_nodes) {
         GGML_ASSERT(row.have_repack);
-        check_expert_pages(src0_rep);
+        check_expert_pages(src0_rep, numa_nodes);
     }
 #else
-    GGML_UNUSED(check_numa);
+    GGML_UNUSED(numa_nodes);
 #endif
     ggml_backend_tensor_set(ids_t, ids, 0, ggml_nbytes(ids_t));
     free(b_data); free(as_data);
@@ -845,7 +845,7 @@ static bench_row_mmid bench_mul_mat_id(ggml_backend_t backend, int64_t K, int64_
         ggml_backend_graph_compute(backend, gf_repack);
         ggml_backend_tensor_get(dst_repack, out_repack, 0, ggml_nbytes(dst_repack));
         compare_f32(out_ref, out_repack, R * k * batch, &row.max_err_repack, &row.rmse_repack);
-        if (check_numa && quant_type == GGML_TYPE_Q6_K && batch > 1) {
+        if (numa_nodes && quant_type == GGML_TYPE_Q6_K && batch > 1) {
             GGML_ASSERT(memcmp(out_tiled, out_repack, ggml_nbytes(dst_repack)) == 0);
         }
     }
@@ -1016,10 +1016,16 @@ int main(int argc, char ** argv) {
         init(GGML_NUMA_STRATEGY_DISTRIBUTE);
         auto buft = get_cpu_repack_buft();
         if (!buft || ggml_backend_buft_get_alignment(buft) != 4096) {
-            fprintf(stderr, "NUMA test needs two usable memory nodes and the AVX2 CPU_REPACK backend\n");
+            fprintf(stderr, "NUMA test needs two or four usable memory nodes and the AVX2 CPU_REPACK backend\n");
             return 1;
         }
-        for (int threads : {1, 3, 8}) {
+        FILE * online = fopen("/sys/devices/system/node/online", "r");
+        int last = 0;
+        GGML_ASSERT(online && fscanf(online, "0-%d", &last) == 1);
+        fclose(online);
+        const int parts = last + 1;
+        GGML_ASSERT(parts == 2 || parts == 4);
+        for (int threads : {1, 2, 3, 5, 8}) {
             cpu_set_n_threads(backend, threads);
             test_projection_pair(backend, GGML_TYPE_Q4_K, 1, true, repeated, repeated, 256);
             test_projection_pair(backend, GGML_TYPE_Q4_K, 1, true, skipped, skipped, 256);
@@ -1028,7 +1034,7 @@ int main(int argc, char ** argv) {
                 for (int batch : {1, 9}) {
                     for (int routing = 0; routing < 4; ++routing) {
                         const int rows = type == GGML_TYPE_Q4_K ? 256 : 2048;
-                        const auto row = bench_mul_mat_id(backend, 512, rows, 4, 4, routing % 2 ? 1 : 4, batch, type, routing, false, true);
+                        const auto row = bench_mul_mat_id(backend, 512, rows, 4, 4, routing % 2 ? 1 : 4, batch, type, routing, false, parts);
                         printf("NUMA %s threads=%d batch=%d routing=%d max_err=%g\n", row.name, threads, batch, routing, row.max_err_repack);
                         if (!isfinite(row.rmse_repack) || row.max_err_repack > 1e-3f) {
                             ++n_failed;
