@@ -2333,3 +2333,33 @@ GLM-5.3 Flash used direct I/O with two shards. The other three used load mode `n
 ### Related upstream work
 
 The GitHub API reported open work on [sampling candidates](https://github.com/ggml-org/llama.cpp/pull/30659), [GQA reuse](https://github.com/ggml-org/llama.cpp/pull/35128), [multiple sequences and quantized split KV](https://github.com/ggml-org/llama.cpp/pull/35106) and [the signed byte endpoint](https://github.com/ggml-org/llama.cpp/pull/29359) at review time. These remain separate from this branch. The [distributed input conversion proposal](https://github.com/ggml-org/llama.cpp/pull/32946) shares work across threads. The local experiment measured the cost of each worker converting its own copy. The [first](https://github.com/ggml-org/llama.cpp/pull/16000) and [second](https://github.com/ggml-org/llama.cpp/pull/27986) NUMA mirroring proposals replicate weights. This branch splits eligible rows within one copy.
+
+## Physical NPS4 boot with two populated nodes (2026-12-20)
+
+The GIGABYTE MZ32-AR1-00 R50 exposed four CPU nodes on the EPYC 7D12 after the administrator selected NPS4. Linux reported RAM on **nodes 1 and 2 only**. This is a physical boot with four CPU groups and two memory targets. It cannot provide a measurement of a four-way expert split. The kernel changed from `7.3.8-arch1-1` to `7.3.9-arch1-1` between boots, so changes from the [NPS2 control](#nps2-control-for-the-next-boot) include a kernel change.
+
+| Node | Physical core IDs | SMT siblings | Linux MemTotal in KiB | Memory blocks |
+| ---: | --- | --- | ---: | ---: |
+| 0 | 0-7 | 32-39 | 0 | 0 |
+| 1 | 8-15 | 40-47 | 131,875,648 | 65 |
+| 2 | 16-23 | 48-55 | 132,088,008 | 65 |
+| 3 | 24-31 | 56-63 | 0 | 0 |
+
+`/sys/devices/system/node/{online,has_cpu,has_memory}` returned `0-3`, `0-3` and `1-2`. Both nodes without RAM report zero memory system-wide. The process allowed CPUs 0-63 and memory nodes 1-2, matching the root cpuset. `numactl --interleave=all` selected 1 and 2. Firmware distances were 10 locally and 12 between any two nodes. Automatic NUMA balancing was on, transparent huge pages were set to `always`, the HugeTLB pool was empty and `nohz_full=4-31` was active. The CPU governor was `schedutil`.
+
+The EDAC controller `F17h_M31h` reported four 16 GiB ranks per channel on channels 2, 3, 4 and 5, totalling 256 GiB. See `/sys/devices/system/edac/mc/mc0/rank*/{dimm_location,size}`. This agrees with the earlier [channel inventory](#what-can-be-placed-manually). [AMD's SP3 topology specification, pp. 7-9](https://docs.amd.com/api/khub/documents/ff~B9JMe67aQVtkGY92aQg/content#page=8) describes NPS4 interleaving within each quadrant. The [EPYC 7002 BIOS guide](https://www.amd.com/content/dam/amd/en/documents/epyc-technical-docs/tuning-guides/2019-amd-epyc-7002-tg-bios-workload-56745_0_80.pdf#page=10) gives the channel pairs. These readings are consistent with two populated quadrants. EDAC rank numbers alone cannot identify the installed DIMMs or authorize a slot change.
+
+### Behavior at 81ac5f9
+
+I stopped the four-way test at the topology check. A separate negative test of `test-tiled-mulmat --numa` exited 1 before any placement cases. The opt-in launcher omitted `--numa distribute`. Forcing that option in the one-token Qwen4 preflight also left default placement in effect. The old backend tried to bind a probe page on node 0. No expert split was active.
+
+In four separate control processes I used the [NPS2 workload](#nps2-control-for-the-next-boot), with splitting disabled throughout. The launcher fallback omits `--numa`. The two options were tested in reverse order for the second pair. All rates are tokens/s.
+
+| CPU policy | Prompt samples | Mean | Generation samples | Mean |
+| --- | --- | ---: | --- | ---: |
+| Distribute | 94.797, 97.398, 97.365 | 96.520 | 15.784, 15.796, 15.992 | 15.857 |
+| Launcher fallback | 106.296, 99.865, 105.899 | 104.020 | 14.846, 14.895, 15.145 | 14.962 |
+| Launcher fallback | 119.183, 109.552, 113.560 | 114.098 | 15.177, 15.229, 15.155 | 15.187 |
+| Distribute | 95.356, 94.425, 97.498 | 95.759 | 15.973, 16.006, 15.921 | 15.967 |
+
+The process means were 96.140 prompt and 15.912 generation t/s with distribution, and 109.059 and 15.075 with the launcher fallback. The next comparison needs two memory targets with their actual Linux IDs.
