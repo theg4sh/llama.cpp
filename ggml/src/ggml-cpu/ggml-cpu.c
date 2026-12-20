@@ -516,6 +516,9 @@ struct ggml_threadpool {
     int          n_threads;   // Number of threads in the pool
     int32_t      prio;        // Scheduling priority
     uint32_t     poll;        // Polling level (0 - no polling)
+#ifdef GGML_USE_OPENMP
+    bool spin_barrier;
+#endif
 
 #if defined(GGML_CPU_HAVE_MOE_AFFINITY)
     bool auto_affinity;
@@ -606,8 +609,12 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     }
 
 #ifdef GGML_USE_OPENMP
-    #pragma omp barrier
-#else
+    if (!tp->spin_barrier) {
+        #pragma omp barrier
+        return;
+    }
+#endif
+
     int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
 
     // enter barrier (full seq-cst fence)
@@ -634,7 +641,6 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     #else
     atomic_thread_fence(memory_order_seq_cst);
     #endif
-#endif
 }
 
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value) {
@@ -4141,6 +4147,30 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
     return ggml_threadpool_new_impl(tpp, NULL, NULL);
 }
 
+#ifdef GGML_USE_OPENMP
+static bool ggml_use_spin_barrier(const struct ggml_threadpool * tp) {
+#if defined(__gnu_linux__) && _OPENMP >= 201307
+    if (tp->poll != 100 || tp->cplan->n_threads > GGML_MAX_N_THREADS || tp->cplan->abort_callback ||
+            getenv("OMP_WAIT_POLICY") || getenv("GOMP_SPINCOUNT") || omp_get_cancellation()) {
+        return false;
+    }
+
+    // Keep OpenMP task scheduling points for callbacks that can create deferred tasks.
+    for (int i = 0; i < tp->cgraph->n_nodes; ++i) {
+        const struct ggml_tensor * node = tp->cgraph->nodes[i];
+        if (node->op == GGML_OP_MAP_CUSTOM1 || node->op == GGML_OP_MAP_CUSTOM2 || node->op == GGML_OP_MAP_CUSTOM3 ||
+                (node->op == GGML_OP_CUSTOM && !ggml_internal_op_id(node))) {
+            return false;
+        }
+    }
+    return true;
+#else
+    GGML_UNUSED(tp);
+    return false;
+#endif
+}
+#endif
+
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
     ggml_cpu_init();
 
@@ -4181,6 +4211,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
+        threadpool->spin_barrier = ggml_use_spin_barrier(threadpool);
         #pragma omp parallel num_threads(n_threads)
         {
             #pragma omp single

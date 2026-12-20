@@ -27,6 +27,8 @@ The 1G mode needs a HugeTLB pool and falls back to transparent huge pages.
 On two Linux memory nodes, set GGML_CPU_NUMA_EXPERTS=1 to split Qwen4 or GLM expert rows.
 Under contention, split workers can move within their node during the 5-second backoff.
 For custom thread counts, also pass --numa distribute.
+On dedicated Linux cores, --poll 100 lets eligible OpenMP graphs spin between operations.
+This reduces wakeups and keeps workers busy. Set OMP_WAIT_POLICY=PASSIVE to prefer sleeping.
 Use --spec-type none to disable speculation or -c N to change the context size.
 
   ./run-fastest.sh qwen4 --port 8080
