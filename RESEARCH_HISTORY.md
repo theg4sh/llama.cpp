@@ -1348,12 +1348,15 @@ To repeat on a system with Python wheels for both solvers, use a tmpfs directory
     python3 -m venv "$work/venv"
     bin="$work/venv/bin"
     "$bin/python" -m pip install --no-cache-dir --only-binary=:all: z3-solver==4.16.0.0 bitwuzla==0.11.1
-    proof=tests/DecodeKernels.smt2
-    "$bin/z3" "$proof" >"$work/z3"
-    "$bin/python" -c 'import sys, bitwuzla as bw; bw.Parser(bw.TermManager(), bw.Options()).parse(sys.argv[1])' "$proof" >"$work/bitwuzla"
-    for i in {1..7}; do printf 'sat\nunsat\n'; done >"$work/expected"
-    diff -u "$work/expected" "$work/z3"
-    diff -u "$work/expected" "$work/bitwuzla"
+    for spec in DecodeKernels:7 CpuSyscalls:4 CpuKernels:13; do
+        proof=tests/${spec%:*}.smt2
+        pairs=${spec#*:}
+        timeout 135 "$bin/z3" "$proof" >"$work/z3"
+        timeout 135 "$bin/python" -c 'import sys, bitwuzla as bw; bw.Parser(bw.TermManager(), bw.Options()).parse(sys.argv[1])' "$proof" >"$work/bitwuzla"
+        for ((i=0; i<pairs; ++i)); do printf 'sat\nunsat\n'; done >"$work/expected"
+        diff -u "$work/expected" "$work/z3"
+        diff -u "$work/expected" "$work/bitwuzla"
+    done
 )
 ```
 
@@ -1363,7 +1366,7 @@ On the same EPYC boot, I traced the OpenMP build at de057b4 with a 32-thread poo
 
 All 23 calls made exactly 3,037 syscalls each. There were 2,924 FUTEX_WAKE_PRIVATE calls, 64 getrusage samples, 33 sched_setaffinity calls and 16 MADV_WILLNEED hints. There were no reads, writes, mappings or NUMA policy changes in these intervals. The 240 mbind calls happened while loading. Ordinary reads of resident weights use CPU loads. Syscall counts measure synchronization and OS requests, and cannot measure DRAM traffic or predict elapsed time.
 
-Before changing either runtime path, I checked [CpuSyscalls.smt2](tests/CpuSyscalls.smt2) with the two solvers above. Repeat the commands with proof=tests/CpuSyscalls.smt2 and four pairs instead of seven. Both returned four sat/unsat pairs. Each solver also found the corresponding counterexample in four separate temporary mutations (publish one arrival early, let n-1 workers advance twice, skip a short batch, reject an exact byte count).
+Before changing either runtime path, I checked [CpuSyscalls.smt2](tests/CpuSyscalls.smt2) with the two solvers above. Both returned four sat/unsat pairs. Each solver also found the corresponding counterexample in four separate temporary mutations (publish one arrival early, let n-1 workers advance twice, skip a short batch, reject an exact byte count).
 
 - Barrier. Assume a fixed team, identical barrier order, one arrival per worker per generation and progress by every worker. Each sequentially consistent fetch-add reads the previous arrival in modification order. Its acquire and release carry earlier workers' writes forward. The last arrival resets the count before publishing the next generation. A relaxed load that sees this publication followed by an [acquire fence](https://en.cppreference.com/w/c/atomic/atomic_thread_fence.html) imports those writes. A waiting worker is required for the next complete set of arrivals, so the others cannot advance twice while it waits. The first two checks prove the count, producer coverage and generation invariants for 2 to 512 workers, including 32-bit wrap. A single worker needs no synchronization.
 - Scope. An [OpenMP barrier](https://www.openmp.org/spec-html/5.1/openmpsu100.html) also handles deferred tasks. Only use ggml's existing atomic barrier for ordinary CPU graphs without task-producing callbacks or cancellation. Keep OpenMP team creation, actual team size and the region's implicit barriers. Require explicit maximum polling and respect configured runtime wait policies.
@@ -1444,3 +1447,69 @@ For the [output check](#output-checks), I compared the F32 buffers directly with
 | qwen2.5 | 3,646,464 |
 
 I also ran all 48 NUMA cases in test-tiled-mulmat, its page fallback tests, 50 CPU MUL_MAT_ID backend cases, test-ngram-map and an offline run of `./run-fastest.sh qwen2.5 cli --poll 100 -n 8 -st -p 'Explain RAM in one sentence.'`. All passed. Z3 and Bitwuzla reproduced the four syscall and six decode proof pairs, and both solvers detected all ten deliberate mutations again.
+
+## AVX2 kernel proofs and compact Q4_K logic, 2026-12-20
+
+[CpuKernels.smt2](tests/CpuKernels.smt2) adds 13 witness and counterexample pairs. Z3 4.16.0 and Bitwuzla 0.11.1 returned all 13 expected pairs. For each row I changed one expression in a separate tmpfs copy. Both solvers then returned `sat` for exactly that counterexample query. The [Rocq proofs](tests/DecodeKernels.v) use integer arithmetic for the corresponding bounds, column mapping, interleave and signed-byte exception. Rocq 9.3.0 checked `CpuKernels` and `DecodeKernels` with no axioms. The [solver commands](#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) run all three SMT files.
+
+| Path | Claim | Change detected |
+| --- | --- | --- |
+| Q4_0 | XOR with 8 followed by the signed lookup recovers the original nibble minus 8. | Change lookup entry zero |
+| Q8_0 | The signed-byte trick differs from scalar multiplication exactly when the first byte is negative and the second is -128. | Include zero in the failure set |
+| Q2_K | Fields survive shifts of adjacent bytes in a 16-bit word. | Clear a field bit |
+| Q6_K | Low nibbles and high two-bit fields reconstruct all four codes in both bytes. | Drop a high bit |
+| Unsigned products | With signed byte activations the absolute limits for six, four and two bits are 8064, 1920 and 384. | Lower 8064 by one |
+| Pair additions | Valid products cannot saturate PMADDUBSW. Eight Q4_K pairs fit signed 16 bits with magnitude at most 30720. | Add the first term twice |
+| Scaled totals | Eight signed pair steps fit 32 bits. The Q6_K correction using bounded Q8_K sums and its subtraction match wider arithmetic. | Multiply the correction by 16 |
+| Q4_K metadata | Repacking eight six-bit scales and minima is reversible. Both shift formulas below agree. | Clear a scale bit |
+| Q4_K weights | The original and proposed shuffles recover every column, dword and nibble in each 128-bit half. | Change `0xdd` to `0xdc` |
+| Q4_K factors | Both copies of a scale and both bytes of its FP16 delta follow the same output column. | Swap a scale index |
+| BF16 and F32 | For positive signed 32-bit lengths divisible by 32, four full vectors cover a step in bounds. BF16 expansion preserves the high bits. | Shift by 15 |
+| Q4_K addressing | The eight-byte interleave inverts to the source column and byte. Old and direct Q8_K broadcasts select the same element. | Reuse the first dword |
+| Q4_K minima | The shuffle selects bytes 8 through 15 in order. Adding two sums over 16 signed bytes fits a signed 16-bit lane. | Change `0x4e` to `0x4f` |
+
+These are hand-written models of [AVX2 integer operations](https://clang.llvm.org/doxygen/avx2intrin_8h.html) and [AVX shuffles](https://clang.llvm.org/doxygen/avxintrin_8h.html). They assume valid blocks, the stated little-endian packing and correct input sums. They exclude pointer validity, floating-point reductions, generated machine code and timing. For example, the address check starts with one scalar index in a 256-element block and covers all eight columns. The lane check uses arbitrary contents of the two source halves selected by that column.
+
+### Q8_0 input boundary
+
+In [the AVX2 path](ggml/src/ggml-cpu/arch/x86/quants.c), negating a signed byte of -128 leaves the same bit pattern. At `x = -1` and `y = -128` the sign-based path returns -128 and the generic path returns 128. I called `ggml_cpu_init`, then tested both `ggml_vec_dot_q8_0_q8_0` and its generic version on two zero-filled, unit-scale Q8_0 blocks with one byte set in each. All 65,280 pairs with `y` in [-127,127] matched. The remaining 256 pairs produced exactly 128 differences, all with negative `x`. The normal Q8_0 activation quantizer targets [-127,127]. This boundary matters for callers supplying their own quantized inputs. The test did not establish a model regression.
+
+### Q4_K packed shuffle experiment
+
+I built temporary variants of [the x86 repacker](ggml/src/ggml-cpu/arch/x86/repack.cpp) against `f0901e1` using the Release build's compile and link commands. The first 11 SMT pairs passed before compiling the variants. The address and minimum checks and independent Rocq lemmas followed. The experiment leaves the production kernel and file layout unchanged.
+
+- **Mask only.** Replace `(((x >> 6) & 0x03030303u) << 4)` with `((x >> 2) & 0x30303030u)` for the high scale and minimum bits in each little-endian word.
+- **Shuffle only.** For each of four 64-byte stripes per 64-element sub-block, load two 32-byte vectors. Use `_mm256_shuffle_ps` with `0x88` and `0xdd` on the cast bits to collect the first and second dwords of every eight-byte record. Each result feeds both nibble extractions. Broadcast four activation bytes at `64*sb + 8*stripe + 4*part` and again 32 bytes later. Apply the existing multiply-adds. The lane order becomes `0,1,4,5,2,3,6,7`. Duplicate each scale and select both FP16 delta bytes in that order. Permute 64-bit pairs with `0xd8` before subtracting the minima in output order.
+- **Combined.** Use both transformations. For a 256 by 8 tile the source now uses 32 weight shuffles in place of 64 shuffles and 64 blends. The activation broadcasts also changed, so the timing includes both effects.
+
+On EPYC 7D12 with GCC 16.2.1, `-O3 -march=native`, `nm -S` and `objdump` gave the following static counts for `ggml_gemv_q4_K_8x8_one`. All four versions contain 64 `vpmaddubsw` and 12 `vpmaddwd` instructions. Static size alone did not predict timing.
+
+| Variant | Bytes | Instructions | vpshufd | vpblendd | vshufps | vpbroadcastd |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 5005 | 888 | 140 | 64 | 0 | 1 |
+| Mask only | 4973 | 882 | 140 | 64 | 0 | 1 |
+| Shuffle only | 4081 | 741 | 12 | 0 | 32 | 65 |
+| Combined | 4087 | 745 | 12 | 0 | 32 | 65 |
+
+I compared 2,300 calls per version with 1, 2, 3, 6, 8, 11, 16, 20 and 35 input blocks and 8 to 88 output columns. The tests included random packed bytes, all-one bits, activations at -128 and 127, isolated -128 activations, varied finite scales and output sentinels. Each variant matched all 109,296 baseline floats bit for bit. An independent one-block scalar calculation also matched 55,200 unit-scale outputs. The combined library passed `test-quantize-fns`, `test-tiled-mulmat` with and without `--numa` and all 50 CPU `MUL_MAT_ID` cases with `n_mats=13`.
+
+I pinned one thread to CPU 4. All versions read the same buffers in one process. I rotated and reversed their order across 16 rounds after two warmup rounds. Each sample repeated `max(3, floor(120000 / tiles))` calls, with `tiles = n*nc/2048`. Times are median microseconds per call. The last column is the median of the 16 paired time changes. Negative values mean less time.
+
+| Input x outputs | Baseline | Mask | Shuffle | Combined | Paired combined |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 256 x 8 | 0.230 | 0.233 | 0.197 | 0.195 | -14.90% |
+| 2048 x 32 | 2.225 | 2.265 | 1.788 | 1.787 | -19.73% |
+| 2048 x 512 | 36.978 | 36.964 | 29.384 | 29.352 | -20.65% |
+| 512 x 2048 | 37.919 | 38.512 | 30.591 | 30.228 | -20.34% |
+| 1536 x 8960 | 497.730 | 504.444 | 402.176 | 403.622 | -18.96% |
+| 8960 x 1536 | 494.409 | 504.753 | 404.791 | 395.277 | -20.09% |
+| 4096 x 16384 | 3630.802 | 3552.940 | 3603.483 | 3752.432 | +3.82% |
+
+I ran `llama-bench` in the order baseline, shuffle, combined, combined, shuffle, baseline on each Q4_K_M model. Each run used `numactl --interleave=0,1`, `--offline -ngl 0 --load-mode none -p 128 -o jsonl`. Qwen2.5 used `-t 16 -n 96 -r 5`. Qwen4 used `GGML_CPU_NUMA_EXPERTS=1` and `--numa distribute -t 32 -n 48 -r 4`. Entries are means of the two reported prompt and decode rates in tokens/s.
+
+| Model | Baseline prompt / decode | Shuffle prompt / decode | Combined prompt / decode | Combined decode change |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen2.5 1.5B | 308.201 / 46.738 | 304.858 / 46.797 | 308.413 / 46.945 | +0.44% |
+| Qwen4 35B-A3B | 117.563 / 17.416 | 120.660 / 17.460 | 120.127 / 17.408 | -0.04% |
+
+Qwen2.5 baseline decode varied from 46.445 to 47.030 t/s and the combined runs from 46.617 to 47.272. The small differences in generation, the regression on the largest matrix and the single CPU tested give insufficient evidence for changing the default. The prompt measurements include other kernels. They cannot isolate the effect of this GEMV change.

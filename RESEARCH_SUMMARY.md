@@ -1,6 +1,6 @@
 # CPU inference and model research on `mz32-devel`
 
-This summary covers the 141 commits and 143 changed files from `origin/HEAD` (`origin/master` at `06e5baa`) through `f0901e1`, with author dates from December 14 to 20, 2026. The [research log](RESEARCH_HISTORY.md) contains the detailed runs and reproduction commands. [Administrator settings](USER_ACTIONS.md) and [local presets](run-fastest.sh) describe the tested host.
+This summary covers the 144 commits and 145 changed files from `origin/HEAD` (`origin/master` at `06e5baa`) through `9546361`, with author dates from December 14 to 20, 2026. The [research log](RESEARCH_HISTORY.md) contains the detailed runs and reproduction commands. [Administrator settings](USER_ACTIONS.md) and [local presets](run-fastest.sh) describe the tested host.
 
 **For ordinary Qwen4 generation on this host, expert placement and adaptive CPU binding made the biggest difference.** Splitting experts raised throughput by 17.2% with worker order held constant. On an already split model, adaptive binding recovered most of the throughput lost to a competing process. The syscall work cut kernel entries by 96.67% with little change in generation speed.
 
@@ -50,6 +50,8 @@ The [single-vector comparison](RESEARCH_HISTORY.md#preset-comparison) isolates `
 | Gemma 4 12B | 16 | 40.634 / 40.930 | 9.398 / 9.402 | +0.05% |
 | Qwen4 35B-A3B | 32 | 96.301 / 97.589 | 16.881 / 17.226 | +2.04% |
 
+Two individual changes have separate controls. In [the quiet barrier trial](RESEARCH_HISTORY.md#cp14-quiet-host-ab-of-barrier-skip--ggml_cpu_disable_barrier_skip-toggle-2026-12-17t082241z), skipping eligible barriers took the 35B model from 16.93-16.97 to 17.10-17.11 t/s. Dense generation at 32 threads was flat. The [Q4_K loop rewrite](RESEARCH_HISTORY.md#sparse-experts-and-thread-counts) cut static function size from 15,244 to 5,104 bytes and conditional jumps from ten to seven. Its generation gain was within run variation.
+
 **Corrections that affect interpretation.** An early barrier removal caused stale reads, so the branch restored synchronization after shared activation conversion (`85778e2`, `5d770ad`). It fixed an omitted ADD operand, observable intermediate outputs, offset views, strides, storage reuse and abort synchronization. It retained scalar sigmoid evaluation for matching logits. Fixed-size byte copies and unsigned operations addressed misaligned packed loads and signed shifts. The multi-row Q4_K wrapper now respects output stride. An unrolled Q4_K matrix-matrix loop was reverted after prompt throughput fell from 431.81 to 382.02 t/s. `GGML_BENCH_SPIN`, `GGML_CENSUS_PAIRS` and the fusion and barrier toggles support controlled comparisons.
 
 ## Tokenization, sampling and speculation
@@ -67,7 +69,7 @@ With `ngram-map-k` off vs on in the **same build** (four-token key, eight-token 
 
 ### Local models and server behavior
 
-[run-fastest.sh](run-fastest.sh) resolves offline model paths, checks shards, supports CLI and server modes, preserves explicit overrides and shows the command with `--dry-run`. Thread pairs below mean decode / prompt. DeepSeek was tested and then removed from the launcher (`861b42e`).
+[run-fastest.sh](run-fastest.sh) resolves offline model paths, checks shards, supports CLI and server modes, preserves explicit overrides and shows the command with `--dry-run`. Thread pairs below mean decode / prompt. The [DeepSeek V4.1 Flash Q2_K_S sweep](RESEARCH_HISTORY.md#sparse-experts-and-thread-counts) measured 22.391 prompt and 5.037 decode at 32 threads versus 17.558 and 5.258 at 16. A two-row trial dropped decode to 4.935 and was discarded. The launcher later removed the DeepSeek preset (`861b42e`).
 
 | Presets | Threads | Behavior and measurements |
 | --- | ---: | --- |
@@ -94,9 +96,21 @@ The [`hyperword` drafter](docs/speculative.md#experimental-graph-words-hyperword
 
 
 
+| Proof suite | Pairs per solver | Scope |
+| --- | ---: | --- |
+| [Decode and scheduling](tests/DecodeKernels.smt2) | 6 | Worker placement, backoff, expert rotation, signed Q4_0 arithmetic |
+| [Syscalls](tests/CpuSyscalls.smt2) | 4 | Barrier generations, publication and incomplete page-hint retries, checked before the runtime changes |
+| [AVX2 kernels](tests/CpuKernels.smt2) | 13 | Packed codes, signed products, saturation, scales and minima, lane order, input addresses, BF16 and F32 block indexing |
+
+Both solvers detected each of the 24 deliberate mutations across the three suites. Rocq checked the integer results in `CpuKernels.v` and `DecodeKernels.v` without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
+
+**[Q8_0 input limit](RESEARCH_HISTORY.md#q8_0-input-boundary).** All 65,280 byte products in the activation quantizer's target range matched the generic kernel. The remaining 256 inputs exposed 128 differences, exactly when the weight was negative and the activation was -128. This affects the AVX2 sign trick for externally supplied bytes.
+
+**[Compact Q4_K experiment](RESEARCH_HISTORY.md#q4_k-packed-shuffle-experiment).** Shuffling packed weights before splitting nibbles and simplifying the scale mask reduced the current function from 5,005 to 4,087 bytes. Each temporary variant matched 109,296 baseline outputs bit for bit. Median paired time fell 20.65% for a 2048 x 512 product and rose 3.82% at 4096 x 16384. Qwen2.5 decode went from 46.738 to 46.945 t/s and Qwen4 from 17.416 to 17.408. The production kernel remains unchanged.
+
 ### Research behind the changes
 
-The methods below are linked from the branch's research notes. The last three rows identify the evaluation datasets. All throughput, latency and quality figures above come from local experiments.
+The method papers explain the algorithms used or explored on this branch. The two solver papers describe the verification tools. The last three rows identify the evaluation datasets. All throughput, latency and quality figures come from local experiments. The CPU layout, placement and syscall changes use the linked hardware and operating system specifications and local measurements.
 
 | Paper | How it relates to the branch |
 | --- | --- |
@@ -105,12 +119,14 @@ The methods below are linked from the branch's research notes. The last three ro
 | Feher et al. (2025), [Retrofitting Large Language Models with Dynamic Tokenization](https://aclanthology.org/2025.acl-long.1444/) | Motivated the [local vocabulary experiments](pocs/hyperwords/PROSE.md#model-decisions) with a frozen model. |
 | Geng et al. (2025), [zip2zip](https://arxiv.org/abs/2506.01084) | Motivated adapting the dictionary to repeated spans at inference time. |
 | Lan et al. (2026), [Distilling Sequential Computation in Transformer Language Models](https://arxiv.org/abs/2609.27233) | Motivated comparing the [ordered embeddings](pocs/hyperwords/ADAPTER.md#what-the-checkpoint-learned) with the original predictive distribution. |
+| de Moura and Bjorner (2008), [Z3](https://link.springer.com/chapter/10.1007/978-3-540-78800-3_24) | One of two independent solvers used to search for counterexamples to the bit-vector claims. |
+| Niemetz and Preiner (2023), [Bitwuzla](https://link.springer.com/chapter/10.1007/978-3-031-37703-7_1) | Checked the same SMT-LIB formulas and deliberately perturbed versions. |
 | Rajpurkar et al. (2016), [SQuAD](https://aclanthology.org/D16-1264/) | [Question answering](pocs/hyperwords/PROSE.md#evaluation-design) with exact match and word overlap F1. |
 | Paperno et al. (2016), [LAMBADA](https://aclanthology.org/P16-1144/) | Final-word prediction in narrative passages. |
 | Merity et al. (2016), [Pointer Sentinel Mixture Models](https://arxiv.org/abs/1609.07843) | Introduced WikiText. The conversion tests used WikiText-2 validation and test excerpts. |
 
 <details>
-<summary>Index of all 141 commits</summary>
+<summary>Index of all 144 commits through 9546361</summary>
 
 Each range excludes its left endpoint. Run `git log --reverse --oneline RANGE` with any range below.
 
@@ -128,5 +144,6 @@ Each range excludes its left endpoint. Run `git log --reverse --oneline RANGE` w
 | `5ded7d6..43366fd` | 10 | Memory locality, CPU placement, NUMA, page policies and kernel experiments |
 | `43366fd..7b5ab7d` | 12 | Expert teams, adaptive binding, activation rows, Q4_0 kernels and checked models |
 | `7b5ab7d..f0901e1` | 8 | Administrator notes, physical host results, split backoff, solver proofs and syscall changes |
+| `f0901e1..9546361` | 3 | Branch summary, AVX2 kernel proofs, compact shuffle validation and signed-byte limits |
 
 </details>
