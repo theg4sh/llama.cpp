@@ -1,0 +1,132 @@
+# CPU inference and model research on `mz32-devel`
+
+This summary covers the 141 commits and 143 changed files from `origin/HEAD` (`origin/master` at `06e5baa`) through `f0901e1`, with author dates from December 14 to 20, 2026. The [research log](RESEARCH_HISTORY.md) contains the detailed runs and reproduction commands. [Administrator settings](USER_ACTIONS.md) and [local presets](run-fastest.sh) describe the tested host.
+
+**For ordinary Qwen4 generation on this host, expert placement and adaptive CPU binding made the biggest difference.** Splitting experts raised throughput by 17.2% with worker order held constant. On an already split model, adaptive binding recovered most of the throughput lost to a competing process. The syscall work cut kernel entries by 96.67% with little change in generation speed.
+
+Most measurements used one AMD EPYC 7D12, 32 physical cores, 64 hardware threads, 251 GiB RAM and the native AVX2 CPU backend. Rates are tokens per second (t/s) unless stated otherwise. Each comparison has its own baseline. The [early comparison with `06e5baa`](RESEARCH_HISTORY.md#checkpoint-5-real-35b-moe-validation-qwen4-35b-a3b-uncensored-q4_k_m-2026-12-14t223336z) tested only the first vocabulary and matrix-vector changes. Qwen4 decode at 32 threads was effectively unchanged (16.87 vs 16.80 t/s). There is no matched base-to-tip run. Adding the percentages would double-count changes.
+
+## Expert placement, memory and synchronization
+
+The Qwen4 35B-A3B Q4_K_M runs in this table used 32 workers except for the timer test. Single-node, two-node and virtual machine tests used different setups.
+
+| Change and control | Before | After | Interpretation |
+| --- | ---: | ---: | --- |
+| [One node](RESEARCH_HISTORY.md#automatic-moe-worker-placement-on-linux-x86-64-2026-12-19), scheduler vs automatic physical cores | 17.063 | 17.748 | +4.0%. The previous explicit mask reached 17.766. |
+| [Two physical nodes](RESEARCH_HISTORY.md#physical-numa-expert-placement), interleaved allocations and matched worker order | 14.840 | 17.388 | +17.2% for split placement and scheduling together. The fastest unsplit order reached 15.424. |
+| [Fixed vs adaptive binding](RESEARCH_HISTORY.md#adaptive-binding-with-physical-split-experts-2026-12-20), competing job on CPU 0 | 9.078 | 16.589 | On CPU 16 the rates were 9.171 and 16.851. On a quiet host they were 17.387 and 17.395. |
+| [Worker timer](RESEARCH_HISTORY.md#scheduler-ticks-on-physical-cores), armed vs disabled, 28 cores | 15.076 | 15.163 | +0.58% in a same-boot control. |
+| [Page size](RESEARCH_HISTORY.md#1-gib-pages-on-physical-memory), transparent huge pages vs 1 GiB HugeTLB | 16.051 | 13.974 | 1 GiB pages lost 12.9%. Keep the default `auto` policy here. |
+| [Maximum polling and batched page hints](RESEARCH_HISTORY.md#2026-12-20---page-hints-and-combined-results), `--poll 100` in both builds | 17.387 | 17.474 | Decode +0.50%, prompt 116.957 to 116.025 (-0.80%). Both sample ranges overlapped. |
+
+- **Placement.** The Linux x86-64 backend replaced the hard-coded launcher mask with topology-aware binding for eligible mixture-of-experts (MoE) graphs. It respects allowed CPUs, spreads workers across L3 groups and restores the caller's mask. When preemption costs over 2 ms and over a quarter of elapsed time, it relaxes pinning for five seconds. Split workers stay within their memory node. On one node with a competitor on CPU 0, fixed and adaptive binding reached [9.448 and 16.959 t/s](RESEARCH_HISTORY.md#qwen4-with-32-workers-and-one-competing-task-2026-12-19).
+- **Memory cost.** The opt-in split partitions repacked Q4_K and Q6_K expert rows across two nodes. Each node held 9,300 MiB in 120 bound regions with zero off-node pages in the snapshots. The repacked buffer grew from 14,961 to 19,161 MiB. Software selects a [NUMA node](https://docs.kernel.org/admin-guide/mm/numa_memory_policy.html). Firmware controls [channel interleaving](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/specifications/56338-socket-sp3-platform-numa-topology-family-17h-models-30h-3fh.pdf#page=9) within each node. A [single-node first-touch test](RESEARCH_HISTORY.md#first-touch-experiment) found no consistent benefit from choosing the writer by L3 group.
+- **Pages and kernels.** `GGML_CPU_REPACK_PAGES` accepts `auto`, `4K`, `2M` and `1G` for large repacked buffers. [Single-node tests](RESEARCH_HISTORY.md#page-sizes-for-repacked-cpu-weights-2026-12-19) gave 17.674, 17.758 and 17.773 t/s for 4K, 2M and auto. Split placement or an unavailable 1 GiB pool triggers a transparent huge page request. In [KVM](RESEARCH_HISTORY.md#arch-stock-and-lts-generation-difference-2026-12-19), matching preemption modes left a stock Arch kernel deficit. [Suppressing worker ticks](https://docs.kernel.org/timers/no_hz.html) closed the gap on Qwen2.5. Stock went from 31.899 to 32.310 t/s and LTS from 32.065 to 32.250. This comparison did not isolate kernel version or timer frequency by rebuilding one kernel.
+- **Syscalls.** On eligible Linux OpenMP graphs, `--poll 100` reuses ggml's atomic barrier. Callbacks, cancellation and explicit wait policies retain [OpenMP synchronization](https://www.openmp.org/spec-html/5.1/openmpsu100.html). Supported Linux builds batch up to 64 merged ranges with [process_madvise](https://man7.org/linux/man-pages/man2/process_madvise.2.html) on the current process and retry incomplete ranges individually. Per generated token, futex calls fell from 2,924 to 3, prefetch calls from 16 to 1 and total calls from 3,037 to 101. Both 23-step runs had 264 minor faults and zero major faults. Maximum polling keeps workers busy and remains opt-in.
+
+To reproduce [split expert placement](RESEARCH_HISTORY.md#choosing-a-qwen4-command-on-the-two-node-host) on the tested two-node host, run the launcher with interleaved allocations.
+
+```bash
+GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=0,1 ./run-fastest.sh qwen4 --load-mode none
+```
+
+## CPU kernels and correctness fixes
+
+| Work | What changed | Measured effect |
+| --- | --- | --- |
+| [Fusion and barriers](RESEARCH_HISTORY.md#cp19-cp23-verified-cpu-fixes-and-speed-measurements-2026-12-18) | Fused activation with multiplication or scale and combined eligible F32 ADD chains. Aligned row ownership across normalization and fused operations. Skipped barriers only when the next real consumer can safely reuse those rows. | Qwen4 prompt 512 rose from 110.77 to 116.96 (+5.6%) and decode 128 from 16.72 to 16.94 (+1.3%) against `8a8d972` with fusion and skipping disabled. |
+| [Repacked weights](RESEARCH_HISTORY.md#gemma-4-12b-qat-q4_0) | Simplified Q4_K and Q4_0-family matrix-vector loops, grouped four Q4_0 blocks into aligned 576-byte tiles and shared input conversion across independent projections. | Early branch removal alone was flat. The later CPU changes took Gemma at 32 threads from 52.152 to 58.038 prompt and 8.986 to 9.123 decode without speculation. |
+| [Expert routing](RESEARCH_HISTORY.md#sparse-experts-and-thread-counts) | Shared one compact row map, listed active slots, rotated partial 16-float groups and preserved repeated and skipped IDs. Used the AVX2 Q2_K dot directly over rows. | The map used 36 KiB for 256 experts, eight routes and 512 tokens. DeepSeek's synthetic Q2_K reverse projection fell from 211 to 205 us. Whole-model rates varied with placement. |
+| [Q6_K worker teams](RESEARCH_HISTORY.md#qwen4-bandwidth-correction) | Assigned consecutive rows of an active expert to a worker team when slots divide the worker count. | Qwen4 Q6_K down projections rose from 33.1 to 51.6 logical GB/s. Whole-model decode rose from 17.811 to 18.042 (+1.30%). |
+| [Short activation rows](RESEARCH_HISTORY.md#dividing-moe-activation-conversion-across-workers-2026-12-19) | Divided short MoE input conversions by whole rows to avoid idle workers and adjacent partial writes. | Qwen4 prompt 512 rose from 121.811 to 123.595 (+1.46%). Decode changed by -0.15% at 64 tokens and +0.26% at 128. |
+
+The [corrected Qwen4 trace](RESEARCH_HISTORY.md#qwen4-bandwidth-correction) counted 2,729,697,280 active matrix bytes per token, including both halves of fused pairs. At 18.04 t/s that is 49.2 logical GB/s. The earlier 28.5 GB/s estimate omitted weights. Measuring physical DRAM traffic would require separate counters.
+
+The [single-vector comparison](RESEARCH_HISTORY.md#preset-comparison) isolates `344c6a7` through `bda710b`. It covers AVX2 Q6_K, Q8_0 and Q4_K row kernels, full BF16/F32 blocks, shared dense and expert conversions, Q4 tile scheduling and fewer idle waits. All rows used a 64-token prompt without speculation. Qwen2.5 generated 64 tokens four times, Gemma 40 tokens three times and Qwen4 48 tokens three times.
+
+| Model | Threads | Prompt before / after | Decode before / after | Decode change |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen2.5 1.5B | 16 | 302.626 / 306.125 | 59.185 / 60.819 | +2.76% |
+| Gemma 4 12B | 16 | 40.634 / 40.930 | 9.398 / 9.402 | +0.05% |
+| Qwen4 35B-A3B | 32 | 96.301 / 97.589 | 16.881 / 17.226 | +2.04% |
+
+**Corrections that affect interpretation.** An early barrier removal caused stale reads, so the branch restored synchronization after shared activation conversion (`85778e2`, `5d770ad`). It fixed an omitted ADD operand, observable intermediate outputs, offset views, strides, storage reuse and abort synchronization. It retained scalar sigmoid evaluation for matching logits. Fixed-size byte copies and unsigned operations addressed misaligned packed loads and signed shifts. The multi-row Q4_K wrapper now respects output stride. An unrolled Q4_K matrix-matrix loop was reverted after prompt throughput fell from 431.81 to 382.02 t/s. `GGML_BENCH_SPIN`, `GGML_CENSUS_PAIRS` and the fusion and barrier toggles support controlled comparisons.
+
+## Tokenization, sampling and speculation
+
+| Change | Result and scope |
+| --- | --- |
+| String views for BPE symbol and byte lookups, cheaper pair hashing (`7d4f8b1`) | A 200 KB corpus took 35.9-36.1 ms per pass on master and 35.3-35.5 ms after. |
+| [AVX argmax and in-place min-p](RESEARCH_HISTORY.md#token-selection-and-verification) | Skipping blocks strictly below the current best cut a 248,320-logit argmax from 178.1 to 15.7 us. Min-p compaction with `min_keep` checks cut a 131,072-candidate test from 2,054 to 481 us. Typical top-k inputs are smaller. |
+| Indexed draft probabilities after rejection (`4877b2d`) | Verification after forced rejection of a uniform distribution over 4,096 tokens fell from 383 to 26 ms. A singleton took 26.4 vs 26.5 ms. |
+| [N-gram maps](RESEARCH_HISTORY.md#replay-time-in-microseconds) | Replaced scans of 88-byte records with four 8-byte key slots per aligned bucket. At 32,768 tokens, code-copy replay fell from 17.23 to 1.63 ms and continuation from 16.24 to 2.67 ms. A 2,048-token random copy rose from 84.8 to 91.4 us. Replay excludes inference. |
+
+The [drafting rules](docs/speculative.md) now index complete continuations once, verify full keys, reuse prompt storage and adapt lengths to acceptance. Rejected keys retry with one token. A full bucket can decline a new key. `ngram-simple` honors minimum hits without copying the key. CLI hit counts must be between 1 and 65,535.
+
+With `ngram-map-k` off vs on in the **same build** (four-token key, eight-token draft, one hit), [copy prompts](RESEARCH_HISTORY.md#cpu-generation-in-tokens-per-second) rose from 50.9 to 150.4 t/s on Qwen2.5 and 16.6 to 39.9 on Qwen4. Fresh generation was flat on Qwen2.5. The fresh Qwen2.5 answer changed under batched verification.
+
+### Local models and server behavior
+
+[run-fastest.sh](run-fastest.sh) resolves offline model paths, checks shards, supports CLI and server modes, preserves explicit overrides and shows the command with `--dry-run`. Thread pairs below mean decode / prompt. DeepSeek was tested and then removed from the launcher (`861b42e`).
+
+| Presets | Threads | Behavior and measurements |
+| --- | ---: | --- |
+| `qwen4` | 32 / 32 | N-gram lookup and optional split experts. |
+| `qwen2.5` | 16 / 28 | Prompt lookup with eight draft tokens. |
+| `gemma` | 16 / 32 | Uses the cached Q4_0 multi-token prediction assistant with eight draft threads and up to three proposals. It tries a six-token key and 15-token lookup first. Without the assistant it uses lookup alone. [Nine requests](RESEARCH_HISTORY.md#end-to-end-comparison) took 72.34 vs 50.82 s. Eight answers matched. One near tie changed the greedy answer. |
+| `glm` | 32 / 32 | [Direct I/O](RESEARCH_HISTORY.md#glm-53-flash-q4_k-startup-on-local-nvme-2026-12-19) with two shards and no lookup. Startup fell from 383.23 to 105.29 s and peak RSS from 237.95 to 170.42 GiB. Cache pressure differed. Decode was 3.88 vs 3.96 t/s. |
+
+The [server fix](tools/server/server-common.cpp) honors disabled reasoning even if a template opens a thinking block. Explicit budgets take precedence. GLM passed the `none` and `off` checks without emitting reasoning text.
+
+## Hyperwords and graph experiments
+
+The [`hyperword` drafter](docs/speculative.md#experimental-graph-words-hyperword) learns ordered pairs from the last 512 committed tokens in a slot, then expands a previous continuation into ordinary token IDs for target verification. Building the separate [native research harness](pocs/hyperwords/README.md) requires `LLAMA_BUILD_HYPERWORDS=ON`. Its dynamic vocabulary, Python client, saved adapter and benchmarks are experimental.
+
+| Experiment | Recorded result | Limit |
+| --- | --- | --- |
+| [Draft verification](pocs/hyperwords/README.md#comparisons), eight i7-13700H requests | Serial 6.827 s, n-gram 6.226 s, hyperword 5.704 s with four threads | Both drafters matched 6/8 serial outputs. One thread with single-position batches matched 8/8 but took longer than serial. |
+| [Composition and memory](pocs/hyperwords/README.md#learned-composition) | Checking all remaining transition rows raised the small-training-set result from 9/320 to 320/320. The grid control used 28 vs 257 positions for 128 moves. | Exhaustive checks cost work. Shorter prompts alone did not shrink a fixed KV allocation. |
+| [Scoped retrieval](pocs/hyperwords/README.md#graph-memory) | SQLite snapshots support ordered groups, intersection, host-authorized copies and recovery. Direct intersection answered 12/12 color queries. Model-directed lookup answered 3/12. | The host supplied the protocol and access scope. |
+| [Ordered embeddings](pocs/hyperwords/ADAPTER.md#native-evaluation) | On SmolLM2, learned input pairs reduced positions from 28,758 to 26,060. | Only 54/216 replies matched serial. SQuAD F1 fell from 0.249 to 0.219. |
+| [Python source selection](pocs/hyperwords/GRAPH-CHECKS.md#release-evidence) | The [local server client](pocs/hyperwords/DEPLOY.md) selects dependencies, keeps source revisions and retries rejected answers with full context. Full vs checked requests scored 57 vs 101 of 160 and took 50.38 vs 35.85 s. | Selection often removed competing literals. The validator accepted 58 wrong answers. Outlines shortened only 5 of 139 eligible real files. Full context remains the default. |
+
+## Verification and papers
+
+
+
+### Research behind the changes
+
+The methods below are linked from the branch's research notes. The last three rows identify the evaluation datasets. All throughput, latency and quality figures above come from local experiments.
+
+| Paper | How it relates to the branch |
+| --- | --- |
+| Nguyen et al. (2024), [Turning Up the Heat](https://arxiv.org/abs/2407.01082) | [Min-p sampling](RESEARCH_HISTORY.md#token-selection-and-verification) sets the threshold relative to the most probable token. The branch optimizes candidate storage. |
+| Leviathan, Kalman and Matias (2022), [Fast Inference from Transformers via Speculative Decoding](https://arxiv.org/abs/2211.17192) | Draft acceptance and residual sampling after rejection. The branch indexes draft probabilities to speed up that step. |
+| Feher et al. (2025), [Retrofitting Large Language Models with Dynamic Tokenization](https://aclanthology.org/2025.acl-long.1444/) | Motivated the [local vocabulary experiments](pocs/hyperwords/PROSE.md#model-decisions) with a frozen model. |
+| Geng et al. (2025), [zip2zip](https://arxiv.org/abs/2506.01084) | Motivated adapting the dictionary to repeated spans at inference time. |
+| Lan et al. (2026), [Distilling Sequential Computation in Transformer Language Models](https://arxiv.org/abs/2609.27233) | Motivated comparing the [ordered embeddings](pocs/hyperwords/ADAPTER.md#what-the-checkpoint-learned) with the original predictive distribution. |
+| Rajpurkar et al. (2016), [SQuAD](https://aclanthology.org/D16-1264/) | [Question answering](pocs/hyperwords/PROSE.md#evaluation-design) with exact match and word overlap F1. |
+| Paperno et al. (2016), [LAMBADA](https://aclanthology.org/P16-1144/) | Final-word prediction in narrative passages. |
+| Merity et al. (2016), [Pointer Sentinel Mixture Models](https://arxiv.org/abs/1609.07843) | Introduced WikiText. The conversion tests used WikiText-2 validation and test excerpts. |
+
+<details>
+<summary>Index of all 141 commits</summary>
+
+Each range excludes its left endpoint. Run `git log --reverse --oneline RANGE` with any range below.
+
+| Range | Commits | Scope |
+| --- | ---: | --- |
+| `06e5baa..85a275c` | 9 | Hyperword drafting, composition, graph memory, native experiments and certificates |
+| `85a275c..59d9a62` | 7 | Prose evaluation, collision and reversal proofs, ordered adapter |
+| `59d9a62..1508cd4` | 12 | Python graph slicing, source recovery, client, real-file audit and deployment |
+| `1508cd4..3348869` | 7 | First matrix-vector and vocabulary changes, attribution and benchmark log |
+| `3348869..dd29dfe` | 25 | Fusion, barrier selection, instrumentation, race fixes and shared routing |
+| `dd29dfe..f742748` | 13 | Sampling, presets and n-gram changes |
+| `f742748..99c2db1` | 14 | Mixed GGUF loader and historical conversion trials |
+| `99c2db1..861b42e` | 15 | Gemma and GLM tuning, routed kernels, alignment, server fix and DeepSeek trials |
+| `861b42e..5ded7d6` | 9 | Single-vector kernels, projection pairs, tiling and arithmetic checks |
+| `5ded7d6..43366fd` | 10 | Memory locality, CPU placement, NUMA, page policies and kernel experiments |
+| `43366fd..7b5ab7d` | 12 | Expert teams, adaptive binding, activation rows, Q4_0 kernels and checked models |
+| `7b5ab7d..f0901e1` | 8 | Administrator notes, physical host results, split backoff, solver proofs and syscall changes |
+
+</details>
