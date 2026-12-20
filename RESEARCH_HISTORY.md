@@ -1350,7 +1350,7 @@ To repeat on a system with Python wheels for both solvers, use a tmpfs directory
     python3 -m venv "$work/venv"
     bin="$work/venv/bin"
     "$bin/python" -m pip install --no-cache-dir --only-binary=:all: z3-solver==4.16.0.0 bitwuzla==0.11.1
-    for spec in DecodeKernels:7 CpuSyscalls:4 CpuKernels:29 PageFaults:6; do
+    for spec in DecodeKernels:7 CpuSyscalls:4 CpuKernels:29 PageFaults:6 InferenceData:15; do
         proof=tests/${spec%:*}.smt2
         pairs=${spec#*:}
         timeout 135 "$bin/z3" "$proof" >"$work/z3"
@@ -1359,13 +1359,14 @@ To repeat on a system with Python wheels for both solvers, use a tmpfs directory
         diff -u "$work/expected" "$work/z3"
         diff -u "$work/expected" "$work/bitwuzla"
     done
-    cp tests/{CpuKernels,DecodeKernels,PageFaults}.v "$work/"
+    cp tests/{CpuKernels,DecodeKernels,PageFaults,InferenceData}.v "$work/"
     (
         cd "$work"
         rocq compile -q CpuKernels.v
         rocq compile -q DecodeKernels.v
         rocq compile -q PageFaults.v
-        rocq check -silent -o CpuKernels DecodeKernels PageFaults
+        rocq compile -q InferenceData.v
+        rocq check -silent -o CpuKernels DecodeKernels PageFaults InferenceData
     )
 )
 ```
