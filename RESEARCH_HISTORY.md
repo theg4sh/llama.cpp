@@ -1460,7 +1460,7 @@ I also ran all 48 NUMA cases in test-tiled-mulmat, its page fallback tests, 50 C
 
 ## AVX2 kernel proofs and compact Q4_K logic, 2026-12-20
 
-[CpuKernels.smt2](tests/CpuKernels.smt2) adds 13 witness and counterexample pairs. Z3 4.16.0 and Bitwuzla 0.11.1 returned all 13 expected pairs. For each row I changed one expression in a separate tmpfs copy. Both solvers then returned `sat` for exactly that counterexample query. The [Rocq proofs](tests/DecodeKernels.v) use integer arithmetic for the corresponding bounds, column mapping, interleave and signed-byte exception. Rocq 9.3.0 checked `CpuKernels` and `DecodeKernels` with no axioms. The [solver commands](#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) run all four SMT files.
+At `9546361`, [CpuKernels.smt2](tests/CpuKernels.smt2) contained 13 witness and counterexample pairs. The [compact shift study](#compact-avx2-shifts-and-shuffle-limits-2026-12-20) adds six more. Z3 4.16.0 and Bitwuzla 0.11.1 returned all 13 expected pairs. For each row I changed one expression in a separate tmpfs copy. Both solvers then returned `sat` for exactly that counterexample query. The [Rocq proofs](tests/DecodeKernels.v) use integer arithmetic for the corresponding bounds, column mapping, interleave and signed-byte exception. Rocq 9.3.0 checked `CpuKernels` and `DecodeKernels` with no axioms. The [solver commands](#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) run all four SMT files.
 
 | Path | Claim | Change detected |
 | --- | --- | --- |
@@ -1589,3 +1589,79 @@ Related upstream work covers [startup under memory pressure](https://github.com/
 | Testing each length against remaining capacity agrees with a wider exact sum. | Reject a batch exactly at the limit |
 
 The model assumes successful population installs the translation and the mapping remains stable through use. It counts first accesses that still need a translation. Linux can charge faults while installing it, reclaim pages or decline huge pages. The proofs establish address coverage and conditional accounting. Measurements establish the observed fault counts and timings.
+
+## Compact AVX2 shifts and shuffle limits, 2026-12-20
+
+**Q2_K needs three field shifts per 256 weights in the schedule studied here.** The current AVX2 loop uses six. Both three-shift variants preserved all measured results. With eight routed DeepSeek experts, shifting by two first gave the more consistent results at 16 workers. These are measurements of projections with synthetic activations. I left the production kernels unchanged.
+
+### Scope of the proofs
+
+Checks 14-19 in [CpuKernels.smt2](tests/CpuKernels.smt2) extend the [earlier AVX2 checks](#avx2-kernel-proofs-and-compact-q4_k-logic-2026-12-20). [PackedShifts](tests/DecodeKernels.v) gives independent integer proofs. I ran both SMT solvers and Rocq before compiling the two candidate kernels. The [verification commands](#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) expect 19 witness and counterexample pairs for this file. Both solvers detected the six errors below in separate copies. I also repeated the 30 original mutations. Removing a bit in the shared two-bit extraction mask now produces counterexamples for both check 3 and check 15. All other mutations changed only their intended query.
+
+| Check | Result | Deliberate error |
+| --- | --- | --- |
+| 14 | The only shift schedules in the stated family are (4,2) and (2,4). | Omit the field at bit 6 |
+| 15 | The high fields can retain a factor of 16 across two adjacent bytes. The scale index from the repeated selector equals the input index divided by 16. | Clear a bit in the second mask |
+| 16 | Both factors preserve the signed pair sum without saturation. A factor of 64 can saturate. | Drop bit 4 before multiplying |
+| 17 | Applying the four-bit scale to a pair of pair sums commutes with either shift. | Scale only the first pair by the delayed factor |
+| 18 | Four terms fit each accumulator. Arithmetic right shift and recombination agree with the wide reference. | Use a logical right shift |
+| 19 | The [earlier Q4_K sequence](#q4_k-packed-shuffle-experiment) needs two rearranged vectors per stripe. | Supply the first stream already rearranged |
+
+The fields and lane selectors are mathematical models of the intrinsics. The runtime tests below exercise the compiled implementation separately.
+
+For **Q4_K**, tag the eight independent dwords in one 128-bit half of two loads with 0 through 7. A single broadcast of the first four activation bytes needs an all-even stream. The next broadcast needs its all-odd partner in the same column order. Each original load contains both parities. Even with any one additional vector and any common lane permutation, both streams cannot be supplied. The two [AVX shuffles](https://clang.llvm.org/doxygen/avxintrin_8h.html) with controls `0x88` and `0xdd` attain this bound. Changing the repacked layout, broadcast scheme or instruction model falls outside this claim.
+
+### Q2_K field extraction
+
+In [dot_q2_K_q8_K_avx2](ggml/src/ggml-cpu/arch/x86/quants.c) each half of a block loads 32 packed bytes. The four codes start at bits 0, 2, 4 and 6. Let `e` be a shared right shift of the packed input and `l` a shift after adding the scaled products. A field uses either the raw input or its shifted copy and goes into either the direct or delayed sum. Its offset must be in `{0, e, l, e+l}`. Covering all four offsets forces `e` and `l` to be 2 and 4 in either order. Both halves must use the same `e` when they share `l`. This costs one early shift per half and one late shift per block. The bound assumes these two input forms and two accumulators.
+
+| Early / late | Direct fields | Delayed fields | Direct / delayed byte masks | Largest delayed pair magnitude |
+| --- | --- | --- | --- | ---: |
+| 4 / 2 | 0, 2 | 1, 3 | `0x03` / `0x0c` | 3072 |
+| 2 / 4 | 0, 1 | 2, 3 | `0x03` / `0x30` | 12288 |
+
+The [AVX2 VPMADDUBSW instruction](https://clang.llvm.org/doxygen/avx2intrin_8h.html) saturates the sum of two unsigned-byte times signed-byte products to signed 16 bits. Leaving field 3 at bit 6 gives `2 * 192 * (-128) = -49152`, which saturates at -32768. Shifting that result down by six gives -512 instead of -768. With either candidate, a normalized pair has magnitude at most 768. Two such pairs times a scale of at most 15 give 23040. Four terms times the larger factor of 16 fit in a signed 32-bit lane with magnitude at most 1474560. The delayed sum is an exact multiple of the factor even when negative. The combined normalized bound is 184320.
+
+For the 2 / 4 experiment, initialize `direct` and `delayed` to zero once per block. The following lines replace the four field extractions inside the half-block loop.
+
+```c
+const __m256i hi   = _mm256_srli_epi16(q2bits, 2);
+const __m256i mask = _mm256_set1_epi8(0x30);
+const __m256i q2_0 = _mm256_and_si256(q2bits, m3);
+const __m256i q2_1 = _mm256_and_si256(hi,     m3);
+const __m256i q2_2 = _mm256_and_si256(q2bits, mask);
+const __m256i q2_3 = _mm256_and_si256(hi,     mask);
+```
+
+Keep the eight multiply-add expressions that produce `p0` through `p3`. Replace the addition tree inside the loop with these two updates.
+
+```c
+direct  = _mm256_add_epi32(direct,  _mm256_add_epi32(p0, p1));
+delayed = _mm256_add_epi32(delayed, _mm256_add_epi32(p2, p3));
+```
+
+After both halves, use `sumi = _mm256_add_epi32(direct, _mm256_srai_epi32(delayed, 4))`. For 4 / 2, shift by four first, use `0x0c`, swap the input and mask choices for fields 1 and 2, group the scaled products as in the table and shift by two last. Keep the minimum correction and all floating-point operations in their existing order.
+
+### Compiled checks and DeepSeek measurements
+
+I rebuilt the x86 quantization source and relinked the CPU library in tmpfs for each variant and the unchanged control. The build used GCC 16.2.1, `-O3 -march=native` and AVX2 on the EPYC 7D12. In `ggml_gemv_q2_K_q8_K_avx2`, `objdump` showed seven `vpsrlw` in the control and three `vpsrlw` plus one `vpsrad` in both variants. These counts include the unchanged minimum extraction. Function size was 700 bytes for the control, 697 for 4 / 2 and 698 for 2 / 4.
+
+- The [Q2_K regression test](tests/test-quantize-fns.cpp) compares 128 adjacent pairs in both signs to decoded weights. It caught the saturating version and an incorrect final scale selector at pair 48. Both returned wrong results for input -127. The control and both candidates passed the full `test-quantize-fns` suite including this test, `test-tiled-mulmat` and all 50 CPU `MUL_MAT_ID` cases with `n_mats=13`. The regression also passed with AVX, AVX2 and OpenMP disabled.
+- A separate unit-scale test compared the generic function, an independent scalar sum and both the single-dot and multi-row symbols. All 6656 blocks matched. These covered 2048 isolated positions, codes and activation signs, 512 full-code cases covering all scale and minimum bytes at both signed endpoints, and 4096 random blocks.
+- I read layer 0 gate, up and down Q2_K tensors from shard 2 of DeepSeek V4.1 Flash 1214 Q2_K_S at revision `82dd7161eb985b16fb3035f434a359398c3888fa`. For experts 0, 1, 2, 63, 127, 191, 255 and 383, five activation vectors included all -128, all 127 and three randomized inputs. Each candidate matched all 389,120 F32 outputs bit for bit in both entry points.
+- With one thread, the median paired time reduction on one expert was 5.28-6.04% for 4 / 2 and 4.39-5.17% for 2 / 4 across projections. These figures are medians of four run medians, three on CPU 4 and one on CPU 20. Each run rotated and reversed the variants for 24 measured rounds after three warmups. Absolute timings varied, particularly for the first projection.
+
+For the routed test I used `ggml_mul_mat_id` with the first 32 experts from those tensors, one token and eight selected experts. Each group of eight ran in turn. Gate and up used 5120 inputs, 2304 outputs and one shared activation row. Down used 2304 inputs, 5120 outputs and eight activation rows. I interleaved allocations on NUMA nodes 0 and 1 and used `OMP_PROC_BIND=close` with `OMP_PLACES='{0}:32:1'` or `'{0}:16:1'`. The input generator used `std::mt19937` seeded with 914 and values `(int(rng() % 2049) - 1024) / 1024.0f`.
+
+The initial separate-process timings were unstable. In one 16-worker comparison the 4 / 2 gate median was 15.16% slower. For the paired comparison all three backends used the same graph, weights and activation buffers in a single process. I checked every output in each routing group against the baseline. A deliberately broken scale selector failed the first group at both thread counts. I ran two processes per thread count and reversed the candidate load order in the second. Each process rotated and reversed execution order over 24 rounds after 12 warmups. Each sample averaged 64 graph calls. The table shows median microseconds per call and the median of 48 paired time changes. Negative percentages mean less time.
+
+| Workers | Projection | Control | 4 / 2 | Paired change | 2 / 4 | Paired change |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 16 | Gate | 588.678 | 574.386 | -2.24% | 565.361 | -3.67% |
+| 16 | Up | 528.435 | 527.634 | -0.13% | 523.619 | -0.95% |
+| 16 | Down | 535.474 | 535.278 | -0.08% | 530.407 | -0.83% |
+| 32 | Gate | 325.480 | 309.948 | -4.59% | 309.950 | -4.54% |
+| 32 | Up | 187.573 | 180.590 | -3.71% | 180.161 | -4.03% |
+| 32 | Down | 194.651 | 187.928 | -3.27% | 188.690 | -3.29% |
+
+The 2 / 4 variant won 46, 46 and 47 of 48 comparisons at 16 workers and 48, 37 and 34 at 32 workers for gate, up and down. This makes 2 / 4 a candidate for a whole-model comparison. The proofs cover the stated integer operations and schedule constraints. They do not establish an optimum for arbitrary AVX2 programs, compiler equivalence or a generation speedup.
