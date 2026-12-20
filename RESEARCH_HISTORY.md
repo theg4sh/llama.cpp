@@ -1596,7 +1596,7 @@ The model assumes successful population installs the translation and the mapping
 
 ### Scope of the proofs
 
-Checks 14-19 in [CpuKernels.smt2](tests/CpuKernels.smt2) extend the [earlier AVX2 checks](#avx2-kernel-proofs-and-compact-q4_k-logic-2026-12-20). [PackedShifts](tests/DecodeKernels.v) gives independent integer proofs. I ran both SMT solvers and Rocq before compiling the two candidate kernels. The [verification commands](#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) expect 19 witness and counterexample pairs for this file. Both solvers detected the six errors below in separate copies. I also repeated the 30 original mutations. Removing a bit in the shared two-bit extraction mask now produces counterexamples for both check 3 and check 15. All other mutations changed only their intended query.
+Checks 14-19 in [CpuKernels.smt2](tests/CpuKernels.smt2) extend the [earlier AVX2 checks](#avx2-kernel-proofs-and-compact-q4_k-logic-2026-12-20). [PackedShifts](tests/DecodeKernels.v) gives independent integer proofs. I ran both SMT solvers and Rocq before compiling the two candidate kernels. This checkpoint tested 19 witness and counterexample pairs. The [verification commands](#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) include later additions. Both solvers detected the six errors below in separate copies. I also repeated the 30 original mutations. Removing a bit in the shared two-bit extraction mask now produces counterexamples for both check 3 and check 15. All other mutations changed only their intended query.
 
 | Check | Result | Deliberate error |
 | --- | --- | --- |
@@ -1665,3 +1665,81 @@ The initial separate-process timings were unstable. In one 16-worker comparison 
 | 32 | Down | 194.651 | 187.928 | -3.27% | 188.690 | -3.29% |
 
 The 2 / 4 variant won 46, 46 and 47 of 48 comparisons at 16 workers and 48, 37 and 34 at 32 workers for gate, up and down. This makes 2 / 4 a candidate for a whole-model comparison. The proofs cover the stated integer operations and schedule constraints. They do not establish an optimum for arbitrary AVX2 programs, compiler equivalence or a generation speedup.
+
+## Production AVX2 kernels, 2026-12-20
+
+The production changes follow the [compact arithmetic study](#compact-avx2-shifts-and-shuffle-limits-2026-12-20) and [input boundary tests](#q8_0-input-boundary). All three paths are automatic on AVX2. They use the existing GGUF and repacked layouts. The benchmarks used an AMD EPYC 7D12, GCC 16.2.1, Release, native AVX2, OpenMP and CPU inference.
+
+### What changed
+
+- In `58a0239`, [Q2_K](ggml/src/ggml-cpu/arch/x86/quants.c) shares one two-bit shift per 128 inputs. The high fields stay scaled by 16 until one arithmetic right shift after summation. Six field shifts per 256 weights become three. Minimum correction and floating-point reduction order stay the same.
+- In `982c636`, [Q4_K](ggml/src/ggml-cpu/arch/x86/repack.cpp) reuses the two shuffles of each stripe for both nibbles. It restores output order before subtracting minima. Direct four-byte broadcasts work well for small inputs. Above 16 MiB of packed weights per GEMV call, the kernel broadcasts 16 bytes at once and selects four dwords with register shuffles. Both paths use the same lane order and scale extraction. The cutoff applies to the rows passed by the scheduler, which can be a fraction of a matrix. It is a heuristic measured on this CPU. Both Qwen runs exercised the smaller path.
+- In `6da8f29`, [Q8_0](ggml/src/ggml-cpu/arch/x86/quants.c) checks the activation minimum while computing the first row. If any byte equals -128, it recomputes that row with the full-range dot and uses that dot for all remaining rows of this call. Splitting each signed weight into its low seven bits minus its sign bit keeps each partial pair in signed 16 bits. The two sums are subtracted after widening. The direct signed VNNI path needs no check. The AVX-only path uses the generic dot when a vector contains -128. The change covers Q8_0 x Q8_0 in these x86 dot and row functions. Other formats and backends are separate. [Upstream PR 29359](https://github.com/ggml-org/llama.cpp/pull/29359) discusses the same byte endpoint in the shared helpers.
+- In `ff77ca8`, the FP16 fallback accepts read-only scales and reuses the existing AVX load helper. The original source failed to compile for AVX2 without F16C. The native EPYC build uses F16C.
+
+### Paired full-model results
+
+The driver selected the original or changed CPU functions in a single process, keeping weights, context configuration and allocation addresses fixed. It started with one warmup per implementation, then ran six measured pairs per configuration, reversing order on alternating rounds. The input was `The capital of France is` with special tokens enabled. Each run cleared the context, decoded the prompt and continued greedily. The timed interval includes logit comparison and greedy selection for the generated steps. The verification compared every F32 logit to the first warmup, including the final prompt position. All comparisons matched byte for byte.
+
+Both nodes were interleaved with `numactl --interleave=0,1`. The context was 512 with batch and microbatch 128. DeepSeek used all six shards of V4.1 Flash 1214 Q2_K_S with mmap and repacking off. Qwen2.5 1.5B and Qwen4 35B-A3B used Q4_K_M, repacking and load mode none. Qwen4 used split experts and NUMA distribute. The table shows median tokens/s per implementation and the median of the six within-pair rate changes. The two medians can give a different ratio.
+
+| Model | CPU library comparison | Threads | Steps | Before | After | Paired change |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| DeepSeek | `2c96bcc` to `58a0239` | 16 | 16 | 5.0246 | 5.0252 | +0.07% |
+| DeepSeek | `2c96bcc` to `58a0239` | 32 | 16 | 4.9237 | 4.9142 | +0.10% |
+| Qwen2.5 | `58a0239` to `982c636` | 16 | 32 | 46.0708 | 46.3608 | +0.60% |
+| Qwen4 | `58a0239` to `982c636` | 32 | 20 | 16.5459 | 16.6738 | +0.77% |
+| DeepSeek | `2c96bcc` to `6da8f29` | 16 | 16 | 5.2837 | 5.2889 | +0.10% |
+| DeepSeek | `2c96bcc` to `6da8f29` | 32 | 16 | 5.0385 | 5.0377 | +0.05% |
+
+The Qwen changes favored the new kernel in all six pairs on each model. DeepSeek was effectively flat. The earlier improvement of 3.29-4.54% applied only to the 32-worker expert projections. Host frequency varied during the experiments. The reported CPU frequency limit changed to 1.1 GHz during a sweep. Compare implementations within the same run.
+
+### Direct checks and tradeoffs
+
+On CPU 4, the Q4_K sweep alternated order over 16 paired rounds after two warmup rounds. Each sample used `max(3, floor(120000 / tiles))` calls with `tiles = n * nc / 2048`. All 336,640 outputs matched the previous AVX2 library in 18 shapes across single and padded three-row calls. A separate exact comparison against the generic implementation covered 932,096 outputs at 256 inputs with 8, 116504 and 116512 outputs. The two larger shapes use 14563 and 14564 tiles on opposite sides of the cutoff.
+
+| Q4_K input x outputs | Activation load | Median paired change in time |
+| --- | --- | ---: |
+| 256 x 8 | 4 bytes | -14.06% |
+| 2048 x 512 | 4 bytes | -19.86% |
+| 4096 x 7280 | 4 bytes | -18.28% |
+| 4096 x 7288 | 16 bytes | -15.20% |
+| 4096 x 16384 | 16 bytes | -11.83% |
+
+The [Q8_0 regression](tests/test-quantize-fns.cpp) failed on the old kernel with -1048576 in place of +1048576 for two full blocks of -128. The original AVX2 implementation failed 128 of 65,536 repeated byte pairs. The new implementation matched all pairs and 4096 mixed cases with a forced -128 activation in the dot and row entry points. It matched 17,680 ordinary outputs and 8840 full-range outputs with padded row strides. In a separate sweep, the portable, AVX and AVX2 implementations each matched 65,536 two-block cases and 8192 mixed cases.
+
+The Q8_0 row check has a cost. On ordinary inputs, median paired row times changed by -0.03% to +0.56% across seven shapes. For standalone dot calls, each invocation must check its own input. The 128-element case took 10.91% longer and the 5120-element cases took 0.87-1.68% longer. The row case shares the check across many dots.
+
+### Verification
+
+[CpuKernels.smt2](tests/CpuKernels.smt2) now has 21 pairs. Check 12 covers both Q4_K broadcast addresses and the ends of the 128-byte weight and 16-byte activation loads. Checks 20 and 21 cover the Q8_0 minimum test, signed reconstruction, saturation bounds and exact integer range of the two partial sums. Z3 and Bitwuzla returned the expected witness and no counterexample for all 38 pairs across the four files. Both found counterexamples when I separately changed the Q4_K activation offset, dropped a bit of the Q8_0 low mask and added one partial product twice. Rocq checked the three existing modules without axioms. The [commands](#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) include the new count.
+
+- Native Release passed all 80 CTest cases with the Python test environment. The two focused tests also passed in portable, AVX-only and AVX2 without F16C builds. The NUMA tiled test and all 50 CPU `MUL_MAT_ID` cases selected by `n_mats=13` passed. AVX-VNNI, AVX-VNNI-INT8 and AVX-512 were compile checks only.
+- Clang AddressSanitizer and UndefinedBehaviorSanitizer passed the tiled test and direct checks of Q2_K, Q4_K and Q8_0, including 24,576 Q2_K results against independent scalar decoding. The full sanitized `test-quantize-fns` stops at a mismatched F32 callback type with halt-on-error enabled. In recovery mode the baseline and the new build reported the same 14 function-type diagnostics, including conversions and dot callbacks. The general callback types remain unchanged.
+
+### Stock llama-bench cross-check
+
+I also ran the unmodified benchmark with the original and updated CPU libraries from `2c96bcc` and `6da8f29`. Each table entry is one process mean over four repetitions in tokens/s. The benchmark uses synthetic token IDs. These checks include variation between independent processes and model loads. The initial Qwen4 run was 8.70% slower, so I repeated both orders, with verbose logging for the repeats.
+
+| Model | Workers | Original | Updated |
+| --- | ---: | ---: | ---: |
+| Qwen2.5 | 16 | 46.449 | 47.196 |
+| Qwen4 initial | 32 | 14.178 | 12.944 |
+| Qwen4 original first | 32 | 14.291 | 14.110 |
+| Qwen4 updated first | 32 | 14.307 | 15.015 |
+| DeepSeek | 16 | 5.109 | 5.279 |
+| DeepSeek | 32 | 4.779 | 4.952 |
+
+During the four Qwen4 repeats, the frequency readings for CPUs 4-31 averaged about 1.1 GHz while CPUs 0-3 averaged about 2.6-2.7 GHz. The two versions' timing ranges overlapped. The median of the three process means decreased by 1.27%. The sample is too small to attribute that difference to the kernel.
+
+I repeated the Qwen4 comparison in one process with a fixed 32-token stream, a 32-token context, seed 1 and ten alternating pairs. Each step compared all logits. All 158,924,800 timed values matched the initial warmup. The updated kernels won nine pairs. The medians were 13.5541 and 13.5843 tokens/s, with a paired change of +0.19%. These results support the direct kernel speedup on this host. They give little evidence for a repeatable whole-model speedup.
+
+To repeat, use the same Release binary and set `cpu_dir` to a directory containing each build's `libggml-cpu.so.1` and its target. Set the three model variables to the local GGUF paths, using the first shard for DeepSeek. The CPU library selection determines which kernels run. The build identifier in JSON describes the shared benchmark executable.
+
+```bash
+export LD_LIBRARY_PATH="$cpu_dir:$PWD/build/bin"
+bench=(numactl --interleave=0,1 build/bin/llama-bench --offline -ngl 0 -o jsonl -p 0 -r 4)
+"${bench[@]}" -m "$qwen25" --load-mode none -n 64 -t 16
+GGML_CPU_NUMA_EXPERTS=1 "${bench[@]}" -m "$qwen4" --load-mode none --numa distribute -n 32 -t 32
+"${bench[@]}" -m "$deepseek" --load-mode mmap --repack 0 -n 16 -t 16,32
+```
