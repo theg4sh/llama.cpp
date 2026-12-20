@@ -10,7 +10,7 @@ Most measurements used one AMD EPYC 7D12, 32 physical cores, 64 hardware threads
 
 The [final review](RESEARCH_HISTORY.md#final-review-and-repository-status-2026-12-20) covers the follow-up from `2233690`, including two callback fixes. All 81 Release tests and 1,838 CPU routed matrix cases passed. The four listed weight files matched the starting build on 17,953,920 FP32 logits. The rebuilt Qwen4 split preset reached 124.46 prompt and 17.60 generation t/s in a final empty-context check.
 
-Use [the placement controls](RESEARCH_HISTORY.md#nps2-control-for-the-next-boot) to compare like workloads. The [NPS4 continuation](NPS4_CONTINUATION.md) is ready for the administrator's next boot. The [branch and library audit](RESEARCH_HISTORY.md#local-branches-and-builds) explains why both reference branches and the active 1.2.0 libraries remain in place. [Related upstream work](RESEARCH_HISTORY.md#related-upstream-work) is tracked separately.
+Use [the placement controls](RESEARCH_HISTORY.md#nps2-control-for-the-next-boot) to compare like workloads. The [NPS4 boot results](RESEARCH_HISTORY.md#physical-nps4-boot-with-two-populated-nodes-2026-12-20) include the actual memory map and measured rates. The [branch and library audit](RESEARCH_HISTORY.md#local-branches-and-builds) explains why both reference branches and the active 1.2.0 libraries remain in place. [Related upstream work](RESEARCH_HISTORY.md#related-upstream-work) is tracked separately.
 
 ## CPU data flow after the rebase
 
@@ -35,19 +35,41 @@ The Qwen4 35B-A3B Q4_K_M runs in this table used 32 workers except for the timer
 | [Page size](RESEARCH_HISTORY.md#1-gib-pages-on-physical-memory), transparent huge pages vs 1 GiB HugeTLB | 16.051 | 13.974 | 1 GiB pages lost 12.9%. Keep the default `auto` policy here. |
 | [Maximum polling and batched page hints](RESEARCH_HISTORY.md#2026-12-20---page-hints-and-combined-results), `--poll 100` in both builds | 17.387 | 17.474 | Decode +0.50%, prompt 116.957 to 116.025 (-0.80%). Both sample ranges overlapped. |
 
-- **Placement.** The Linux x86-64 backend replaced the hard-coded launcher mask with topology-aware binding for eligible mixture-of-experts (MoE) graphs. It respects allowed CPUs, spreads workers across L3 groups and restores the caller's mask. When preemption costs over 2 ms and over a quarter of elapsed time, it relaxes pinning for five seconds. Split workers stay within their memory node. On one node with a competitor on CPU 0, fixed and adaptive binding reached [9.448 and 16.959 t/s](RESEARCH_HISTORY.md#qwen4-with-32-workers-and-one-competing-task-2026-12-19).
+- **Placement.** The Linux x86-64 backend replaced the hard-coded launcher mask with topology-aware binding for eligible mixture-of-experts (MoE) graphs. It respects allowed CPUs, spreads workers across L3 groups and restores the caller's mask. When preemption costs over 2 ms and over a quarter of elapsed time, it relaxes pinning for five seconds. Split workers stay within their assigned CPU group. On one node with a competitor on CPU 0, fixed and adaptive binding reached [9.448 and 16.959 t/s](RESEARCH_HISTORY.md#qwen4-with-32-workers-and-one-competing-task-2026-12-19).
 - **Memory cost.** The opt-in split partitions repacked Q4_K and Q6_K expert rows across two or four nodes. On NPS2 each node held 9,300 MiB in 120 bound regions with zero off-node pages in the snapshots. The repacked buffer grew from 14,961 to 19,161 MiB. Software selects a [NUMA node](https://docs.kernel.org/admin-guide/mm/numa_memory_policy.html). Firmware controls [channel interleaving](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/specifications/56338-socket-sp3-platform-numa-topology-family-17h-models-30h-3fh.pdf#page=9) within each node. A [single-node first-touch test](RESEARCH_HISTORY.md#first-touch-experiment) found no consistent benefit from choosing the writer by L3 group.
 - **Pages and kernels.** `GGML_CPU_REPACK_PAGES` accepts `auto`, `4K`, `2M` and `1G` for large repacked buffers. [Single-node tests](RESEARCH_HISTORY.md#page-sizes-for-repacked-cpu-weights-2026-12-19) gave 17.674, 17.758 and 17.773 t/s for 4K, 2M and auto. Split placement or an unavailable 1 GiB pool triggers a transparent huge page request. In [KVM](RESEARCH_HISTORY.md#arch-stock-and-lts-generation-difference-2026-12-19), matching preemption modes left a stock Arch kernel deficit. [Suppressing worker ticks](https://docs.kernel.org/timers/no_hz.html) closed the gap on Qwen2.5. Stock went from 31.899 to 32.310 t/s and LTS from 32.065 to 32.250. This comparison did not isolate kernel version or timer frequency by rebuilding one kernel.
 - **Syscalls.** On eligible Linux OpenMP graphs, `--poll 100` reuses ggml's atomic barrier. Callbacks, cancellation and explicit wait policies retain [OpenMP synchronization](https://www.openmp.org/spec-html/5.1/openmpsu100.html). Supported Linux builds batch up to 64 merged ranges with [process_madvise](https://man7.org/linux/man-pages/man2/process_madvise.2.html) on the current process and retry incomplete ranges individually. Per generated token, futex calls fell from 2,924 to 3, prefetch calls from 16 to 1 and total calls from 3,037 to 101. Both 23-step runs had 264 minor faults and zero major faults. Maximum polling keeps workers busy and remains opt-in.
 
 The [NPS2 control](RESEARCH_HISTORY.md#nps2-control-for-the-next-boot) gave **98.42 versus 127.33 prompt t/s** and **15.69 versus 17.65 generation t/s** on Qwen4 with ordinary distribution versus split expert placement. With splitting active, prompt processing at 4,096 and 12,288 existing tokens measured 109.89 and 102.18 t/s. Compare the same cache depth before attributing changes to the kernel.
 
-[Four-node support](RESEARCH_HISTORY.md#two-and-four-node-expert-placement-2026-12-20) passed 80 page and routing checks in KVM. Ordinary and split Qwen4 loads produced identical logits there. NPS2 is confirmed on the physical EPYC 7D12. Follow the [NPS4 continuation](NPS4_CONTINUATION.md) after the owner changes firmware. Physical four-node speed remains unmeasured.
+### NPS4 on the EPYC 7D12
 
-To reproduce [split expert placement](RESEARCH_HISTORY.md#choosing-a-qwen4-command-on-the-two-node-host) on the tested two-node host, run the launcher with interleaved allocations.
+The [physical boot](RESEARCH_HISTORY.md#physical-nps4-boot-with-two-populated-nodes-2026-12-20) exposed four CPU nodes. Only **nodes 1 and 2 have RAM**. The launcher can now split expert rows between those nodes while using all 32 physical cores. The backend pairs CPUs from nodes 0 and 1 with RAM on 1, and CPUs from 2 and 3 with RAM on 2. The four-way layout has passed KVM tests. Testing it on hardware needs RAM in all four quadrants.
+
+The [NPS4 correctness checks](RESEARCH_HISTORY.md#nps4-correctness-and-fallback-checks) found zero misplaced pages before and after generation. Qwen4 and GLM-5.3 Flash matched the original CPU library on all 7,601,920 FP32 logits tested. The [proofs](RESEARCH_HISTORY.md#two-memory-targets-and-four-cpu-groups) cover worker ordering and list bounds.
+
+| Boot and placement | Existing tokens | Prompt t/s | Generation t/s |
+| --- | ---: | ---: | ---: |
+| NPS2, split across 0 and 1 | 0 | 127.33 | 17.65 |
+| NPS4, ordinary distribution | 0 | 97.19 | 15.90 |
+| NPS4, split across 1 and 2 | 0 | 125.29 | 17.36 |
+| NPS4, split across 1 and 2 | 4,096 | 106.89 | 15.12 |
+| NPS4, split across 1 and 2 | 12,288 | 99.24 | 14.55 |
+
+The [two paired comparisons](RESEARCH_HISTORY.md#measured-placement-on-memory-nodes-1-and-2) on this boot favored the split over ordinary distribution by 28.9% for prompt processing and 9.2% for generation on average. These gains include CPU binding. The earlier NPS2 split was about 1.6% faster at zero depth. The kernel changed from 7.3.8 to 7.3.9 between boots. Use the [repeat procedure](NPS4_CONTINUATION.md) with the same kernel to isolate the firmware setting.
+
+In a [second comparison](RESEARCH_HISTORY.md#strict-pinning-on-the-32-physical-cores) against strict pinning on the same 32 physical cores, the split raised generation from 15.91 to 17.25 t/s (+8.4%) and reduced prompt speed from 128.18 to 123.92 t/s (-3.3%). These are Qwen4 `llama-bench` results without speculation. Both server commands below keep the launcher's n-gram preset. Use `--poll 100` on dedicated cores.
+
+For generation, split expert rows between the two populated nodes.
 
 ```bash
-GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=all ./run-fastest.sh qwen4 --load-mode none
+GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=all ./run-fastest.sh qwen4 --load-mode none --poll 100 -fa on
+```
+
+For prompt-heavy workloads on this host, pin one thread to each physical core.
+
+```bash
+GGML_CPU_NUMA_EXPERTS=0 numactl --interleave=all ./run-fastest.sh qwen4 --load-mode none --poll 100 -fa on --cpu-mask 0xffffffff --cpu-strict 1
 ```
 
 ### Page faults during inference

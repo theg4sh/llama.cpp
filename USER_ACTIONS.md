@@ -19,9 +19,9 @@ Leave `hugepagesz=1G hugepages=16` off for Qwen4. The **1 GiB page pool** is now
 
 ## BIOS via the BMC remote console
 
-The GIGABYTE MZ32-AR1 (R50) still exposes two memory nodes. No BIOS change is needed for the split expert tests. To reproduce this setup, record the original settings under **Memory Addressing** first.
+The GIGABYTE MZ32-AR1 (R50) is running **NPS4** with CPUs on nodes 0-3 and RAM on 1-2. The new two-way split works on this boot. No administrator action is required to use it.
 
-- Keep **NUMA nodes per socket** on **NPS2** for the measured baseline. For the planned [NPS4 test](NPS4_CONTINUATION.md), change only this setting to **NPS4**.
+- For a [matched comparison](NPS4_CONTINUATION.md), save the current profile, change only **Memory Addressing > NUMA nodes per socket** to **NPS2** and keep the same kernel. A physical four-way split requires usable RAM in every quadrant.
 - Set **Memory interleaving** to **Auto**.
 - Set **L3 as NUMA** to **Disabled**.
 
