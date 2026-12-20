@@ -486,3 +486,78 @@ Proof.
 Qed.
 
 End ExpertLayout.
+
+Module PackedQ4K.
+
+(* Each byte contributes its top two bits in positions 4 and 5. *)
+Theorem compact_scale x : 0 <= x < 256 ->
+  16 * (x / 64) = 16 * ((x / 4) / 16) /\ 0 <= (x / 4) / 16 < 4.
+Proof.
+  intros X. rewrite Z.div_div by lia. change (4 * 16) with 64.
+  pose proof (Z.div_mod x 64 ltac:(lia)).
+  pose proof (Z.mod_pos_bound x 64 ltac:(lia)). lia.
+Qed.
+
+(* h selects a 128-bit half. f selects the load and p the column within that half. *)
+Definition old_column lane := 4 * (lane mod 2) + 2 * (lane / 4) + (lane / 2) mod 2.
+Definition new_column lane := 4 * ((lane / 2) mod 2) + 2 * (lane / 4) + lane mod 2.
+
+Theorem same_column f h p : 0 <= f < 2 -> 0 <= h < 2 -> 0 <= p < 2 ->
+  let col := 4*f + 2*h + p in
+  old_column (4*h + 2*p + f) = col /\ new_column (4*h + 2*f + p) = col.
+Proof.
+  intros F H P.
+  assert (f = 0 \/ f = 1) as [-> | ->] by lia;
+  assert (h = 0 \/ h = 1) as [-> | ->] by lia;
+  assert (p = 0 \/ p = 1) as [-> | ->] by lia;
+  split; reflexivity.
+Qed.
+
+Theorem interleave sb stripe c part byte high :
+  0 <= sb < 4 -> 0 <= stripe < 4 -> 0 <= c < 8 ->
+  0 <= part < 2 -> 0 <= byte < 4 -> 0 <= high < 2 ->
+  let k := 8*stripe + 4*part + byte in
+  let w := 256*sb + 64*stripe + 8*c + 4*part + byte in
+  let q := 64*sb + 8*stripe + 4*part + 32*high + byte in
+  0 <= w < 1024 /\ (w/8) mod 8 = c /\ 8*(w/64) + w mod 8 = 32*sb + k /\
+  0 <= q < 256 /\ q = 32*(2*sb + high) + k.
+Proof.
+  intros S T C P B H k w q.
+  assert (D : w/8 = 32*sb + 8*stripe + c).
+  { symmetry. apply Z.div_unique with (r := 4*part + byte); unfold w; lia. }
+  assert (E : w/64 = 4*sb + stripe).
+  { symmetry. apply Z.div_unique with (r := 8*c + 4*part + byte); unfold w; lia. }
+  pose proof (Z.div_mod w 8 ltac:(lia)).
+  rewrite D, E. split; [unfold w; lia|]. split.
+  - symmetry. apply Z.mod_unique with (q := 4*sb + stripe); lia.
+  - unfold k, w, q in *. lia.
+Qed.
+
+Theorem min_pair s t : -2048 <= s <= 2032 -> -2048 <= t <= 2032 ->
+  -4096 <= s+t <= 4064.
+Proof. lia. Qed.
+
+End PackedQ4K.
+
+Module SignedQ8.
+
+(* PSIGNB keeps the bit pattern 0x80 when negating -128. *)
+Definition signed_byte x y :=
+  if andb (x <? 0) (y =? -128) then -128 else GroupedQ4.sign_byte x y.
+
+Theorem failure_set x y : -128 <= x <= 127 -> -128 <= y <= 127 ->
+  (Z.abs x * signed_byte x y <> x*y <-> x < 0 /\ y = -128).
+Proof.
+  intros X Y. unfold signed_byte, GroupedQ4.sign_byte.
+  destruct (x <? 0) eqn:S.
+  - apply Z.ltb_lt in S. rewrite Z.abs_neq by lia.
+    destruct (y =? -128) eqn:E.
+    + apply Z.eqb_eq in E. cbn. nia.
+    + apply Z.eqb_neq in E. cbn. nia.
+  - apply Z.ltb_ge in S. rewrite Z.abs_eq by lia.
+    destruct (x =? 0) eqn:E.
+    + apply Z.eqb_eq in E. subst. cbn. lia.
+    + cbn. lia.
+Qed.
+
+End SignedQ8.
