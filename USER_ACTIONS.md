@@ -1,6 +1,6 @@
 # EPYC 7D12 administrator settings
 
-This Arch host boots `/boot/EFI/Linux/arch-linux.efi`. Both parameter groups below are already active. The `linux` mkinitcpio preset embeds the command line in this unified kernel image.
+This Arch host boots `/boot/EFI/Linux/arch-linux.efi`. The `linux` mkinitcpio preset embeds the command line in this unified kernel image.
 
 ## Kernel command line
 
@@ -9,17 +9,17 @@ This Arch host boots `/boot/EFI/Linux/arch-linux.efi`. Both parameter groups bel
 
 After boot, verify the effective arguments with `cat /proc/cmdline`.
 
-The **scheduler tick** test used these arguments for workers on CPUs 4-31. Suppressing ticks improved generation by about 0.6% in a same-boot comparison.
+These **scheduler tick** arguments were active on 2026-12-20. Suppressing ticks improved generation by about 0.6% with 28 workers on CPUs 4-31 in a same-boot comparison.
 
 ```text
 preempt=full rcu_nocbs=4-31 irqaffinity=0-3,32-35 kthread_cpus=0-3,32-35 nohz_full=4-31
 ```
 
-Remove `hugepagesz=1G hugepages=16` if no other service needs the **1 GiB page pool**. It reserves 16 GiB and Qwen4 ran faster with transparent huge pages.
+Leave `hugepagesz=1G hugepages=16` off for Qwen4. The **1 GiB page pool** is now empty. Transparent huge pages were faster and leave the 16 GiB available for general use.
 
 ## BIOS via the BMC remote console
 
-The GIGABYTE MZ32-AR1 (R50) now exposes two memory nodes. The earlier single-node boot was faster for Qwen4. Record the original settings before using this two-node configuration under **Memory Addressing**.
+The GIGABYTE MZ32-AR1 (R50) still exposes two memory nodes. No BIOS change is needed for the split expert tests. To reproduce this setup, record the original settings under **Memory Addressing** first.
 
 - Set **NUMA nodes per socket** to **NPS2**.
 - Set **Memory interleaving** to **Auto**.

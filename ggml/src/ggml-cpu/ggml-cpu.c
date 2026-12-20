@@ -521,6 +521,7 @@ struct ggml_threadpool {
     bool auto_affinity;
     bool bind_experts;
     bool adaptive_affinity;
+    bool relax_numa;
     atomic_bool contended;
     int  moe_cpus[GGML_MAX_N_THREADS];
 #endif
@@ -2514,11 +2515,12 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
 
 // Android's libc implementation "bionic" does not support setting affinity
 #if defined(__gnu_linux__)
-static void set_numa_thread_affinity(int thread_n) {
+static void set_numa_thread_affinity(const struct ggml_compute_state * state) {
     if (!ggml_is_numa()) {
         return;
     }
 
+    const int thread_n = state->ith;
     int node_num;
     int rv;
     size_t setsize = CPU_ALLOC_SIZE(g_state.numa.total_cpus);
@@ -2545,7 +2547,9 @@ static void set_numa_thread_affinity(int thread_n) {
 
     struct ggml_numa_node * node = &g_state.numa.nodes[node_num];
 
-    if (g_state.numa.split_experts) {
+#if defined(GGML_REPACK_NUMA_EXPERTS)
+    // During backoff, let the scheduler pick any allowed CPU on this worker's node.
+    if (g_state.numa.split_experts && !state->threadpool->relax_numa) {
         cpu_set_t cpu;
         CPU_ZERO(&cpu);
         CPU_SET(node->cpus[(thread_n / 2) % node->n_cpus], &cpu);
@@ -2555,6 +2559,7 @@ static void set_numa_thread_affinity(int thread_n) {
         }
         return;
     }
+#endif
 
     cpu_set_t * cpus = CPU_ALLOC(g_state.numa.total_cpus);
     CPU_ZERO_S(setsize, cpus);
@@ -2601,7 +2606,7 @@ static void clear_numa_thread_affinity(void) {
 #else
 // TODO: Windows etc.
 // (the linux implementation may also work on BSD, someone should test)
-static void set_numa_thread_affinity(int thread_n) { UNUSED(thread_n);  }
+static void set_numa_thread_affinity(const struct ggml_compute_state * state) { UNUSED(state); }
 static void clear_numa_thread_affinity(void) {}
 #endif
 
@@ -3709,14 +3714,14 @@ static bool ggml_cpu_barrier_storage_safe(const struct ggml_cgraph * cgraph, int
 #if defined(GGML_CPU_HAVE_MOE_AFFINITY)
 static bool ggml_graph_bind_experts(struct ggml_threadpool * tp, int n_threads) {
     if (!tp->auto_affinity || n_threads <= 1 || n_threads > GGML_MAX_N_THREADS ||
-            g_state.numa.numa_strategy != GGML_NUMA_STRATEGY_DISABLED) {
+            (g_state.numa.numa_strategy != GGML_NUMA_STRATEGY_DISABLED && !g_state.numa.split_experts)) {
         return false;
     }
 
     for (int i = 0; i < tp->cgraph->n_nodes; ++i) {
         const struct ggml_tensor * node = tp->cgraph->nodes[i];
         if (node->op == GGML_OP_MUL_MAT_ID && (node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
-            return ggml_cpu_moe_cores(tp->moe_cpus, n_threads);
+            return g_state.numa.split_experts || ggml_cpu_moe_cores(tp->moe_cpus, n_threads);
         }
     }
     return false;
@@ -3762,14 +3767,16 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity(state->ith);
 #else
-    set_numa_thread_affinity(state->ith);
+    set_numa_thread_affinity(state);
 #endif
 
 #if defined(GGML_CPU_HAVE_MOE_AFFINITY)
     cpu_set_t saved;
-    const bool restore = tp->bind_experts && ggml_bind_expert_worker(tp->moe_cpus[state->ith], &saved);
+    const bool split = g_state.numa.split_experts;
+    const bool restore = tp->bind_experts && !split && ggml_bind_expert_worker(tp->moe_cpus[state->ith], &saved);
     struct rusage before;
-    const bool monitor = restore && tp->adaptive_affinity && getrusage(RUSAGE_THREAD, &before) == 0;
+    const bool monitor = tp->adaptive_affinity && tp->bind_experts && (split || restore) &&
+            getrusage(RUSAGE_THREAD, &before) == 0;
     const int64_t start = monitor ? ggml_time_us() : 0;
 #endif
 
@@ -4165,8 +4172,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 #if defined(GGML_CPU_HAVE_MOE_AFFINITY)
     // Disposable pools can change every token. Keep the retry time with the submitting thread.
     static _Thread_local int64_t retry_us;
-    threadpool->bind_experts = (!threadpool->adaptive_affinity || !retry_us || ggml_time_us() >= retry_us) &&
-            ggml_graph_bind_experts(threadpool, n_threads);
+    const bool backoff = threadpool->adaptive_affinity && retry_us && ggml_time_us() < retry_us;
+    const bool eligible = (!backoff || g_state.numa.split_experts) && ggml_graph_bind_experts(threadpool, n_threads);
+    threadpool->relax_numa = eligible && backoff;
+    threadpool->bind_experts = eligible && !backoff;
     atomic_store_explicit(&threadpool->contended, false, memory_order_relaxed);
 #endif
 

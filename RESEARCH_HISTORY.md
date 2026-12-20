@@ -1294,3 +1294,30 @@ GGML_CPU_NUMA_EXPERTS=1 "${interleave[@]}" "${bench[@]}" -t 32 --numa distribute
 For the current two-node host, the corresponding server command is `GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=0,1 ./run-fastest.sh qwen4 --load-mode none`. The launcher adds `--numa distribute`. Its dry run now includes `GGML_CPU_NUMA_EXPERTS`. When copying the output, keep the external `numactl` prefix before the executable.
 
 A single-turn CLI check with the same placement and `qwen4 cli --load-mode none -st --temp 0 -n 16` logged the Q4_K and Q6_K split and the 19,161 MiB buffer. It exited successfully at the token limit. The backend warned that Linux automatic NUMA balancing was enabled. I left this system-wide setting unchanged.
+
+## Adaptive binding with physical split experts, 2026-12-20
+
+The EPYC 7D12 still exposed the two memory nodes listed [above](#epyc-bare-metal-results-2026-12-19). The system reported the GIGABYTE MZ32-AR1-00, firmware R50, no detected hypervisor, Linux 7.3.8-arch1-1, `nohz_full=4-31`, NUMA balancing enabled and zero reserved 1 GiB pages. The [administrator settings](USER_ACTIONS.md) reflect this boot. The initial CPU library and benchmark hashes matched the previous boot.
+
+I tried assigning Q6_K decode slots to worker teams independently on each node. Generation averaged 17.350 tokens/s versus 17.400 with the existing NUMA rotation, with ten samples each. I discarded the change.
+
+The two-node split used to pin every worker even when another process competed on that CPU. It now uses the existing five-second backoff for eligible MoE graphs. Each worker may move only within its node and the CPU set allowed at NUMA initialization. A retry pins the worker again. `GGML_CPU_MOE_AFFINITY=1` keeps the placements fixed. Manual thread masks and OpenMP overrides bypass automatic backoff. The split still requires `GGML_CPU_NUMA_EXPERTS=1` and `--numa distribute`.
+
+| CPU of competing task | Fixed tokens/s | Adaptive tokens/s |
+| --- | ---: | ---: |
+| 0 on node 0 | 9.078 (0.087) | 16.589 (0.310) |
+| 16 on node 1 | 9.171 (0.077) | 16.851 (0.318) |
+
+I used the original Qwen4 Q4_K_M file. Each cell gives the mean and sample deviation for two fresh processes, four 24-token samples each. On CPU 0 I used fixed, adaptive, adaptive, fixed order and reversed it on CPU 16. The harness started one CPU-bound `yes` process at 32-worker startup, stopped it at exit and sampled worker masks every 120 ms. Each adaptive run changed from one CPU to the allowed CPUs on that node, retried pinning about five seconds later and released again under sustained contention. The fixed runs stayed pinned. Each node still held 9,300 MiB of bound expert weights with no misplaced pages in the sampled mappings.
+
+For reproduction, use the [host setup](#set-up-the-same-benchmark-after-each-boot). In a second terminal start `taskset -c 0 yes >/dev/null` when the benchmark reaches 32 threads and stop it at process exit. Repeat on CPU 16. For fixed placement also set `GGML_CPU_MOE_AFFINITY=1`.
+
+```bash
+GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=0,1 build/bin/llama-bench -m "$model" --offline -ngl 0 -t 32 --load-mode none --numa distribute -p 0 -n 24 -r 4 -o jsonl --verbose
+```
+
+For the quiet comparison I used `-p 128 -n 64 -r 5`, with the new build, the previous CPU library from `5b49cc6` twice, then the new build. I discarded an earlier comparison because a solver ran on a sibling CPU. With the solver stopped, the means were 17.395 (0.049) after and 17.387 (0.042) before for generation and 116.16 (1.04) after and 116.64 (1.00) before for prompt processing. There was no clear quiet-host improvement.
+
+I repeated the [logit checks](#output-checks) on Qwen4 with and without contention. Each 24-step stream matched the corresponding hash above. With CPUs restricted to `0-31,36-44,48-61` the sampled worker masks during backoff covered only the 25 or 30 allowed CPUs of the corresponding node. Setting `OMP_PROC_BIND=false` disabled automatic backoff as expected. I also checked unsplit Qwen4 against the split result.
+
+The regular and non-OpenMP CPU builds passed `test-barrier` and all 48 `test-tiled-mulmat --numa` cases. The regular build passed `--pages` including the expected empty-pool fallback, `test-ngram-map` and all 50 `test-backend-ops test -b CPU -o MUL_MAT_ID -p 'n_mats=13'` cases. The separate device-cache test skipped all 14 cases on CPU.
