@@ -252,6 +252,43 @@ struct common_hyperword_dictionary::state {
         rule.limit = uint16_t(verified == sent.width ? std::min(ceiling, sent.limit + 1) : std::max(1, (sent.limit + verified) / 2));
         rule.skip = verified == 0;
     }
+
+    void reset() {
+        tokens.clear();
+        sent = {};
+        accepted = -1;
+    }
+
+    size_t update(const llama_tokens & prompt, bool warmup) {
+        // Use the same suffix for prompt warmup, resumed requests and lazy drafting.
+        const size_t stride = std::max(1u, history / 8);
+        const size_t start = prompt.size() <= history ? 0 : (prompt.size() - history + stride - 1) / stride * stride;
+        const size_t end = origin + tokens.size();
+        const bool reuse = start == origin && !tokens.empty() && end <= prompt.size() &&
+            std::equal(tokens.begin(), tokens.end(), prompt.begin() + origin);
+        const size_t first = reuse ? end : start;
+        if (!ceiling || prompt.empty() || std::any_of(prompt.begin() + first, prompt.end(), [](llama_token t) { return t < 0; })) {
+            reset();
+            return 0;
+        }
+
+        if (!reuse) {
+            rebuild(start);
+        } else if (!warmup) {
+            feedback(prompt, end);
+        } else if (adaptive) {
+            for (auto & rule : contexts) {
+                rule.limit = 0;
+                rule.skip = false;
+            }
+        }
+        accepted = -1;
+        sent = {};
+        if (first < prompt.size()) {
+            append(prompt);
+        }
+        return tokens.size();
+    }
 };
 
 common_hyperword_dictionary::common_hyperword_dictionary(const common_params_speculative_hyperword & params, int32_t ceiling)
@@ -260,15 +297,8 @@ common_hyperword_dictionary::common_hyperword_dictionary(const common_params_spe
 common_hyperword_dictionary::common_hyperword_dictionary(common_hyperword_dictionary &&) noexcept = default;
 common_hyperword_dictionary::~common_hyperword_dictionary() = default;
 
-void common_hyperword_dictionary::begin() {
-    dict->sent = {};
-    dict->accepted = -1;
-    if (dict->adaptive) {
-        for (auto & rule : dict->contexts) {
-            rule.limit = 0;
-            rule.skip = false;
-        }
-    }
+size_t common_hyperword_dictionary::warmup(const llama_tokens & prompt) {
+    return dict->update(prompt, true);
 }
 
 void common_hyperword_dictionary::accept(uint16_t accepted) {
@@ -277,33 +307,13 @@ void common_hyperword_dictionary::accept(uint16_t accepted) {
 
 void common_hyperword_dictionary::draft(const llama_tokens & prompt, llama_token last, int32_t budget, llama_tokens & result) {
     state & d = *dict;
-    if (budget <= 0 || d.ceiling <= 0 || last < 0 || prompt.size() < 4) {
-        begin();
+    if (budget <= 0 || last < 0 || prompt.size() < 4) {
+        d.reset();
         return;
     }
-
-    // Align evictions to the prompt so a cold rebuild and a resumed request choose the same suffix.
-    const size_t stride = std::max(1u, d.history / 8);
-    const size_t start = prompt.size() <= d.history ? 0 : (prompt.size() - d.history + stride - 1) / stride * stride;
-    const size_t end = d.origin + d.tokens.size();
-    const bool extends = !d.tokens.empty() && end <= prompt.size() &&
-        std::equal(d.tokens.begin(), d.tokens.end(), prompt.begin() + d.origin);
-    const bool rebuild = !extends || start != d.origin;
-    if (!rebuild) {
-        d.feedback(prompt, end);
-    }
-    d.accepted = -1;
-    d.sent = {};
-
-    const size_t first = rebuild ? start : end;
-    if (std::any_of(prompt.begin() + first, prompt.end(), [](llama_token t) { return t < 0; })) {
-        begin();
+    if (!d.update(prompt, false)) {
         return;
     }
-    if (rebuild) {
-        d.rebuild(start);
-    }
-    d.append(prompt);
     state::match & rule = d.lookup(prompt.back(), last);
     if (rule.skip) {
         // After a complete miss, skip only the next occurrence of this context.

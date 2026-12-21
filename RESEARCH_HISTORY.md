@@ -2786,6 +2786,22 @@ I replayed the same three 65,536-ID traces from the [long continuation study](#q
 
 These are medians of three runs of the drafter alone. Model inference dominates end-to-end time. All 196,605 results matched byte for byte, including a separate incremental replay under AddressSanitizer and UndefinedBehaviorSanitizer. The [native tests](tests/test-hyperword.cpp) additionally check edits, short histories, rollback, acceptance feedback, slot reuse and clipping. Z3 and Bitwuzla each passed 86 example and counterexample pairs across the six solver files, including 11 for hyperwords. Rocq checked the [resumption and shared-stack proofs](tests/Hyperword.v) and 2,048 generated equations without axioms.
 
+### Warming the dictionary from the prompt
+
+The server calls `common_speculative_begin` after prefill and on resumption. It now seeds the hyperword dictionary before the first sample, including tokens restored from the prompt cache. A new request clears acceptance feedback. The first draft validates the retained IDs and uses the prepared index. Callers can still draft without an explicit warmup.
+
+On the same Qwen4 server with a ceiling of eight and `--log-verbosity 5`, I extended the 60-token cycle prompt with the serial continuation to 4,097 IDs. I requested one token, then repeated the prompt with `cache_prompt=true` for 129 tokens. The server reused 4,093 KV positions and evaluated four tokens. Both warmups retained 3,585 IDs after the first 512-token eviction. The first sampled ID matched, the first draft had eight IDs and all 113 proposals were accepted. I then appended those 129 output IDs and requested 64 more. The server reused 4,225 KV positions, evaluated one token, retained 3,714 of 4,226 IDs and accepted all 56 proposals. A subsequent unrelated code request matched the first 512 IDs of the earlier adaptive run.
+
+On CPU 10 I compared the first draft with and without explicit warmup over 2,000 windows from each of the three traces. For window `i` starting at `(79 * i) % (65536 - 4096)`, use 4,096 IDs and the following sampled ID. Alternate the order of the two modes and use a fresh dictionary per mode and window. The ceiling was eight. All 6,000 proposals matched, including empty results. Median times in microseconds exclude model inference.
+
+| Trace | First draft without warmup | Warmup | First draft after warmup | Warmup on the same IDs again |
+|---|---:|---:|---:|---:|
+| C++ source | 96.26 | 96.38 | 0.44 | 5.96 |
+| Six-token cycle | 81.47 | 83.31 | 0.44 | 5.99 |
+| Numbered unit tests | 93.26 | 93.58 | 0.44 | 5.96 |
+
+Warmup moves dictionary construction into prompt handling. These measurements show a shorter first draft and similar total setup work. They do not establish an end-to-end speedup from warmup alone.
+
 ### Streaming token IDs
 
 The fixed story run reproduced the earlier text and all 1,536 IDs from the non-streaming response. The old stream delivered 1,402 IDs. The [streaming fix](tools/server/server-context.cpp) returned both IDs `[25677, 232]` in all 134 events that encoded a space followed by U+1F60A. Concatenate the ID arrays through the final event.

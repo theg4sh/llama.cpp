@@ -2529,8 +2529,9 @@ struct common_speculative_impl_hyperword : public common_speculative_impl {
         }
     }
 
-    void begin(llama_seq_id seq_id, const llama_tokens &) override {
-        dictionaries[seq_id].begin();
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        const size_t retained = dictionaries[seq_id].warmup(prompt);
+        SPC_DBG("hyperword warmup for sequence %d retained %zu of %zu prompt tokens\n", seq_id, retained, prompt.size());
     }
 
     bool process(const common_batch &) override { return true; }

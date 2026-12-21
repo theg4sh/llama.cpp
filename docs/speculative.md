@@ -185,7 +185,9 @@ llama-server -m model.gguf --spec-type hyperword --spec-hyperword-history 4096 -
 
 This opt-in drafter learns variable-length words from committed prompt tokens. It needs no draft model. Each token starts as a leaf. When the same adjacent pair of stack entries occurs again, the drafter joins them into a reusable word. A word can itself be a child of a later join. Every join consumes a stack entry, so the history bounds the work and storage even for runs of one repeated token.
 
-Each slot keeps its own dictionary in memory. On each draft the drafter checks the retained IDs against the prompt and processes only new tokens if the prefix still matches. It rebuilds from the current prompt after an edit, rollback or eviction. A new request can reuse a matching prefix in the same slot. Unverified proposals never enter the dictionary. No dictionary is saved to disk.
+Each slot keeps its own dictionary in memory. After prompt evaluation and before sampling, the server warms the dictionary from the committed context, including cached prompt tokens. It also warms the dictionary when it resumes a paused generation. Use `--log-verbosity 5` to see the retained token count for each sequence. Warmup runs automatically with `--spec-type hyperword` and needs no extra model pass.
+
+On each draft the drafter checks the retained IDs against the prompt and processes only new tokens if the prefix still matches. It rebuilds from the current prompt after an edit, rollback or eviction. A new request can reuse a matching prefix in the same slot. Callers that skip `common_speculative_begin` build the dictionary on the first draft. Unverified proposals never enter the dictionary. No dictionary is saved to disk.
 
 `--spec-hyperword-history N` limits the retained history to 4 through 32768 tokens per slot (default 4096). When full, the dictionary discards the oldest tokens in steps of one eighth of the limit, rounded down to at least one token. For example, after appending token 4097 it retains 3585 tokens. A larger history can discover longer repetitions at the cost of more memory and longer prefix checks. The draft history cannot extend beyond the active prompt.
 

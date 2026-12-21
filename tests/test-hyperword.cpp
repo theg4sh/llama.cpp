@@ -51,6 +51,9 @@ static void test_incremental() {
             const size_t excess = prompt.size() > size_t(history) ? prompt.size() - history : 0;
             const size_t start = (excess + stride - 1) / stride * stride;
             const llama_tokens suffix(prompt.begin() + start, prompt.end());
+            if (i % 23 == 0) {
+                GGML_ASSERT(dict.warmup(prompt) == suffix.size());
+            }
             llama_tokens expected, actual;
             common_hyperword_prompt::draft(suffix, last, 16, expected);
             dict.draft(prompt, last, 16, actual);
@@ -83,6 +86,36 @@ static void test_incremental() {
     llama_tokens repeated(32768, INT32_MAX);
     max_size.draft(repeated, INT32_MAX, 512, result);
     GGML_ASSERT(!result.empty() && result.size() <= 512 && result == llama_tokens(result.size(), INT32_MAX));
+}
+
+static void test_warmup() {
+    common_hyperword_dictionary dict({4096, true}, 8);
+    llama_tokens prompt(4096, 42);
+    GGML_ASSERT(dict.warmup({}) == 0);
+    GGML_ASSERT(dict.warmup(prompt) == 4096);
+    prompt.push_back(42);
+    GGML_ASSERT(dict.warmup(prompt) == 3585);
+    llama_tokens result;
+    dict.draft(prompt, 42, 8, result);
+    GGML_ASSERT(result == llama_tokens(8, 42));
+
+    // Warmup starts a new request. An outstanding rejection cannot suppress its first draft.
+    dict.accept(0);
+    prompt.push_back(42);
+    GGML_ASSERT(dict.warmup(prompt) == 3586);
+    result.clear();
+    dict.draft(prompt, 42, 8, result);
+    GGML_ASSERT(result == llama_tokens(8, 42));
+
+    prompt.back() = LLAMA_TOKEN_NULL;
+    GGML_ASSERT(dict.warmup(prompt) == 0);
+    prompt.assign(128, 43);
+    GGML_ASSERT(dict.warmup(prompt) == prompt.size());
+    result.clear();
+    dict.draft(prompt, 43, 8, result);
+    GGML_ASSERT(result == llama_tokens(8, 43));
+    common_hyperword_dictionary disabled({4096, true}, 0);
+    GGML_ASSERT(disabled.warmup(prompt) == 0);
 }
 
 static void test_adaptive() {
@@ -270,6 +303,7 @@ int main(int argc, char ** argv) {
         return 0;
     }
     test_incremental();
+    test_warmup();
     test_adaptive();
 
     const llama_tokens repeated(32, 0);

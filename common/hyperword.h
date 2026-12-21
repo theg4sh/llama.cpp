@@ -29,7 +29,8 @@ public:
     common_hyperword_dictionary(common_hyperword_dictionary &&) noexcept;
     ~common_hyperword_dictionary();
 
-    void begin();
+    // Prime the dictionary before sampling and return the retained prompt length.
+    size_t warmup(const llama_tokens & prompt);
     void draft(const llama_tokens & prompt, llama_token last, int32_t budget, llama_tokens & result);
     void accept(uint16_t accepted);
 
