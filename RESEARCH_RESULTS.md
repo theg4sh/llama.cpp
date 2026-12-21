@@ -187,9 +187,9 @@ All five [launcher presets](run-fastest.sh) resolved their local model files. Th
 |---|---:|
 | Release tests | 81/81 passed |
 | CPU `MUL_MAT_ID` tests | 1,838/1,838 passed |
-| Z3 proof pairs on `mz32-devel` | 93/93 passed |
-| Bitwuzla proof pairs on `mz32-devel` | 93/93 passed |
-| Hyperword specification and generated cases | Rocq verified 2,044 binary cases and 4 clipping cases without axioms |
+| Z3 proof pairs on `mz32-devel` | 102/102 passed |
+| Bitwuzla proof pairs on `mz32-devel` | 102/102 passed |
+| Hyperword specification and generated cases | Rocq verified 2,044 binary, 4 clipping and 9 prefix agreement cases without axioms |
 | Rocq kernel and memory modules | 4 verified without axioms |
 | Native NUMA routing cases | 80/80 per tested mask |
 | Two-node and four-node KVM cases | 80/80 each |
@@ -210,7 +210,9 @@ In the [long Qwen4 runs](RESEARCH_HISTORY.md#qwen4-hyperwords-over-long-continua
 
 The [incremental dictionary](RESEARCH_HISTORY.md#persistent-hyperword-dictionaries-on-qwen4) now keeps up to 4,096 committed IDs per slot by default. On the same code prompt it measured 21.85 t/s with a fixed limit of eight and 23.45 t/s with adaptive limits up to eight. All 3,072 IDs matched serial in both runs. These are single measurements. The launcher still uses its existing presets. Select `--spec-type hyperword` to try the dictionary.
 
-The separate `poc-branch` holds the learned embeddings, graph research and sibling-thread pipeline. The Qwen4 pipeline did not produce a repeatable gain over the same worker placement. The ternary kernels and migration tools remain on `poc-ternary`. Historical hashes in these notes identify the original measurements before the branch split.
+The [vocabulary comparison](RESEARCH_HISTORY.md#hyperword-vocabulary-selection-2026-12-21) selected the common prefix of two disjoint continuations with matching left context. It falls back to joined words when evidence is sparse or overlapping. Compared with the previous adaptive hyperword version, Qwen4 rose from 23.30 to 29.27 t/s on 3,072 code tokens (+25.6%). Over two short pairs per workload, mean generation rates on code and JSON gained 31.6% and 33.6% on Qwen4 and 23.3% and 22.6% on Qwen2.5. Qwen4 prose and its short cycle lost 0.6% and 0.7% respectively. All 17 paired outputs matched. The extra index uses 8 KiB per slot at the default history.
+
+The separate `poc-branch` holds the learned embeddings, graph research and sibling-thread pipeline. The six vocabulary policies for replay are in local commit `f3d5fb8` on that branch. The Qwen4 pipeline did not produce a repeatable gain over the same worker placement. The ternary kernels and migration tools remain on `poc-ternary`. Historical hashes in these notes identify the original measurements before the branch split.
 
 ## 11. Qwen4 performance and recommended launch
 

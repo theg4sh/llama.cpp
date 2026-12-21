@@ -165,7 +165,9 @@ In the [long Qwen4 runs](RESEARCH_HISTORY.md#qwen4-hyperwords-over-long-continua
 
 The [incremental dictionary](RESEARCH_HISTORY.md#persistent-hyperword-dictionaries-on-qwen4) now keeps up to 4,096 committed IDs per slot by default. On the same code prompt it measured 21.85 t/s with a fixed limit of eight and 23.45 t/s with adaptive limits up to eight. All 3,072 IDs matched serial in both runs. These are single measurements. The launcher still uses its existing presets. Select `--spec-type hyperword` to try the dictionary.
 
-The separate `poc-branch` holds the learned embeddings, graph research and sibling-thread pipeline. The Qwen4 pipeline did not produce a repeatable gain over the same worker placement. The ternary kernels and migration tools remain on `poc-ternary`. Historical hashes in these notes identify the original measurements before the branch split.
+The [vocabulary comparison](RESEARCH_HISTORY.md#hyperword-vocabulary-selection-2026-12-21) selected the common prefix of two disjoint continuations with matching left context. It falls back to joined words when evidence is sparse or overlapping. Compared with the previous adaptive hyperword version, Qwen4 rose from 23.30 to 29.27 t/s on 3,072 code tokens (+25.6%). Over two short pairs per workload, mean generation rates on code and JSON gained 31.6% and 33.6% on Qwen4 and 23.3% and 22.6% on Qwen2.5. Qwen4 prose and its short cycle lost 0.6% and 0.7% respectively. All 17 paired outputs matched. The extra index uses 8 KiB per slot at the default history.
+
+The separate `poc-branch` holds the learned embeddings, graph research and sibling-thread pipeline. The six vocabulary policies for replay are in local commit `f3d5fb8` on that branch. The Qwen4 pipeline did not produce a repeatable gain over the same worker placement. The ternary kernels and migration tools remain on `poc-ternary`. Historical hashes in these notes identify the original measurements before the branch split.
 
 ## Verification and papers
 
@@ -182,8 +184,9 @@ Rocq/Coq specifications cover [routing, block order and slot reuse](tests/CpuKer
 | [Page faults](tests/PageFaults.smt2) | 6 | Page coverage and merging, incomplete replies, first use without eviction, page counts and batch size limits |
 | [Inference data](tests/InferenceData.smt2) | 30 | CPU grouping across populated and memoryless nodes, packed row sizes, row callbacks, NUMA partitions, draft verification, expert windows, Q4_0 crossings, private activations, routing, workspace, routed counts, split KV traversal, file and view bounds, transfer ownership, rollback, output addresses, cache lines, setup cost and destination width |
 | [Hyperword replay and drafting](tests/Hyperword.smt2) | 11 | Reference packing, overlapping copies, bounded drafts, collision probes, stack coverage, progress, in-place compaction, history eviction, table capacity, context offsets and adaptive limits |
+| [Hyperword vocabulary](tests/HyperwordVocab.smt2) | 9 | Occurrence links, suffix and prefix offsets, first disagreement, table capacity, eligible starts, ranking, feedback storage and disjoint spans |
 
-Both solvers passed all 93 pairs, including the [incremental dictionary checks](RESEARCH_HISTORY.md#persistent-hyperword-dictionaries-on-qwen4). Rocq checked `CpuKernels.v`, `DecodeKernels.v`, [PageFaults.v](tests/PageFaults.v), [InferenceData.v](tests/InferenceData.v) and [Hyperword.v](tests/Hyperword.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
+Both solvers passed all 102 pairs, including the [incremental dictionary checks](RESEARCH_HISTORY.md#persistent-hyperword-dictionaries-on-qwen4) and [vocabulary checks](RESEARCH_HISTORY.md#hyperword-vocabulary-selection-2026-12-21). Rocq checked `CpuKernels.v`, `DecodeKernels.v`, [PageFaults.v](tests/PageFaults.v), [InferenceData.v](tests/InferenceData.v) and [Hyperword.v](tests/Hyperword.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
 
 **[Production AVX2 kernels](RESEARCH_HISTORY.md#production-avx2-kernels-2026-12-20).** The following changes require no flags. The speed figures compare paired runs on the EPYC host. The research log gives separate stock benchmark results.
 

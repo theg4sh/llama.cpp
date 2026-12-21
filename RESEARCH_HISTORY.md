@@ -1350,7 +1350,7 @@ To repeat on a system with Python wheels for both solvers, use a tmpfs directory
     python3 -m venv "$work/venv"
     bin="$work/venv/bin"
     "$bin/python" -m pip install --no-cache-dir --only-binary=:all: z3-solver==4.16.0.0 bitwuzla==0.11.1
-    for spec in DecodeKernels:11 CpuSyscalls:5 CpuKernels:29 PageFaults:6 InferenceData:30 Hyperword:11 Bf16Accumulator:1; do
+    for spec in DecodeKernels:11 CpuSyscalls:5 CpuKernels:29 PageFaults:6 InferenceData:30 Hyperword:11 HyperwordVocab:9 Bf16Accumulator:1; do
         proof=tests/${spec%:*}.smt2
         pairs=${spec#*:}
         timeout 135 "$bin/z3" "$proof" >"$work/z3"
@@ -2819,3 +2819,103 @@ Z3 and Bitwuzla each passed 93 witness and counterexample pairs. Both detected e
 For the prefetch fallback, two successive calls each requested five disjoint single-page ranges. In 24 Linux syscall traces, injected short byte counts, interrupted or unavailable batch calls and failed individual hints exercised range order, subsequent batching and warning counts. A short count alone leaves batching enabled for the next call. Even if an individual hint fails, later ranges still receive a hint.
 
 The Release build passed 81 of 81 CTests. The OpenMP and pthread builds each passed the strict and shared CPU mask checks plus 80 routing cases in `test-tiled-mulmat --numa`. The AVX BF16 dot product matched scalar sums for 140 lengths using unaligned, exactly representable inputs.
+
+## Hyperword vocabulary selection, 2026-12-21
+
+### What the dictionary should learn
+
+The target vocabulary stays fixed. A hyperword is a proposal made of ordinary committed IDs, verified at ordinary target positions. The [original scanner](common/hyperword.cpp) interns repeated adjacent pairs of stack entries. A pair of words can become another word. The prompt codec needs exact replay. The drafter needs a prefix likely to survive verification. A phrase boundary useful for compression may fall inside a predictable continuation. Conversely, a long phrase observed after a common pair can run into a changing number or identifier.
+
+The following results informed the experiment.
+
+| Source | Design consequence |
+|---|---|
+| Nevill-Manning and Witten, [Identifying Hierarchical Structure in Sequences](https://arxiv.org/abs/cs/9709102) | Recursive reuse of repeated phrases motivates keeping the ordered joins. The local scanner does not enforce the full SEQUITUR grammar constraints. |
+| He et al., [REST](https://aclanthology.org/2024.naacl-long.88/) | Retrieve spans of existing tokens for speculation. Restrict retrieval here to the current slot's committed history. |
+| Hu et al., [SAM Decoding](https://aclanthology.org/2025.acl-long.595/) | A longer matching suffix distinguishes uses of a frequent token pair. Test bounded lookback without building a suffix automaton. |
+| Oliaro et al., [SuffixDecoding](https://arxiv.org/abs/2411.04975) | Evidence for different continuations can guide draft selection. Here the verifier accepts a single linear draft, so compare two recorded continuations instead of building a branching verification tree. |
+| Huang, Guo and Wang, [SpecDec++](https://arxiv.org/abs/2405.19715) | Rejection risk matters when choosing length. Keep per-context feedback and clip before disagreement. The published threshold model does not establish optimality on this CPU. |
+| Leviathan, Kalman and Matias, [Fast Inference from Transformers via Speculative Decoding](https://proceedings.mlr.press/v202/leviathan23a.html) | Keep target verification in charge of output. This experiment uses the existing token-match verifier. It introduces no new sampling distribution. |
+
+### Choice and proof
+
+An occurrence becomes eligible when it has a full continuation of K committed tokens, where K is the configured maximum draft length, clamped to 512. Save its start at the head of the chain for its preceding pair. Visit the eight newest starts. Rank by the length of the common left suffix, including the sampled ID, up to 32 IDs. Break ties in favor of the newer start. If fewer than two starts qualify, or the two winning K-token ranges overlap, keep the original longest joined word. Otherwise propose only the prefix on which they agree. A mismatch on the first token leaves this drafter silent. The existing per-context adaptive limit and the remaining request budget still apply.
+
+For two observed continuations A and B and an effective budget k, let L be the length of their longest common prefix. Every prefix shared by both has length at most L. The first min(k, L) tokens of A attain that bound. This is the longest draft supported in full by both selected examples under that budget. There is no assumption that the next continuation must be either A or B. Disjoint spans prevent counting overlapping data twice but do not imply statistical independence.
+
+For a proposed sequence d of length k and future tokens Y, the expected accepted count is the sum over j from 1 to k of Pr[Y starts with the first j tokens of d]. This follows by writing the accepted length as a sum of prefix-match indicators. Longer proposals can increase that sum and still slow generation when verification or checkpoint replay is expensive. The experiments count accepted IDs and partial or fully rejected drafts separately and measure server time directly.
+
+[The Rocq specification](tests/Hyperword.v) proves that the agreed prefix is bounded, occurs at the start of both sources, and contains any competing shared prefix within budget. The existing verifier theorem assumes identical target decisions for the same accepted prefix. [The bit-vector checks](tests/HyperwordVocab.smt2) cover position encoding, both lookup directions, prefix extension, table capacity, eligibility, ranking, feedback storage and the disjointness test. These are models of the rules. The [native tests](tests/test-hyperword.cpp) compare the C++ implementation with a separate scan and sort after appends, rollbacks, edits, warmups and evictions.
+
+I checked the selection rules with Z3 and Bitwuzla before implementing each new rule. In the final [eight suites](#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20), both solvers passed all 102 witness and counterexample pairs. Each solver found a counterexample for precisely the changed property in nine temporary copies of the vocabulary suite. The changes shifted an encoded start, shifted the query, read past a continuation, kept a mismatch, increased the key count, advanced the eligible start by one, swapped second place, reversed the skip bit and rejected adjacent spans.
+
+[Rocq](docs/speculative.md#checking-the-hyperword-implementation) checked 2057 generated examples and the specification without axioms. The Release build passed 81 of 81 tests. In a separate Clang build with AddressSanitizer and UndefinedBehaviorSanitizer, all three repetitions of each of the six traces matched the original disjoint experiment in proposal hashes and counts. The integrated library passed the same comparison.
+
+### Vocabulary ablation
+
+The independent Python experiment is in `pocs/hyperwords/vocabulary.py` at local commit `f3d5fb8` on `poc-branch`. Check out that branch and run `python3 pocs/hyperwords/vocabulary.py < traces.jsonl`. Inputs are JSON lines with `name`, `prompt` and `output` fields, with the latter two containing token ID arrays. Replay uses the original [Qwen4 prompts and serial continuations](#reproducing-the-qwen4-runs) and [three long traces](#qwen4-hyperwords-over-long-continuations), 4096 retained tokens and a ceiling of eight. Each draft can see only the committed prefix and a sampled token. Advance by one plus the matched count, plus a further step on partial rejection for the Qwen4 checkpoint path. All 36 sets of counts agreed between the Python and C++ experiments.
+
+Each cell gives accepted IDs / proposed IDs / drafts with one or more rejected IDs. C++ and numbered tests use 65536 recorded IDs each with eight reserved as the prompt. The code and story traces use 3072 and 1536 generated IDs respectively. The story is the original serial continuation, which can differ from a fresh run with speculation.
+
+| Policy | Generated code | Story | C++ source | Numbered tests |
+|---|---:|---:|---:|---:|
+| Widest joined phrase | 1885/2348/229 | 362/613/133 | 12084/35911/9516 | 41806/63363/7597 |
+| Longest left match of at least four IDs | 1437/1723/164 | 478/858/66 | 14243/47801/5582 | 34880/46311/4053 |
+| Agreement of two most recent sources | 2132/2188/56 | 427/508/37 | 13411/24553/4013 | 48143/50338/2160 |
+| Agreement of two best left matches | 2131/2143/12 | 468/559/35 | 13958/24289/3699 | 47826/48885/1027 |
+| Agreement with joined fallback when sparse | 2124/2323/44 | 498/639/57 | 15414/28111/4718 | 47823/49060/1059 |
+| Joined fallback when sparse or overlapping | 2125/2338/49 | 494/641/61 | 15315/28809/4959 | 47785/49275/1106 |
+
+The longest-match rule alone produced 47801 proposals on C++ source, of which only 14243 matched. Agreement alone minimized code rejections but discarded useful words in sparse contexts. The unrestricted hybrid treated nearby overlapping views of a repeated run as separate examples and lost the learned word at a transition. Requiring disjoint spans restored the original learned word in the run-boundary tests. On the 65536-ID periodic trace both the original and disjoint policies accepted all 58225 proposals. On the 1536-ID generated cycle they accepted all 1355 and 1354 proposals respectively.
+
+The compact version adds one 16-bit link per retained token. The context record stays eight bytes on x86-64 by using 15 bits for the limit and one for the skip flag. The default arrays grow from 192 to 200 KiB per slot. At 32768 tokens they grow from 1536 to 1600 KiB. This excludes allocator overhead. The ranking visits at most eight starts and checks at most 30 extra IDs per start, then checks at most K IDs for agreement. Hash probes, retained-prefix comparison and periodic rebuilding remain separate costs. The last two still depend on history size.
+
+The number of occurrences mattered more than the maximum suffix length on these traces. In the disjoint Python policy, reducing the occurrence deque from eight entries to four raised partial or full rejections on numbered tests from 1106 to 2318 despite accepting 94 more IDs. C++ source lost 215 accepted IDs. Reducing the maximum suffix match from 32 to 16 or eight with the full deque left five traces unchanged. On C++ source the accepted counts were 15315, 15314 and 15313 respectively. Eight sources and a 32-ID bound are tested limits, with no claim of optimality.
+
+I also timed just the C++ replay loop on logical CPU 10. It included warmup, lookup, feedback, comparing and hashing proposals and appending committed IDs. In five A-B-B-A rounds, each process replayed a trace three times. Discarding the first iteration left 20 times per version per trace. Median nanoseconds per output ID rose from 82.3 to 90.0 for code, 82.5 to 109.8 for prose, 34.0 to 56.5 for the short cycle, 367.7 to 493.0 for C++ source, 256.5 to 291.0 for numbered tests and 192.9 to 239.6 for the long cycle. These costs include no model inference. The new selection adds CPU work, especially on repetitive inputs, and needs to save enough target work to pay for it.
+
+### Matched CPU measurements
+
+A used the adaptive hyperword source from `e023062`. B used the disjoint policy in `e5b5a7f`. Both versions used the same CMake Release flags and the same remaining objects. B came directly from the build. For A, only the hyperword object was replaced before relinking. An early prototype explicitly used C++17 while the Release compiler default was GNU C++20. The results below use GNU C++20 throughout. These comparisons isolate draft selection. Both servers loaded the same weights and used private sockets on tmpfs. For each model the harness waited until other llama processes used less than 0.05 of one core and the whole host used less than one core over three seconds before launch. The harness checked the loaded library paths, warmed each server with one 16-token completion and sent one request at a time. Each measured request had zero cached tokens. Early timings collected while a second service could have been active were discarded. During the reruns the other llama processes remained resident. The harness sampled their user and system ticks from `/proc` around every completion.
+
+The host was an AMD EPYC 7D12 with NPS4, Linux 7.3.9-arch1-1, native AVX2 Release build and GCC 16.2.1. Use the Qwen4 35B-A3B Q4_K_M weights from the [previous run](#reproducing-the-qwen4-runs) and Qwen2.5-1.5B-Instruct-Q4_K_M from the launcher. For each model start A and B using the corresponding build and socket. Run the models separately.
+
+```bash
+args=(--offline --no-mmproj --no-ui --threads-http 2 --host "$socket" -c 4096 -np 1 -ngl 0 --no-warmup
+      --spec-type hyperword --spec-hyperword-history 4096 --spec-draft-n-max 8)
+# Qwen4
+OMP_NUM_THREADS=32 GGML_CPU_NUMA_EXPERTS=1 nice -n 12 numactl --interleave=1,2 \
+    "$server" -m "$model" "${args[@]}" -t 32 -tb 32 --numa distribute --load-mode none
+# Qwen2.5
+OMP_NUM_THREADS=16 nice -n 12 numactl --interleave=1,2 \
+    "$server" -m "$model" "${args[@]}" -t 16 -tb 28
+```
+
+Use the [same warmup, code, cycle and prose prompts](#reproducing-the-qwen4-runs) and tokenization. JSON was a separate prompt outside the replay experiment.
+
+```python
+records = 'Complete the following list, increasing the numeric ID by one per record.\n[\n'
+records += ''.join('  {"item": ' + str(i) + ', "status": "ready", "active": true, "unit": "ms"},\n' for i in range(7))
+records += '  {"item": 7,'
+cases = [(code, 512), (records, 320), (cycle, 192), (prose, 192)]
+```
+
+Send each ID array to `/completion` with `temperature=0`, `seed=42`, `return_tokens=true`, `stream=false`, `ignore_eos=true`, `cache_prompt=false` and the indicated `n_predict`. For Qwen4 run A then B for each short case, then B then A in reverse case order. For Qwen2.5 swap A and B in that schedule. For long Qwen4 code, start fresh servers and run one pair A then B. Allow 250 ms before each request. Rates use `predicted_per_second`. The time column includes prompt evaluation and measures the entire completion request. Each short case gave the same acceptance counts in both repeats of a given version. Changes use unrounded mean rates.
+
+| Model, workload, generated IDs | A t/s | B t/s | Mean t/s | Change | Mean seconds | Accepted/proposed |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen4 code 512 | 21.89, 21.92 | 28.78, 28.88 | 21.91 to 28.83 | +31.61% | 24.54 to 18.95 | 250/336 to 334/386 |
+| Qwen4 JSON 320 | 27.36, 27.35 | 36.58, 36.53 | 27.35 to 36.55 | +33.65% | 13.46 to 10.52 | 198/226 to 243/245 |
+| Qwen4 cycle 192 | 46.21, 46.18 | 45.91, 45.82 | 46.19 to 45.87 | -0.71% | 4.79 to 4.82 | 160/160 to 159/159 |
+| Qwen4 prose 192 | 16.88, 16.88 | 16.77, 16.78 | 16.88 to 16.77 | -0.63% | 11.94 to 12.01 | 2/2 to 2/2 |
+| Qwen2.5 code 512 | 77.66, 77.86 | 95.56, 96.14 | 77.76 to 95.85 | +23.26% | 6.89 to 5.64 | 259/353 to 329/395 |
+| Qwen2.5 JSON 320 | 97.80, 97.88 | 119.65, 120.35 | 97.84 to 120.00 | +22.64% | 3.76 to 3.14 | 202/232 to 241/243 |
+| Qwen2.5 cycle 192 | 52.41, 52.57 | 53.50, 53.46 | 52.49 to 53.48 | +1.90% | 3.82 to 3.74 | 30/95 to 30/67 |
+| Qwen2.5 prose 192 | 59.46, 59.19 | 64.09, 64.13 | 59.32 to 64.11 | +8.07% | 3.37 to 3.13 | 45/68 to 58/69 |
+| Qwen4 code 3072 | 23.30 | 29.27 | 23.30 to 29.27 | +25.63% | 133.05 to 106.15 | 1885/2348 to 2125/2338 |
+
+All 17 paired completions returned identical ID arrays, covering 7936 compared positions. Both long answers also matched the earlier serial trace. Maximum CPU use by other llama processes averaged over any one request was 0.0032 of one core. The two short repeats and single long pair on this host establish no general speed guarantee. In particular Qwen4 prose barely used the dictionary and the short cycle lost one accepted ID. Generation can change on other inputs when a different batch shape changes a target decision.
+
+The long code replay explains the difference. The original implementation proposed 2348 tokens in 604 drafts. The new one proposed 2338 in 435 drafts. Of these drafts, 229 and 49 respectively needed at least one correction. For a draft of width `w` with `k` accepted tokens, the [Qwen4 checkpoint path](tools/server/server-context.cpp) processes `1 + w` rows for verification and a further `2 + k` rows when `k < w`. These replay counts estimate 4131 versus 3395 rows, including calls with no proposal. The estimate assumes a fixed target continuation and the checkpoint path on a miss. It illustrates how a similar number of proposed tokens can cost less to verify. Other backends can roll back without replay.
+
+Use the [existing hyperword flags](docs/speculative.md#experimental-graph-words-hyperword) to try the policy. There is no separate training step or shared corpus. The selection rule cannot learn across unrelated requests, find arbitrarily old matches or predict a changed variable solely from a repeated prefix. The launcher retains its presets because these cases compare two hyperword policies. They do not rank all speculative methods.
