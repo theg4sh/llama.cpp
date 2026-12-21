@@ -175,14 +175,15 @@ Rocq/Coq specifications cover [routing, block order and slot reuse](tests/CpuKer
 
 | Proof suite | Pairs per solver | Scope |
 | --- | ---: | --- |
-| [Decode and scheduling](tests/DecodeKernels.smt2) | 6 | Worker placement, backoff, expert rotation, signed Q4_0 arithmetic |
-| [Syscalls](tests/CpuSyscalls.smt2) | 4 | Barrier generations, publication and incomplete page-hint retries, checked before the runtime changes |
+| [Decode and scheduling](tests/DecodeKernels.smt2) | 11 | CPU mask inheritance, worker placement, backoff, expert rotation, signed Q4_0 arithmetic, n-gram hit limits and host min-p filtering |
+| [Syscalls](tests/CpuSyscalls.smt2) | 5 | Barrier generations, publication, partial page hints and progress after a failed retry |
+| [AVX BF16 accumulator](tests/Bf16Accumulator.smt2) | 1 | IEEE floating-point equivalence of assigning the block sum and adding it to a zero accumulator, including signed zeros |
 | [x86 kernels](tests/CpuKernels.smt2) | 29 | Packed codes, signed products, saturation, scales and minima, lane order, input addresses, BF16 and F32 indexing, Q2_K shift schedules and Q4_K shuffle limits, full-range Q8_0 reconstruction, lookahead bounds, cache lines, overlapping Q4_K loads and scale decoding, SSSE3 pair and tail bounds |
 | [Page faults](tests/PageFaults.smt2) | 6 | Page coverage and merging, incomplete replies, first use without eviction, page counts and batch size limits |
 | [Inference data](tests/InferenceData.smt2) | 30 | CPU grouping across populated and memoryless nodes, packed row sizes, row callbacks, NUMA partitions, draft verification, expert windows, Q4_0 crossings, private activations, routing, workspace, routed counts, split KV traversal, file and view bounds, transfer ownership, rollback, output addresses, cache lines, setup cost and destination width |
 | [Hyperword replay and drafting](tests/Hyperword.smt2) | 11 | Reference packing, overlapping copies, bounded drafts, collision probes, stack coverage, progress, in-place compaction, history eviction, table capacity, context offsets and adaptive limits |
 
-Both solvers passed all 86 pairs, including the [incremental dictionary checks](RESEARCH_HISTORY.md#persistent-hyperword-dictionaries-on-qwen4). Rocq checked `CpuKernels.v`, `DecodeKernels.v`, [PageFaults.v](tests/PageFaults.v), [InferenceData.v](tests/InferenceData.v) and [Hyperword.v](tests/Hyperword.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
+Both solvers passed all 93 pairs, including the [incremental dictionary checks](RESEARCH_HISTORY.md#persistent-hyperword-dictionaries-on-qwen4). Rocq checked `CpuKernels.v`, `DecodeKernels.v`, [PageFaults.v](tests/PageFaults.v), [InferenceData.v](tests/InferenceData.v) and [Hyperword.v](tests/Hyperword.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
 
 **[Production AVX2 kernels](RESEARCH_HISTORY.md#production-avx2-kernels-2026-12-20).** The following changes require no flags. The speed figures compare paired runs on the EPYC host. The research log gives separate stock benchmark results.
 

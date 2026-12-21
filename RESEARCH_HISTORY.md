@@ -1350,7 +1350,7 @@ To repeat on a system with Python wheels for both solvers, use a tmpfs directory
     python3 -m venv "$work/venv"
     bin="$work/venv/bin"
     "$bin/python" -m pip install --no-cache-dir --only-binary=:all: z3-solver==4.16.0.0 bitwuzla==0.11.1
-    for spec in DecodeKernels:6 CpuSyscalls:4 CpuKernels:29 PageFaults:6 InferenceData:30; do
+    for spec in DecodeKernels:11 CpuSyscalls:5 CpuKernels:29 PageFaults:6 InferenceData:30 Hyperword:11 Bf16Accumulator:1; do
         proof=tests/${spec%:*}.smt2
         pairs=${spec#*:}
         timeout 135 "$bin/z3" "$proof" >"$work/z3"
@@ -2807,3 +2807,15 @@ Warmup moves dictionary construction into prompt handling. These measurements sh
 The fixed story run reproduced the earlier text and all 1,536 IDs from the non-streaming response. The old stream delivered 1,402 IDs. The [streaming fix](tools/server/server-context.cpp) returned both IDs `[25677, 232]` in all 134 events that encoded a space followed by U+1F60A. Concatenate the ID arrays through the final event.
 
 The [completion regression](tools/server/tests/unit/test_completion.py) forces a multi-token character and a limit inside it. In a separate Qwen4 check I forced ASCII, U+1F60A, U+20AC and U+00E9 with a grammar. Both settings of `return_tokens` gave matching streamed and non-streamed IDs at limits of 2, 3, 7, 24 and 40. When a limit cut a character, the stream withheld unfinished text and returned pending IDs in the final event. The non-streaming JSON represented the incomplete bytes as U+FFFD. The completed text matched exactly.
+
+## CPU mask and sampling review, 2026-12-21
+
+On the EPYC 7D12, `-t 8 -tb 8 -C 0xf0f00 --cpu-strict 1 --numa distribute` reproduced a placement problem during n-gram verification. Specifying the batch thread count discarded the default mask. Even when the pool had a mask, automatic NUMA placement could overwrite it. The [parser](common/common.cpp) now resolves masks and strict placement independently of the thread count. The [CPU backend](ggml/src/ggml-cpu/ggml-cpu.c) honors explicit worker masks across single-worker and parallel graphs.
+
+In separate CPU-only server runs with Qwen4 35B-A3B and Qwen2.5 1.5B Q4_K_M, workers used CPUs 8-11 and 16-19 without a separate batch mask. Qwen4 used `GGML_CPU_NUMA_EXPERTS=1` on memory nodes 1 and 2. With `ngram-map-k`, key and draft lengths of 4, minimum hits 1, temperature 0.55, min-p 0.05 and seed 77, both accepted 18 of 18 drafts on a repeated counting prompt. Qwen4 returned the same 24 token IDs as the run with `-Cb 0xf0f00 --cpu-strict-batch 1`. This checks placement and output on a short prompt. It does not measure throughput.
+
+Z3 and Bitwuzla each passed 93 witness and counterexample pairs. Both detected eight isolated changes to the formulas, covering batch inheritance, NUMA mask precedence, reading an unfilled expert CPU list, threshold overflow, hit-count saturation, min-p with zero minimum, a skipped prefetch suffix and the sign of the BF16 accumulator's initial zero. The [floating-point check](tests/Bf16Accumulator.smt2) starts at the final AVX lane and excludes NaN payloads and exception flags.
+
+For the prefetch fallback, two successive calls each requested five disjoint single-page ranges. In 24 Linux syscall traces, injected short byte counts, interrupted or unavailable batch calls and failed individual hints exercised range order, subsequent batching and warning counts. A short count alone leaves batching enabled for the next call. Even if an individual hint fails, later ranges still receive a hint.
+
+The Release build passed 81 of 81 CTests. The OpenMP and pthread builds each passed the strict and shared CPU mask checks plus 80 routing cases in `test-tiled-mulmat --numa`. The AVX BF16 dot product matched scalar sums for 140 lengths using unaligned, exactly representable inputs.

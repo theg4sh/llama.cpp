@@ -187,8 +187,8 @@ All five [launcher presets](run-fastest.sh) resolved their local model files. Th
 |---|---:|
 | Release tests | 81/81 passed |
 | CPU `MUL_MAT_ID` tests | 1,838/1,838 passed |
-| Z3 proof pairs on `mz32-devel` | 86/86 passed |
-| Bitwuzla proof pairs on `mz32-devel` | 86/86 passed |
+| Z3 proof pairs on `mz32-devel` | 93/93 passed |
+| Bitwuzla proof pairs on `mz32-devel` | 93/93 passed |
 | Hyperword specification and generated cases | Rocq verified 2,044 binary cases and 4 clipping cases without axioms |
 | Rocq kernel and memory modules | 4 verified without axioms |
 | Native NUMA routing cases | 80/80 per tested mask |
