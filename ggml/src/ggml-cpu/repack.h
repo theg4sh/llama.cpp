@@ -45,6 +45,21 @@ using block_q8_0x4 = block<8, 4>;
 using block_q8_0x8 = block<8, 8>;
 using block_q8_0x16 = block<8, 16>;
 
+#if defined(GGML_REPACK_Q4_0_GROUPED)
+// Four adjacent blocks share a 64-byte scale header. Each 32-byte payload contains eight output lanes.
+struct block_q4_0x8x4 {
+    ggml_half d[4][8];
+    uint32_t qs[4][4][8];
+};
+static_assert(offsetof(block_q4_0x8x4, qs) == 64 && sizeof(block_q4_0x8x4) == 4 * sizeof(block_q4_0x8));
+void ggml_gemv_q4_0_grouped(int n, float * s, const void * vx, const void * vy, int nc);
+void ggml_gemm_q4_0_grouped(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+#endif
+
+#if defined(__AVX2__)
+void ggml_gemv_q4_K_8x8_one(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nc);
+#endif
+
 struct block_q4_Kx8 {
     ggml_half d[8];      // super-block scale for quantized scales
     ggml_half dmin[8];   // super-block scale for quantized mins

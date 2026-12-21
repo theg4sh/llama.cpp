@@ -67,10 +67,17 @@ extern ggml_fp16_t ggml_table_gelu_quick_f16[1 << 16];
 // fundamental operations
 //
 
-void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc);
-void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc);
+#if defined(__AVX2__) && !defined(__AVX512F__)
+void ggml_gemv_f32_avx2(int n, float * GGML_RESTRICT s, const char * GGML_RESTRICT vx, size_t stride,
+                        const void * GGML_RESTRICT vy, int64_t rows);
+void ggml_gemv_bf16_avx2(int n, float * GGML_RESTRICT s, const char * GGML_RESTRICT vx, size_t stride,
+                         const void * GGML_RESTRICT vy, int64_t rows);
+#endif
+
+void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 void ggml_vec_dot_f16(int n, float * GGML_RESTRICT s, size_t bs, ggml_fp16_t * GGML_RESTRICT x, size_t bx, ggml_fp16_t * GGML_RESTRICT y, size_t by, int nrc);
-void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_fp16_t * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc);
+void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
 void ggml_vec_silu_f32(const int n, float * y, const float * x);
 ggml_float ggml_vec_cvar_f32(const int n, float * y, const float * x, const float mean); //it will also center y ( y = y - mean )
@@ -1757,7 +1764,22 @@ inline static void ggml_vec_norm_inv_f32(const int n, float * s, const float * x
 inline static void ggml_vec_argmax_f32(const int n, int * s, const float * x) {
     float max = -INFINITY;
     int idx = 0;
-    for (int i = 0; i < n; ++i) {
+    int i = 0;
+#if defined(__AVX__)
+    for (; i <= n - 16; i += 16) {
+        const __m256 best = _mm256_set1_ps(max);
+        const __m256 lo = _mm256_cmp_ps(_mm256_loadu_ps(x + i),     best, _CMP_NLT_UQ);
+        const __m256 hi = _mm256_cmp_ps(_mm256_loadu_ps(x + i + 8), best, _CMP_NLT_UQ);
+        // Keep the scalar order for ties and unordered comparisons.
+        if (_mm256_movemask_ps(_mm256_or_ps(lo, hi)) != 0) {
+            for (int j = i; j < i + 16; ++j) {
+                max = MAX(max, x[j]);
+                if (max == x[j]) { idx = j; }
+            }
+        }
+    }
+#endif
+    for (; i < n; ++i) {
         max = MAX(max, x[i]);
         if (max == x[i]) { idx = i; }
     }

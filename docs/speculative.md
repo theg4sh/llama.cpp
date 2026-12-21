@@ -177,6 +177,47 @@ See:
 
 - #30506
 
+### Experimental graph words (`hyperword`)
+
+```sh
+llama-server -m model.gguf --spec-type hyperword --spec-draft-n-max 8
+```
+
+This opt-in drafter learns variable-length words from the last 512 committed prompt tokens in each slot. It needs no draft model. Each token starts as a leaf. When the same adjacent pair of stack entries occurs again, the drafter joins them into a reusable word. A word can itself be a child of a later join. Every join consumes a stack entry, so the window bounds the work and storage even for runs of one repeated token.
+
+Given the last prompt token and the newly sampled token, the drafter selects the longest word previously observed just after that two-token context. The latest occurrence wins ties. The drafter expands this one word in order up to the configured and per-request limits. With no match it leaves the draft empty. Rebuilding the graph on each request for a draft keeps rejected history and other slots out of the dictionary.
+
+Only ordinary vocabulary IDs reach the target. It can verify multiple positions in one batch. The graph lives in the drafter and leaves GGUF weights, vocabulary and KV positions unchanged. Low acceptance or graph construction costs can make this slower than serial decoding.
+
+When the unified KV cache fills, the server can pause a text request and retain the prompt for recomputation. In hyperword mode it packs that replay buffer in blocks of at most 512 IDs. Each final stack entry is one 32-bit literal or a backward distance and length. The earlier phrase already occurs in the decoded prefix, so the buffer needs no separate dictionary. Blocks with no repeated pair use one literal per token. Invalid IDs cause a raw fallback for the whole prompt.
+
+The scheduler always counts original positions. Resumption expands the buffer once before ordinary decoding, including copies that overlap their source. This saves host storage while paused. It does not reduce the active KV allocation. During generation the same scan uses a fixed table with exact pair comparison and copies a selected word directly from its occurrence.
+
+#### Checking the hyperword implementation
+
+Run from the repository root. The [test](../tests/test-hyperword.cpp) uses a locally generated two-layer fixture. Coq is optional for building and running llama.cpp.
+
+```sh
+cmake -S . -B build -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF
+cmake --build build -j 4 --target test-llama-archs test-hyperword llama-server llama-cli
+ctest --test-dir build -R '^test-hyperword$' --output-on-failure
+```
+
+The [executable specification](../tests/Hyperword.v) proves lossless stack compression, ordered bounded expansion, sequential equivalence for compositional actions, and the origin and length of drafts. The verification theorem shows that the tokens returned by one match-based verification step form a nonempty prefix of serial output for any proposed word. This requires identical target decisions for the same accepted prefix in batch and serial execution. Floating-point differences, synthetic acceptance, and the implementation of the backend are outside that theorem.
+
+To compare C++ results against the specification with Coq 8.18, generate equations from the built test and check them in a separate directory.
+
+```sh
+mkdir -p build/proof
+cp tests/Hyperword.v build/proof/
+build/bin/test-hyperword --coq > build/proof/Cases.v
+(cd build/proof && coqc -q Hyperword.v && coqc -q Cases.v && coqchk -silent -o Hyperword Cases)
+```
+
+[Hyperword.smt2](../tests/Hyperword.smt2) checks reference and probe arithmetic, copy indices, stack coverage, clipping, target progress and in-place compaction. Run the file in Z3 and Bitwuzla. Each solver should give seven alternating sat and unsat pairs. In Rocq, `Packed.prompt_exact` checks expansion of legal references. The `Packed.scan_replay` theorem proves the scan has an earlier source for every final join and can reconstruct the whole prompt using one item per final stack entry. The native tests cover collisions, overlapping repeats, incompressible prompts, negative IDs, block boundaries, slot reuse and double expansion.
+
+The equations cover all nonempty binary prompts up to length nine with either next token, plus four clipping cases. This is a finite comparison with the C++ program. The universal proofs apply to the Coq definitions.
+
 ### n-gram Cache (`ngram-cache`)
 
 An n-gram is a sequence of n tokens. The n-gram cache implementation maintains statistics about short n-gram sequences.
@@ -194,7 +235,7 @@ An example to use this approach can be the rewriting of source code by a LLM.
 
 #### n-gram Map (`ngram-simple`)
 
-This implementation looks for the last n-gram in history that matches the current n-gram and creates a draft using the m tokens following the matched n-gram. It is the simplest self-speculative approach with minimal overhead.
+This mode searches backward for the current key. It counts matches with at least the smaller of N and M tokens following the key. Once it finds `--spec-ngram-simple-min-hits` matches, it drafts up to M tokens from the nearest eligible match.
 
 ```
 llama-server [...] --spec-type ngram-simple --spec-draft-n-max 64
@@ -202,9 +243,7 @@ llama-server [...] --spec-type ngram-simple --spec-draft-n-max 64
 
 #### n-gram Map Key (`ngram-map-k`)
 
-This implementation looks for the current n-gram of size n (called the _key_) in the token history. If the key n-gram is followed by the same m tokens (called the _mgram_) multiple times, it creates a draft using these m tokens. This approach requires a minimum number of occurrences (argument `--spec-ngram-map-k-min-hits`, default is 1) before generating drafts.
-
-The number of accepted tokens is stored for each used n-gram.
+The map indexes each occurrence of a key with a complete continuation of length M. The key must occur at least `--spec-ngram-map-k-min-hits` times (default 1). The continuations can differ. The draft uses the latest complete prompt occurrence, or the first indexed occurrence in generated text.
 
 **Example:**
 ```
@@ -213,9 +252,11 @@ llama-server [...] --spec-type ngram-map-k --spec-draft-n-max 64
 
 #### n-gram Map Key-4-Values (`ngram-map-k4v`)
 
-This experimental implementation looks for the current n-gram of size n (called the _key_) in the token history. For each key, up to four _values_ (n-grams of size m, called _mgrams_) are tracked. An internal statistic counts the occurrences of each mgram after the key n-gram. If one mgram is significantly more frequent than the others, it is used as the draft.
+This mode tracks up to four distinct continuations per key. After `--spec-ngram-map-k4v-min-hits` complete occurrences of the key, it drafts the most common tracked continuation if it occurs at least twice as often as all alternatives combined.
 
-The number of accepted tokens is stored for each used n-gram.
+Both modes use a bounded, four-way hash table. A full bucket can skip a new key. Lookups compare the full token sequence before drafting. A new prompt starts a fresh index.
+
+Both maps shorten a partially accepted draft to the accepted prefix on the next match. After a full rejection they retry with one token. When fewer than half the tokens are accepted for three consecutive drafts, the sequence-wide limit halves on each further poor result, starting with the third. A fully accepted draft doubles the sequence limit and allows the matching continuation to grow to twice the accepted length, capped at M.
 
 **Example:** Server options to be used if there are a lot of longer repetitions.
 ```

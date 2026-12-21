@@ -142,6 +142,7 @@ struct llama_vocab {
     llama_token byte_to_token(uint8_t ch)     const;
 
     llama_token text_to_token(const std::string & text) const;
+    llama_token text_to_token(std::string_view text) const;
 
     const token_data & get_token_data(llama_token id) const;
 

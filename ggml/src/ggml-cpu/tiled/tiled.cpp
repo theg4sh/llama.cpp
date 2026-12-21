@@ -399,7 +399,8 @@ static void tiled_unpack_src0(const block_iq3_xxs * rows, int64_t row_stride, in
             uint64_t g[4];
             uint8_t signs4[4];
             for (int ib32 = 0; ib32 < QK_K / 32; ib32++) {
-                const uint32_t aux32 = *(const uint32_t *) (scales_and_signs + 4 * ib32);
+                uint32_t aux32;
+                memcpy(&aux32, scales_and_signs + 4 * ib32, sizeof(aux32));
                 tile->scales[s_off + ib32] = (int32_t) (2 * (aux32 >> 28) + 1);
                 for (int l = 0; l < 4; l++) {
                     // bytes 8*l .. 8*l+7: low entry e1 (4 values) then high entry e2 (4 values)
@@ -500,7 +501,8 @@ static void tiled_unpack_src0(const block_iq1_m * rows, int64_t row_stride, int 
             const int s_off = r * nb_stride + slab * NB;
             const block_iq1_m & x = rows[r * row_stride + slab];
 
-            const uint16_t * sc = (const uint16_t *) x.scales;
+            uint16_t sc[4];
+            memcpy(sc, x.scales, sizeof(sc));
             iq1m_scale_t scale;
             scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
             tile->d[d_off] = ggml_fp16_to_fp32(scale.f16) * 0.125f;
@@ -581,7 +583,7 @@ static bool ggml_tiled_matmul_enabled(void) {
 }
 
 // GGML_CPU_TILED_MM_FORCE: test/bench only, take the tiled path even when unprofitable
-static bool ggml_tiled_matmul_forced(void) {
+bool ggml_tiled_matmul_forced(void) {
     static bool forced = false;
     static std::once_flag flag;
     std::call_once(flag, []() {
@@ -648,16 +650,25 @@ static bool ggml_tiled_supported(const ggml_tensor * dst) {
 #endif
 
 // per-thread workspace slot size (0 when tiled is disabled or unsupported on this arch)
-static size_t ggml_tiled_ws_size(void) {
+size_t ggml_tiled_ws_size(void) {
     if (!ggml_tiled_matmul_enabled()) {
         return 0;
     }
     return TILED_WS_SLOT; // clean 512KB slot, rounded up from sizeof(tiled_ws)
 }
 
+static bool ggml_tiled_min_batch(int64_t rows) {
+    return rows >= 8 || ggml_tiled_matmul_forced();
+}
+
 size_t ggml_tiled_wdata_size(int n_tasks, struct ggml_tensor * dst) {
     if (! ggml_tiled_supported(dst)) {
         return 0; // unsupported, don't allocate
+    }
+    // All slots can route to the same expert, even for one token.
+    const int64_t rows = dst->op == GGML_OP_MUL_MAT_ID ? ggml_nelements(dst->src[2]) : dst->src[1]->ne[1];
+    if (!ggml_tiled_min_batch(rows)) {
+        return 0;
     }
     return 64 + n_tasks * ggml_tiled_ws_size();  // 64 for alignment plus one 512KB slot per thread
 }
@@ -1201,11 +1212,6 @@ static bool ggml_tiled_matmul_type_dispatch(const struct ggml_compute_params * p
         default:
             return false;
     }
-}
-
-static bool ggml_tiled_min_batch(int64_t rows) {
-    //  Profitable at rows >= 8, take even when unprofitable if we're forced
-    return rows >= 8 || ggml_tiled_matmul_forced();
 }
 
 // tiled K-quant matmul; returns true if the op was computed here,

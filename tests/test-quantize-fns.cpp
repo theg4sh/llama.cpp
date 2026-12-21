@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <math.h>
 #include <stdio.h>
@@ -54,7 +55,7 @@ static float array_rmse(const float * a1, const float * a2, size_t n) {
 
 // Total quantization error on test data
 static float total_quantization_error(const ggml_type_traits * qfns, const ggml_type_traits_cpu * qfns_cpu, size_t test_size, const float * test_data) {
-    std::vector<uint8_t> tmp_q(2*test_size);
+    std::vector<uint8_t> tmp_q(test_size / qfns->blck_size * qfns->type_size);
     std::vector<float> tmp_out(test_size);
 
     qfns_cpu->from_float(test_data, tmp_q.data(), test_size);
@@ -64,7 +65,7 @@ static float total_quantization_error(const ggml_type_traits * qfns, const ggml_
 
 // Total quantization error on test data
 static float reference_quantization_error(const ggml_type_traits * qfns, const ggml_type_traits_cpu * qfns_cpu, size_t test_size, const float * test_data) {
-    std::vector<uint8_t> tmp_q(2*test_size);
+    std::vector<uint8_t> tmp_q(test_size / qfns->blck_size * qfns->type_size);
     std::vector<float> tmp_out(test_size);
     std::vector<float> tmp_out_ref(test_size);
 
@@ -131,6 +132,36 @@ static float dot_product_error(const ggml_type_traits_cpu * qfns_cpu, ggml_type 
     };
 
     return std::max({err(result[0], ref00), err(result[1], ref10), err(result[bs], ref01), err(result[bs + 1], ref11)});
+}
+
+template<typename T>
+static int test_cpu_row_callbacks(ggml_type type, void (*convert)(const float *, T *, int64_t)) {
+    const auto * traits = ggml_get_type_traits_cpu(type);
+    constexpr int n = 33;
+    float input[n];
+    for (int i = 0; i < n; ++i) {
+        input[i] = (float) (i % 7 - 3);
+    }
+
+    T expected[n + 1], actual[n + 1];
+    memset(expected, 0x55, sizeof(expected));
+    memset(actual,   0x55, sizeof(actual));
+    convert(input, expected, n);
+    traits->from_float(input, actual, n);
+    if (memcmp(expected, actual, sizeof(actual)) != 0) {
+        fprintf(stderr, "%s: row conversion or padding mismatch\n", ggml_type_name(type));
+        return 1;
+    }
+    if (type != GGML_TYPE_I32) {
+        const void * rhs = type == GGML_TYPE_BF16 ? (const void *) expected : (const void *) input;
+        float result = 0.0f;
+        traits->vec_dot(n, &result, 0, actual, 0, rhs, 0, 1);
+        if (result != dot_product(input, input, n)) {
+            fprintf(stderr, "%s: row dot product mismatch\n", ggml_type_name(type));
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static int test_vec_dot_f32(bool verbose) {
@@ -303,6 +334,135 @@ static int test_f8_e4m3(bool verbose) {
     return num_failed;
 }
 
+static int test_vec_dot_q2_K() {
+    const auto * weights = ggml_get_type_traits_cpu(GGML_TYPE_Q2_K);
+    const auto * input = ggml_get_type_traits_cpu(weights->vec_dot_type);
+    const int n = ggml_blck_size(GGML_TYPE_Q2_K);
+    std::vector<float> x(n), y(n);
+    std::vector<uint8_t> qx(ggml_row_size(GGML_TYPE_Q2_K, n));
+    std::vector<uint8_t> qy(ggml_row_size(weights->vec_dot_type, n));
+
+    // Vary the scale and minimum every 16 values and rotate the codes across packed fields.
+    for (int i = 0; i < n; ++i) {
+        const int scale = 1 + (i / 16) % 15;
+        const int code = (i / 2 + i / 32) % 4;
+        x[i] = float(scale * (code - scale % 2));
+    }
+    weights->from_float(x.data(), qx.data(), n);
+    ggml_get_type_traits(GGML_TYPE_Q2_K)->to_float(qx.data(), x.data(), n);
+
+    // Two adjacent maxima in the top field would saturate a dot product on unshifted bytes.
+    for (int i = 0; i < n; i += 2) {
+        for (float value : { -127.0f, 127.0f }) {
+            y[i] = y[i + 1] = value;
+            input->from_float(y.data(), qy.data(), n);
+            float actual = INFINITY;
+            weights->vec_dot(n, &actual, 0, qx.data(), 0, qy.data(), 0, 1);
+            const float expected = (x[i] + x[i + 1]) * value;
+            if (!(std::fabs(actual - expected) <= 1e-5f * std::max(1.0f, std::fabs(expected)))) {
+                printf("Q2_K dot product failed at pair %d with input %g: %g vs %g\n", i / 2, value, actual, expected);
+                return 1;
+            }
+        }
+        y[i] = y[i + 1] = 0.0f;
+    }
+    return 0;
+}
+
+static int test_vec_dot_q4_0_short_rows() {
+    const auto * weights = ggml_get_type_traits_cpu(GGML_TYPE_Q4_0);
+    const auto * input = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+    const int block = ggml_blck_size(GGML_TYPE_Q4_0);
+    for (int blocks = 1; blocks <= 5; ++blocks) {
+        const int n = blocks * block;
+        std::vector<float> x(n), y(n);
+        std::vector<uint8_t> qx(ggml_row_size(GGML_TYPE_Q4_0, n));
+        std::vector<uint8_t> qy(ggml_row_size(GGML_TYPE_Q8_0, n));
+        float expected = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            // Including -8 and 127 in each block makes both scales exactly one.
+            x[i] = (i + i / block) % 16 - 8;
+            y[i] = i % block == 0 ? 127 : (i * 43) % 255 - 127;
+            expected += x[i] * y[i];
+        }
+        weights->from_float(x.data(), qx.data(), n);
+        input->from_float(y.data(), qy.data(), n);
+        float actual = INFINITY;
+        weights->vec_dot(n, &actual, 0, qx.data(), 0, qy.data(), 0, 1);
+        if (actual != expected) {
+            printf("Q4_0 dot product failed for %d blocks: %g vs %g\n", blocks, actual, expected);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int test_vec_dot_q8_0_endpoints() {
+    const auto * traits = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+    const int n = ggml_blck_size(GGML_TYPE_Q8_0);
+    const size_t size = ggml_type_size(GGML_TYPE_Q8_0);
+    const ggml_fp16_t d = ggml_fp32_to_fp16(1.0f);
+    std::vector<uint8_t> x(2 * size), y(2 * size);
+
+    // Supply raw bytes because the activation quantizer normally avoids -128.
+    for (int i = 0; i < 2; ++i) {
+        std::memcpy(x.data() + i * size, &d, sizeof(d));
+        std::memcpy(y.data() + i * size, &d, sizeof(d));
+    }
+    for (int a : { -128, -127, -1, 0, 1, 127 }) {
+        for (int b : { -128, -127, 0, 127 }) {
+            for (int i = 0; i < 2; ++i) {
+                std::memset(x.data() + i * size + sizeof(d), a, n);
+                std::memset(y.data() + i * size + sizeof(d), b, n);
+            }
+            float actual = INFINITY;
+            traits->vec_dot(2 * n, &actual, 0, x.data(), 0, y.data(), 0, 1);
+            const float expected = float(2 * n * a * b);
+            if (actual != expected) {
+                printf("Q8_0 dot product failed for %d and %d: %g vs %g\n", a, b, actual, expected);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int test_packed_row_callbacks(ggml_type type, const float * input) {
+    const auto * traits = ggml_get_type_traits(type);
+    if (!traits->from_float_ref && !traits->to_float) {
+        return 0;
+    }
+
+    constexpr int blocks = 3;
+    const int64_t k = traits->blck_size;
+    const int64_t n = blocks * k;
+    const size_t bytes = ggml_row_size(type, n);
+    std::vector<uint8_t> row(bytes + 1), parts(bytes + 1);
+    row.back() = parts.back() = 0x55;
+    if (traits->from_float_ref) {
+        traits->from_float_ref(input, row.data(), n);
+        for (int i = 0; i < blocks; ++i) {
+            traits->from_float_ref(input + i*k, parts.data() + i*traits->type_size, k);
+        }
+        if (row != parts || row.back() != 0x55) {
+            fprintf(stderr, "%s: packed row or padding mismatch\n", ggml_type_name(type));
+            return 1;
+        }
+    }
+    if (traits->to_float) {
+        std::vector<float> whole(n + 1, INFINITY), split(n + 1, INFINITY);
+        traits->to_float(row.data(), whole.data(), n);
+        for (int i = 0; i < blocks; ++i) {
+            traits->to_float(row.data() + i*traits->type_size, split.data() + i*k, k);
+        }
+        if (whole != split || whole.back() != INFINITY || !std::isfinite(whole[n - 1])) {
+            fprintf(stderr, "%s: unpacked row or padding mismatch\n", ggml_type_name(type));
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int test_vec_dot_q(bool verbose) {
     int num_failed = 0;
 
@@ -333,6 +493,7 @@ static int test_vec_dot_q(bool verbose) {
         printf("Testing %s\n", ggml_type_name((ggml_type) i));
         ggml_quantize_init(ei);
 
+        num_failed += test_packed_row_callbacks(type, test_data.data());
         if (qfns_cpu->from_float && qfns->to_float) {
             const float total_error = total_quantization_error(qfns, qfns_cpu, test_size, test_data.data());
             const float max_quantization_error =
@@ -508,9 +669,16 @@ int main(int argc, char * argv[]) {
 
     int num_failed = 0;
 
+    num_failed += test_cpu_row_callbacks(GGML_TYPE_F32,  ggml_cpu_fp32_to_fp32);
+    num_failed += test_cpu_row_callbacks(GGML_TYPE_F16,  ggml_cpu_fp32_to_fp16);
+    num_failed += test_cpu_row_callbacks(GGML_TYPE_BF16, ggml_cpu_fp32_to_bf16);
+    num_failed += test_cpu_row_callbacks(GGML_TYPE_I32,  ggml_cpu_fp32_to_i32);
     num_failed += test_vec_dot_f32(verbose);
     num_failed += test_f8_e4m3(verbose);
     num_failed += test_vec_dot_q(verbose);
+    num_failed += test_vec_dot_q2_K();
+    num_failed += test_vec_dot_q4_0_short_rows();
+    num_failed += test_vec_dot_q8_0_endpoints();
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
 

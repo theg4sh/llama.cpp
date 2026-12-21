@@ -16,6 +16,7 @@
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
+#include "hyperword.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
@@ -374,7 +375,7 @@ struct server_slot {
     bool shares_cells = false;
     // KV preemption: tokens to recompute, the state to go back to and the number of releases seen when it was paused
     // the checkpoints stay valid, the recompute makes the same tokens
-    llama_tokens preempt_tokens;
+    common_hyperword_prompt preempt_tokens;
     decltype(server_prompt::checkpoints) preempt_checkpoints;
     slot_state   preempt_state = SLOT_STATE_IDLE;
     uint64_t     preempt_epoch = 0;
@@ -1390,9 +1391,9 @@ private:
             mmproj_usage_t_us = ggml_time_us() - t_start;
         }
 
-        // optionally fit mmproj memory usage
+        // optionally fit mmproj memory usage, also read by --moe-cache-fit as its margin
         // on resume params_base already holds the margin from the first load
-        if (has_mmproj && params_base.fit_params && !is_resume) {
+        if (has_mmproj && (params_base.fit_params || params_base.moe_cache_fit) && !is_resume) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
@@ -4330,8 +4331,9 @@ private:
                     }
 
                     // the recomputed tokens are not counted as prompt tokens again, they must not change the prompt timings and metrics
-                    while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch) {
-                        const llama_token cur_tok = slot.preempt_tokens[slot.prompt.n_tokens()];
+                    const auto & replay = slot.preempt_tokens.expand();
+                    while (slot.prompt.n_tokens() < (int32_t) replay.size() && batch.size() < n_batch) {
+                        const llama_token cur_tok = replay[slot.prompt.n_tokens()];
                         add_ok &= batch.add(slot.id, cur_tok, slot.prompt.tokens.pos_next(), slot.need_embd(), /* is_prompt = */ false);
                         slot.prompt.tokens.push_back(cur_tok);
                     }
@@ -5042,7 +5044,9 @@ private:
         }
 
         if (victim->state != SLOT_STATE_PREEMPTED) {
-            victim->preempt_tokens = victim->prompt.tokens.get_text_tokens();
+            const auto & types = params_base.speculative.types;
+            const bool pack = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_HYPERWORD) != types.end();
+            victim->preempt_tokens.assign(victim->prompt.tokens.get_text_tokens(), pack);
             victim->preempt_checkpoints = std::move(victim->prompt.checkpoints);
             victim->preempt_state  = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
         }
@@ -6560,7 +6564,8 @@ void server_routes::init_routes() {
             json::parse(req.body),
             meta->chat_params.tmpls.get(),
             req.files,
-            files);
+            files,
+            meta->chat_params.force_pure_content);
         SRV_DBG("%s\n", "Request converted: OpenAI Transcriptions -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         common_chat_session session;

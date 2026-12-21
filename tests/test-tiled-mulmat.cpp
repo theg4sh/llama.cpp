@@ -2,6 +2,16 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 
+#if defined(__gnu_linux__) && defined(__x86_64__)
+#include "ggml-cpu.h"
+#include <errno.h>
+#include <sched.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
+#include <initializer_list>
 #include <time.h>
 #include <math.h>
 #include <stdio.h>
@@ -376,8 +386,12 @@ static ggml_backend_buffer_type_t get_cpu_repack_buft(void) {
         return NULL;
     }
     ggml_backend_buffer_type_t * bufts = get_extra(cpu_dev);
-    // the only extra buffer type the CPU backend exposes is CPU_REPACK
-    return (bufts && *bufts) ? *bufts : NULL;
+    for (int i = 0; bufts && bufts[i]; ++i) {
+        if (strcmp(ggml_backend_buft_name(bufts[i]), "CPU_REPACK") == 0) {
+            return bufts[i];
+        }
+    }
+    return NULL;
 }
 
 struct bench_row {
@@ -388,11 +402,193 @@ struct bench_row {
     bool have_repack;
 };
 
+static void test_q4_0_reload(ggml_backend_t backend) {
+    auto buft = get_cpu_repack_buft();
+    if (!buft) {
+        return;
+    }
+    constexpr int k = 256, rows = 24;
+    ggml_context * ctx = ggml_init({ 1024*1024, nullptr, true });
+    ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, k, rows);
+    ggml_backend_buffer_t weights = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (weights && w->extra) {
+        ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * y = ggml_mul_mat(ctx, w, x);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, y);
+        ggml_backend_buffer_t data = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        float input[k];
+        for (int i = 0; i < k; ++i) {
+            input[i] = i % 32 == 0 ? 127 : (i * 43) % 255 - 127;
+        }
+        ggml_backend_tensor_set(x, input, 0, sizeof(input));
+        uint8_t * raw = (uint8_t *) malloc(ggml_nbytes(w));
+        for (bool change_scale : { false, true }) {
+            constexpr int levels = 16;
+            float expected[rows] = {};
+            for (int r = 0; r < rows; ++r) {
+                for (int i = 0; i < k; i += 32) {
+                    uint8_t * block = raw + (r * k + i) / 32 * ggml_type_size(GGML_TYPE_Q4_0);
+                    // Change only the last block scale when reloading ordinary Q4_0 weights.
+                    const float scale = (change_scale && r == rows - 1 && i == k - 32) ? -1.0f : (r % 7) / 16.0f;
+                    const ggml_fp16_t d = ggml_fp32_to_fp16(scale);
+                    memcpy(block, &d, sizeof(d));
+                    for (int j = 0; j < 16; ++j) {
+                        const int lo = (i + j + r) % levels - levels / 2;
+                        const int hi = (i + 3*j + r + 7) % levels - levels / 2;
+                        block[sizeof(d) + j] = (lo + 8) | ((hi + 8) << 4);
+                        expected[r] += scale * (lo * input[i + j] + hi * input[i + j + 16]);
+                    }
+                }
+            }
+            ggml_backend_tensor_set(w, raw, 0, ggml_nbytes(w));
+            GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+            float actual[rows];
+            ggml_backend_tensor_get(y, actual, 0, sizeof(actual));
+            for (int r = 0; r < rows; ++r) {
+                if (actual[r] != expected[r]) {
+                    fprintf(stderr, "Q4_0 change_scale=%d row=%d got %g expected %g\n", (int) change_scale, r, actual[r], expected[r]);
+                    ++n_failed;
+                }
+            }
+        }
+        free(raw);
+        ggml_backend_buffer_free(data);
+    }
+    ggml_backend_buffer_free(weights);
+    ggml_free(ctx);
+}
+
+static void test_q4_K_scale_groups(ggml_backend_t backend) {
+    auto buft = get_cpu_repack_buft();
+    if (!buft) {
+        return;
+    }
+    constexpr int k = 256, rows = 8;
+    ggml_context * ctx = ggml_init({ 1024*1024, nullptr, true });
+    ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, rows);
+    ggml_backend_buffer_t weights = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (weights && w->extra) {
+        ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * y = ggml_mul_mat(ctx, w, x);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, y);
+        ggml_backend_buffer_t data = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        float input[k];
+        for (int i = 0; i < k; ++i) {
+            input[i] = i == 0 ? -127 : 1 + i / 32;
+        }
+        float expected[rows] = {};
+        uint8_t * raw = (uint8_t *) malloc(ggml_nbytes(w));
+        const ggml_fp16_t factors[] = { ggml_fp32_to_fp16(1.0f), ggml_fp32_to_fp16(1.0f) };
+        for (int r = 0; r < rows; ++r) {
+            uint8_t * block = raw + r * ggml_type_size(GGML_TYPE_Q4_K);
+            memcpy(block, factors, sizeof(factors));
+            uint8_t * scales = block + sizeof(factors);
+            memset(scales + 12, 0x65, k / 2);
+            // Each six-bit scale and minimum occurs once across the tile.
+            for (int g = 0; g < 8; ++g) {
+                const int scale = (11 * (8*r + g) + 7) % 64;
+                const int minval = (23 * (8*r + g) + 13) % 64;
+                if (g < 4) {
+                    scales[g] = scale;
+                    scales[g + 4] = minval;
+                } else {
+                    scales[g - 4] |= (scale >> 4) << 6;
+                    scales[g] |= (minval >> 4) << 6;
+                    scales[g + 4] = (scale & 15) | ((minval & 15) << 4);
+                }
+                for (int j = 0; j < 32; ++j) {
+                    expected[r] += input[32*g + j] * (scale * (5 + g % 2) - minval);
+                }
+            }
+        }
+        ggml_backend_tensor_set(w, raw, 0, ggml_nbytes(w));
+        ggml_backend_tensor_set(x, input, 0, sizeof(input));
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        float actual[rows];
+        ggml_backend_tensor_get(y, actual, 0, sizeof(actual));
+        for (int r = 0; r < rows; ++r) {
+            if (actual[r] != expected[r]) {
+                fprintf(stderr, "Q4_K scale groups row=%d got %g expected %g\n", r, actual[r], expected[r]);
+                ++n_failed;
+            }
+        }
+        free(raw);
+        ggml_backend_buffer_free(data);
+    }
+    ggml_backend_buffer_free(weights);
+    ggml_free(ctx);
+}
+
+static void test_projection_pair(ggml_backend_t backend, ggml_type type, int64_t rows, bool shared,
+                                 const int32_t * ids_a = nullptr, const int32_t * ids_b = nullptr, int64_t expert_width = 80, int64_t k = 512) {
+    const bool packed = type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_K;
+    auto buft = packed ? get_cpu_repack_buft() : ggml_backend_cpu_buffer_type();
+    if (!buft) {
+        return;
+    }
+    const int64_t width = ids_a ? expert_width : (rows == 4 ? 1152 : 384);
+    const int64_t experts = ids_a ? 8 : 1;
+    ggml_context * ctx = ggml_init({ 1024*1024, nullptr, true });
+    ggml_tensor * w[] = { ggml_new_tensor_3d(ctx, type, k, width, experts),
+                          ggml_new_tensor_3d(ctx, type, k, width, experts) };
+    ggml_backend_buffer_t weights = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (weights && (!packed || (w[0]->extra && w[1]->extra))) {
+        srand(0xBEEF);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
+        ggml_tensor * y = shared ? x : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
+        ggml_tensor * a = ids_a ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 1) : nullptr;
+        ggml_tensor * b = ids_a == ids_b ? a : ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 1);
+        ggml_tensor * out[] = { a ? ggml_mul_mat_id(ctx, w[0], x, a) : ggml_mul_mat(ctx, w[0], x),
+                                b ? ggml_mul_mat_id(ctx, w[1], y, b) : ggml_mul_mat(ctx, w[1], y) };
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out[0]);
+        ggml_build_forward_expand(graph, out[1]);
+        ggml_backend_buffer_t data = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        if (a) {
+            ggml_backend_tensor_set(a, ids_a, 0, ggml_nbytes(a));
+            ggml_backend_tensor_set(b, ids_b, 0, ggml_nbytes(b));
+        }
+        ggml_tensor * inputs[] = { w[0], w[1], x, y };
+        for (int i = 0; i < (shared ? 3 : 4); ++i) {
+            ggml_tensor * tensor = inputs[i];
+            float * values = gen_rand_f32(ggml_nelements(tensor));
+            fill_tensor(tensor, values, ggml_nrows(tensor), k, tensor->type);
+            free(values);
+        }
+        const size_t size = ggml_nbytes(out[0]);
+        char * expected = (char *) malloc(2 * size);
+        // A multi-row fallback can use a GEMM with a different reduction order. Compare separate calls.
+        ggml_cgraph * single = ggml_new_graph_custom(ctx, 8, false);
+        cpu_set_use_ref(backend, packed || rows == 1);
+        for (int i = 0; i < 2; ++i) {
+            ggml_graph_clear(single);
+            ggml_build_forward_expand(single, out[i]);
+            GGML_ASSERT(ggml_backend_graph_compute(backend, single) == GGML_STATUS_SUCCESS);
+            ggml_backend_tensor_get(out[i], expected + i * size, 0, size);
+            memset(out[i]->data, 0xff, size);
+        }
+        cpu_set_use_ref(backend, false);
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        for (int i = 0; i < 2; ++i) {
+            if (memcmp(out[i]->data, expected + i * size, size) != 0) {
+                fprintf(stderr, "%s pair mismatch rows=%lld shared=%d output=%d\n", ggml_type_name(type), (long long) rows, shared, i);
+                ++n_failed;
+            }
+        }
+        free(expected);
+        ggml_backend_buffer_free(data);
+    }
+    ggml_backend_buffer_free(weights);
+    ggml_free(ctx);
+}
+
 // MUL_MAT three-way bench: std (default optimized GEMM) vs repack (CPU_REPACK buffer) vs
 // tiled kernel. std is timed in-process with use_ref=true (bypasses the tiled gate); tiled
 // and repack with use_ref=false (repack's tiled gate declines on the buffer's extra). repack
 // is n/a where no repack kernel exists for the type. Errors are vs the vec-only reference (use_ref).
-static bench_row bench_three_way(ggml_backend_t backend, int64_t M, int64_t N, int64_t K, ggml_type quant_type) {
+static bench_row bench_three_way(ggml_backend_t backend, int64_t M, int64_t N, int64_t K, ggml_type quant_type, bool benchmark = true) {
     bench_row row;
     row.name = ggml_type_name(quant_type);
     row.time_std = row.time_repack = row.time_tiled = 0.0;
@@ -438,9 +634,9 @@ static bench_row bench_three_way(ggml_backend_t backend, int64_t M, int64_t N, i
 
     // one warmup + N timings; best (min) wins. The flush buffer is larger than the
     // whole-chip cache, so its memset evicts L3 and each timed iteration streams DRAM.
-    const size_t flush_size = 256 * 1024 * 1024;
-    void * flush_buf = malloc(flush_size);
-    const int n_reps = 5;
+    const size_t flush_size = benchmark ? 256 * 1024 * 1024 : 0;
+    void * flush_buf = flush_size ? malloc(flush_size) : NULL;
+    const int n_reps = benchmark ? 5 : 1;
 
     // std in-process (use_ref bypasses the tiled gate; the vec_dot is the same optimized one)
     cpu_set_use_ref(backend, true);
@@ -521,8 +717,33 @@ struct bench_row_mmid {
 // Column (id, t) = GEMV of src1 row (id % b_slots + t * b_slots) against expert ids[t*k+id];
 // cne1 = k * batch / n_experts rows per expert on average. repack is n/a where no repack
 // kernel exists. Errors are vs the vec-only reference (use_ref).
+#if defined(__gnu_linux__) && defined(__x86_64__)
+static void check_expert_pages(const ggml_tensor * w, int first, int parts) {
+    const size_t page_size = sysconf(_SC_PAGESIZE);
+    const size_t count = ggml_nbytes(w) / page_size;
+    GGML_ASSERT((uintptr_t) w->data % page_size == 0 && ggml_nbytes(w) % (parts * page_size) == 0);
+    for (size_t i = 0; i < count; i += 256) {
+        void * pages[256];
+        int nodes[256];
+        const size_t n = count - i < 256 ? count - i : 256;
+        for (size_t j = 0; j < n; ++j) {
+            pages[j] = (char *) w->data + (i + j) * page_size;
+        }
+        GGML_ASSERT(syscall(SYS_move_pages, 0, n, pages, nullptr, nodes, 0) == 0);
+        for (size_t j = 0; j < n; ++j) {
+            const int expected = first + (i + j) / (count / parts);
+            if (nodes[j] != expected) {
+                GGML_ABORT("expert page %zu of %zu at %p: expected node %d, move_pages returned %d",
+                           i + j, count, pages[j], expected, nodes[j]);
+            }
+        }
+    }
+}
+#endif
+
 static bench_row_mmid bench_mul_mat_id(ggml_backend_t backend, int64_t K, int64_t R, int64_t n_experts,
-                                       int64_t k, int64_t b_slots, int64_t batch, ggml_type quant_type) {
+                                       int64_t k, int64_t b_slots, int64_t batch, ggml_type quant_type,
+                                       int routing = 0, bool benchmark = true, int numa_nodes = 0, int numa_first = 0) {
     bench_row_mmid row;
     row.name = ggml_type_name(quant_type);
     row.time_std = row.time_repack = row.time_tiled = 0.0;
@@ -565,6 +786,11 @@ static bench_row_mmid bench_mul_mat_id(ggml_backend_t backend, int64_t K, int64_
     for (int64_t t = 0; t < batch; t++) {
         for (int64_t e = 0; e < k; e++) {
             ids[t * k + e] = (int32_t) ((t * k + e) % n_experts);
+            if (routing == 1) {
+                ids[t * k + e] = 0;
+            } else if (routing == 3 || (routing == 2 && (t * k + e) % 3 == 0)) {
+                ids[t * k + e] = -1;
+            }
         }
     }
     srand(0xBEEF);
@@ -575,12 +801,20 @@ static bench_row_mmid bench_mul_mat_id(ggml_backend_t backend, int64_t K, int64_
     if (row.have_repack) {
         fill_tensor(src0_rep, as_data, R * n_experts, K, quant_type);
     }
+#if defined(__gnu_linux__) && defined(__x86_64__)
+    if (numa_nodes) {
+        GGML_ASSERT(row.have_repack);
+        check_expert_pages(src0_rep, numa_first, numa_nodes);
+    }
+#else
+    GGML_UNUSED(numa_first);
+#endif
     ggml_backend_tensor_set(ids_t, ids, 0, ggml_nbytes(ids_t));
     free(b_data); free(as_data);
 
-    const size_t flush_size = 256 * 1024 * 1024;
-    void * flush_buf = malloc(flush_size);
-    const int n_reps = 5;
+    const size_t flush_size = benchmark ? 256 * 1024 * 1024 : 0;
+    void * flush_buf = flush_size ? malloc(flush_size) : NULL;
+    const int n_reps = benchmark ? 5 : 1;
 
     // std in-process (use_ref bypasses the tiled gate; the vec_dot is the same optimized one)
     cpu_set_use_ref(backend, true);
@@ -611,6 +845,9 @@ static bench_row_mmid bench_mul_mat_id(ggml_backend_t backend, int64_t K, int64_
         ggml_backend_graph_compute(backend, gf_repack);
         ggml_backend_tensor_get(dst_repack, out_repack, 0, ggml_nbytes(dst_repack));
         compare_f32(out_ref, out_repack, R * k * batch, &row.max_err_repack, &row.rmse_repack);
+        if (numa_nodes && quant_type == GGML_TYPE_Q6_K && batch > 1) {
+            GGML_ASSERT(memcmp(out_tiled, out_repack, ggml_nbytes(dst_repack)) == 0);
+        }
     }
     free(out_ref); free(out_tiled); free(out_repack); free(ids);
 
@@ -650,7 +887,89 @@ static void print_mmid_table(int64_t K, int64_t R, int64_t n_experts, int64_t k,
     }
 }
 
+#if defined(__gnu_linux__) && defined(__x86_64__)
+static void test_repack_pages() {
+    auto buft = get_cpu_repack_buft();
+    GGML_ASSERT(buft);
+    for (const char * mode : { "4K", "2M", "1G" }) {
+        setenv("GGML_CPU_REPACK_PAGES", mode, 1);
+        for (size_t size : { (2ul << 20) + 77, (1ul << 30) + 8193 }) {
+            auto buffer = ggml_backend_buft_alloc_buffer(buft, size);
+            GGML_ASSERT(buffer && ggml_backend_buffer_get_size(buffer) == size);
+            auto * base = (unsigned char *) ggml_backend_buffer_get_base(buffer);
+            auto * last = base + (size - 1) / 4096 * 4096;
+            base[0] = 42;
+            base[size - 1] = 38;
+            unsigned char state = 0;
+            GGML_ASSERT(mincore(last, 4096, &state) == 0 && (state & 1));
+            GGML_ASSERT(base[0] == 42 && base[size - 1] == 38);
+            ggml_backend_buffer_free(buffer);
+            GGML_ASSERT(mincore(base, 4096, &state) == -1 && errno == ENOMEM);
+            GGML_ASSERT(mincore(last, 4096, &state) == -1 && errno == ENOMEM);
+        }
+    }
+}
+
+// The single-node test needs at least eight physical cores.
+static void test_expert_affinity(ggml_backend_t backend, bool paired = false) {
+    constexpr int threads = 8;
+    struct sample {
+        cpu_set_t mask;
+        unsigned node;
+    } samples[threads] = {};
+    cpu_set_t allowed;
+    GGML_ASSERT(sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+    cpu_set_n_threads(backend, threads);
+    auto capture = [](ggml_tensor *, const ggml_tensor *, int ith, int nth, void * data) {
+        GGML_ASSERT(nth == threads);
+        auto & worker = static_cast<sample *>(data)[ith];
+        GGML_ASSERT(sched_getaffinity(0, sizeof(cpu_set_t), &worker.mask) == 0);
+        GGML_ASSERT(syscall(SYS_getcpu, nullptr, &worker.node, nullptr) == 0);
+    };
+
+    for (bool moe : { true, false, true }) {
+        ggml_context * ctx = ggml_init({ 1024*1024, nullptr, true });
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 1);
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 32, moe ? 2 : 1);
+        ggml_tensor * y = moe ? ggml_mul_mat_id(ctx, w, x, ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1)) : ggml_mul_mat(ctx, w, x);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, ggml_map_custom1_inplace(ctx, y, capture, GGML_N_TASKS_MAX, samples));
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_buffer_clear(buf, 0);
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        cpu_set_t after, used;
+        GGML_ASSERT(sched_getaffinity(0, sizeof(after), &after) == 0 && CPU_EQUAL(&after, &allowed));
+        CPU_ZERO(&used);
+        for (unsigned i = 0; i < threads; ++i) {
+            const auto & mask = samples[i].mask;
+            if (paired) {
+                GGML_ASSERT(samples[i].node / 2 == i % 2);
+                CPU_AND(&used, &mask, &allowed);
+                GGML_ASSERT(CPU_EQUAL(&used, &mask));
+            } else if (moe) {
+                GGML_ASSERT(CPU_COUNT(&mask) == 1);
+                CPU_OR(&used, &used, &mask);
+            } else {
+                GGML_ASSERT(CPU_EQUAL(&mask, &allowed));
+            }
+        }
+        if (moe && !paired) {
+            GGML_ASSERT(CPU_COUNT(&used) == threads);
+            CPU_AND(&used, &used, &allowed);
+            GGML_ASSERT(CPU_COUNT(&used) == threads);
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+}
+#endif
+
 int main(int argc, char ** argv) {
+#if defined(__gnu_linux__) && defined(__x86_64__)
+    bool run_numa = false;
+    bool run_affinity = false;
+    bool run_pages = false;
+#endif
     bool run_bench = false;
     bool run_fuzz = false;
     for (int i = 1; i < argc; ++i) {
@@ -658,6 +977,14 @@ int main(int argc, char ** argv) {
             run_bench = true;
         } else if (strcmp(argv[i], "--fuzz") == 0) {
             run_fuzz = true;
+#if defined(__gnu_linux__) && defined(__x86_64__)
+        } else if (strcmp(argv[i], "--numa") == 0) {
+            run_numa = true;
+        } else if (strcmp(argv[i], "--affinity") == 0) {
+            run_affinity = true;
+        } else if (strcmp(argv[i], "--pages") == 0) {
+            run_pages = true;
+#endif
         } else {
             fprintf(stderr, "error: unknown argument: %s\n", argv[i]);
             return 1;
@@ -679,8 +1006,121 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "failed to initialize the CPU backend\n");
         return 1;
     }
+    const int32_t repeated[] = { 7, -1, 2, 7 };
+    const int32_t skipped[] = { -1, -1, -1, -1 };
+#if defined(__gnu_linux__) && defined(__x86_64__)
+    if (run_pages) {
+        test_repack_pages();
+        ggml_backend_free(backend);
+        return 0;
+    }
+    if (run_affinity) {
+        test_expert_affinity(backend);
+        ggml_backend_free(backend);
+        return 0;
+    }
+    if (run_numa) {
+        setenv("GGML_CPU_NUMA_EXPERTS", "1", 1);
+        auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        auto init = (decltype(ggml_numa_init) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_numa_init");
+        GGML_ASSERT(init);
+        init(GGML_NUMA_STRATEGY_DISTRIBUTE);
+        auto buft = get_cpu_repack_buft();
+        if (!buft || ggml_backend_buft_get_alignment(buft) != 4096) {
+            fprintf(stderr, "NUMA test needs two or four usable memory nodes and the AVX2 CPU_REPACK backend\n");
+            return 1;
+        }
+        FILE * memory = fopen("/sys/devices/system/node/has_memory", "r");
+        int first = 0, last = 0;
+        GGML_ASSERT(memory && fscanf(memory, "%d-%d", &first, &last) == 2);
+        fclose(memory);
+        const int parts = last - first + 1;
+        GGML_ASSERT(parts == 2 || parts == 4);
+        if (first == 1) {
+            test_expert_affinity(backend, true);
+        }
+        for (int threads : {1, 2, 3, 5, 8}) {
+            cpu_set_n_threads(backend, threads);
+            test_projection_pair(backend, GGML_TYPE_Q4_K, 1, true, repeated, repeated, 256);
+            test_projection_pair(backend, GGML_TYPE_Q4_K, 1, true, skipped, skipped, 256);
+            test_projection_pair(backend, GGML_TYPE_Q4_K, 1, true, repeated, repeated, 512, 2048);
+            for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+                for (int batch : {1, 9}) {
+                    for (int routing = 0; routing < 4; ++routing) {
+                        const int rows = type == GGML_TYPE_Q4_K ? 256 : 2048;
+                        const auto row = bench_mul_mat_id(backend, 512, rows, 4, 4, routing % 2 ? 1 : 4, batch, type, routing, false, parts, first);
+                        printf("NUMA %s threads=%d batch=%d routing=%d max_err=%g\n", row.name, threads, batch, routing, row.max_err_repack);
+                        if (!isfinite(row.rmse_repack) || row.max_err_repack > 1e-3f) {
+                            ++n_failed;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
     cpu_set_n_threads(backend, 8);
+    test_q4_0_reload(backend);
+    test_q4_K_scale_groups(backend);
+    for (int k : { 96, 128, 160 }) {
+        test_projection_pair(backend, GGML_TYPE_Q4_0, 1, true, nullptr, nullptr, 0, k);
+    }
+    for (int k : { 2048, 2304 }) {
+        test_projection_pair(backend, GGML_TYPE_Q4_K, 1, true, repeated, repeated, 512, k);
+        test_projection_pair(backend, GGML_TYPE_Q4_K, 1, true, skipped, skipped, 512, k);
+    }
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
+        for (int64_t rows : { 1, 4, 5 }) {
+            test_projection_pair(backend, type, rows, true);
+            test_projection_pair(backend, type, rows, false);
+        }
+    }
+    test_projection_pair(backend, GGML_TYPE_Q4_K, 1, true,  repeated, repeated);
+    test_projection_pair(backend, GGML_TYPE_Q4_K, 1, true,  skipped, skipped);
+    test_projection_pair(backend, GGML_TYPE_Q4_K, 1, true,  repeated, skipped);
+    test_projection_pair(backend, GGML_TYPE_Q4_K, 1, false, repeated, repeated);
+    const ggml_type repack_types[] = {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K};
+    const int64_t repack_batches[] = {1, 9, 64};
+    for (ggml_type type : repack_types) {
+        const int64_t widths[] = { 32, 96, 128, 256, 512, 768 };
+        const int64_t rows[] = { 1, 4, 5, 16 };
+        for (int64_t width : widths) {
+            if (width % ggml_blck_size(type) != 0) {
+                continue;
+            }
+            for (int64_t m : rows) {
+                const bench_row row = bench_three_way(backend, m, width, m == 5 ? 72 : 128, type, false);
+                if (row.have_repack) {
+                    printf("repack %s rows=%lld width=%lld max_err=%g\n", row.name, (long long) m, (long long) width, row.max_err_repack);
+                    if (!isfinite(row.rmse_repack) || row.max_err_repack > 1e-3f) {
+                        n_failed++;
+                    }
+                }
+            }
+        }
+        for (int64_t outputs : { 24, 72, 152 }) {
+            const bench_row row = bench_three_way(backend, 1, 512, outputs, type, false);
+            if (row.have_repack && (!isfinite(row.rmse_repack) || row.max_err_repack > 1e-3f)) {
+                fprintf(stderr, "%s repack mismatch outputs=%lld max_err=%g\n", row.name, (long long) outputs, row.max_err_repack);
+                ++n_failed;
+            }
+        }
+        for (int64_t batch : repack_batches) {
+            for (int routing = 0; routing < 4; ++routing) {
+                bench_row_mmid row = bench_mul_mat_id(backend, 256, 64, 8, 4, 4, batch, type, routing, false);
+                if (row.have_repack) {
+                    printf("repack %s batch=%lld routing=%d max_err=%g\n", row.name, (long long) batch, routing, row.max_err_repack);
+                    if (!isfinite(row.rmse_repack) || row.max_err_repack > 1e-3f) {
+                        n_failed++;
+                    }
+                }
+            }
+        }
+    }
+    test_matmul(backend, 4, 512, 1152, GGML_TYPE_Q8_0);
+    test_matmul(backend, 5, 512, 384, GGML_TYPE_Q8_0);
     // base case, smoke each quant type
+    test_matmul(backend, 8, 512, 64, GGML_TYPE_Q1_0);
     test_matmul(backend, 256, 512, 256, GGML_TYPE_Q6_K);
     test_matmul(backend, 256, 512, 256, GGML_TYPE_Q5_K);
     test_matmul(backend, 256, 512, 256, GGML_TYPE_Q4_K);

@@ -710,6 +710,81 @@ void ggml_compute_forward_add(
     }
 }
 
+// fused ADD chain: y = a + b + c + ... in one pass, skipping the temp rows of the chain
+void ggml_compute_forward_add_chain_fused(
+        const ggml_compute_params * params,
+        const struct ggml_tensor * const * chain,
+        const int n_chain) {
+
+    const ggml_tensor * dst  = chain[n_chain - 1];
+    const ggml_tensor * src0 = chain[0]->src[0];
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_rows(src0) && ggml_is_contiguous_rows(dst));
+
+    const ggml_tensor * ops[GGML_ADD_CHAIN_MAX + 1];
+    int n_ops = 0;
+    ops[n_ops++] = src0;
+    ops[n_ops++] = chain[0]->src[1];
+    for (int k = 1; k < n_chain; k++) {
+        ops[n_ops++] = (chain[k]->src[0] == chain[k - 1]) ? chain[k]->src[1] : chain[k]->src[0];
+    }
+    for (int k = 0; k < n_ops; k++) {
+        GGML_ASSERT(ops[k]->type == GGML_TYPE_F32 && ggml_are_same_shape(ops[k], src0));
+        GGML_ASSERT(ggml_is_contiguous_rows(ops[k]));
+    }
+
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+    const int64_t ne02 = src0->ne[2];
+    const int64_t nr   = ggml_nrows(src0);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int dr  = (nr + nth - 1)/nth;
+    const int ir0 = dr*ith;
+    const int ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i03 = ir/(ne02*ne01);
+        const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
+        const int64_t i01 = (ir - i03*ne02*ne01 - i02*ne01);
+
+        const float * xp[GGML_ADD_CHAIN_MAX + 1];
+        for (int k = 0; k < n_ops; k++) {
+            xp[k] = (const float *) ((const char *) ops[k]->data +
+                                     i01*ops[k]->nb[1] + i02*ops[k]->nb[2] + i03*ops[k]->nb[3]);
+        }
+        float * y = (float *) ((char *) dst->data + i01*dst->nb[1] + i02*dst->nb[2] + i03*dst->nb[3]);
+
+#if defined(__AVX2__) && defined(__FMA__)
+        int64_t i00 = 0;
+        for (; i00 + 7 < ne00; i00 += 8) {
+            __m256 acc = _mm256_loadu_ps(xp[0] + i00);
+            for (int k = 1; k < n_ops; k++) {
+                acc = _mm256_add_ps(acc, _mm256_loadu_ps(xp[k] + i00));
+            }
+            _mm256_storeu_ps(y + i00, acc);
+        }
+        for (; i00 < ne00; i00++) {
+            float acc = xp[0][i00];
+            for (int k = 1; k < n_ops; k++) {
+                acc += xp[k][i00];
+            }
+            y[i00] = acc;
+        }
+#else
+        for (int64_t i00 = 0; i00 < ne00; i00++) {
+            float acc = xp[0][i00];
+            for (int k = 1; k < n_ops; k++) {
+                acc += xp[k][i00];
+            }
+            y[i00] = acc;
+        }
+#endif
+    }
+}
+
 // ggml_compute_forward_add_id
 
 static void ggml_compute_forward_add_id_f32(
@@ -4271,9 +4346,6 @@ static void ggml_compute_forward_rms_norm_f32(
 
     GGML_ASSERT(src0->nb[0] == sizeof(float));
 
-    const int ith = params->ith;
-    const int nth = params->nth;
-
     GGML_TENSOR_BINARY_OP_LOCALS
 
     float eps;
@@ -4281,39 +4353,39 @@ static void ggml_compute_forward_rms_norm_f32(
     GGML_ASSERT(eps >= 0.0f);
 
     // TODO: optimize
-    for (int64_t i03 = 0; i03 < ne03; i03++) {
-        for (int64_t i02 = 0; i02 < ne02; i02++) {
-            for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
-                const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+    const auto [ir0, ir1] = get_thread_range(params, src0);
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i03 = ir/(ne02*ne01);
+        const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
+        const int64_t i01 = ir - i03*ne02*ne01 - i02*ne01;
+        const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
 
-                ggml_float sum = 0.0;
-                // worth switching to explicit SIMD?
-                for (int64_t i00 = 0; i00 < ne00; i00++) {
-                    sum += (ggml_float)(x[i00] * x[i00]);
-                }
+        ggml_float sum = 0.0;
+        // worth switching to explicit SIMD?
+        for (int64_t i00 = 0; i00 < ne00; i00++) {
+            sum += (ggml_float)(x[i00] * x[i00]);
+        }
 
-                const float mean  = sum/ne00;
-                const float scale = 1.0f/sqrtf(mean + eps);
+        const float mean  = sum/ne00;
+        const float scale = 1.0f/sqrtf(mean + eps);
 
-                // if you hit this, likely you got an inf somewhere earlier
-                assert(scale > 0.0f);
+        // if you hit this, likely you got an inf somewhere earlier
+        assert(scale > 0.0f);
 
-                float * y = (float *) ((char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3);
+        float * y = (float *) ((char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3);
 
-                if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
-                    const int64_t i11 = i01 % ne11;
-                    const int64_t i12 = i02 % ne12;
-                    const int64_t i13 = i03 % ne13;
-                    const float * w = (float *) ((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13);
+        if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
+            const int64_t i11 = i01 % ne11;
+            const int64_t i12 = i02 % ne12;
+            const int64_t i13 = i03 % ne13;
+            const float * w = (float *) ((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13);
 
-                    for (int64_t i00 = 0; i00 < ne00; i00++) {
-                        y[i00] = x[i00] * scale * w[i00];
-                    }
-                } else {
-                    memcpy(y, x, ne00 * sizeof(float));
-                    ggml_vec_scale_f32(ne00, y, scale);
-                }
+            for (int64_t i00 = 0; i00 < ne00; i00++) {
+                y[i00] = x[i00] * scale * w[i00];
             }
+        } else {
+            memcpy(y, x, ne00 * sizeof(float));
+            ggml_vec_scale_f32(ne00, y, scale);
         }
     }
 }
@@ -4327,37 +4399,34 @@ static void ggml_compute_forward_rms_norm_bf16(
     GGML_ASSERT(ggml_are_same_shape(src0, dst));
     GGML_ASSERT(src0->nb[0] == sizeof(ggml_bf16_t));
 
-    const int ith = params->ith;
-    const int nth = params->nth;
-
     GGML_TENSOR_UNARY_OP_LOCALS
 
     float eps;
     memcpy(&eps, dst->op_params, sizeof(float));
     GGML_ASSERT(eps >= 0.0f);
 
-    for (int64_t i03 = 0; i03 < ne03; i03++) {
-        for (int64_t i02 = 0; i02 < ne02; i02++) {
-            for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
-                const ggml_bf16_t * x = (ggml_bf16_t *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
-                ggml_bf16_t       * y = (ggml_bf16_t *) ((char *)  dst->data + i01*nb1  + i02*nb2  + i03*nb3);
+    const auto [ir0, ir1] = get_thread_range(params, src0);
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i03 = ir/(ne02*ne01);
+        const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
+        const int64_t i01 = ir - i03*ne02*ne01 - i02*ne01;
+        const ggml_bf16_t * x = (ggml_bf16_t *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+        ggml_bf16_t       * y = (ggml_bf16_t *) ((char *)  dst->data + i01*nb1  + i02*nb2  + i03*nb3);
 
-                ggml_float sum = 0.0;
-                for (int64_t i00 = 0; i00 < ne00; i00++) {
-                    const float v = GGML_BF16_TO_FP32(x[i00]);
-                    sum += (ggml_float)(v*v);
-                }
+        ggml_float sum = 0.0;
+        for (int64_t i00 = 0; i00 < ne00; i00++) {
+            const float v = GGML_BF16_TO_FP32(x[i00]);
+            sum += (ggml_float)(v*v);
+        }
 
-                const float mean  = sum/ne00;
-                const float scale = 1.0f/sqrtf(mean + eps);
+        const float mean  = sum/ne00;
+        const float scale = 1.0f/sqrtf(mean + eps);
 
-                // if you hit this, likely you got an inf somewhere earlier
-                assert(scale > 0.0f);
+        // if you hit this, likely you got an inf somewhere earlier
+        assert(scale > 0.0f);
 
-                for (int64_t i00 = 0; i00 < ne00; i00++) {
-                    y[i00] = GGML_FP32_TO_BF16(GGML_BF16_TO_FP32(x[i00])*scale);
-                }
-            }
+        for (int64_t i00 = 0; i00 < ne00; i00++) {
+            y[i00] = GGML_FP32_TO_BF16(GGML_BF16_TO_FP32(x[i00])*scale);
         }
     }
 }
@@ -9624,10 +9693,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const ggml_tensor * kv_rows = dst->src[5];
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
-    const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
-
-    if (use_split_kv_path) {
+    if (!use_ref && ggml_cpu_flash_attn_can_split(dst)) {
         const int64_t chunk_size = (nek1 + nth - 1) / nth;
 
         // Partials buffer layout: [q_head][kv_chunk][M, S, VKQ]
@@ -9640,18 +9706,9 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t partial_stride = nth * partial_size;
         float *       chunk_partials = partials_base + ith * partial_size;
 
+        // The reducer skips empty chunks. Share setup across the heads of each active chunk.
         if (ic_start < nek1) {
-            for (int64_t q_head = 0; q_head < neq2; q_head++) {
-                ggml_compute_forward_flash_attn_ext_f16_one_chunk(
-                    params, dst, q_head, q_head + 1, ic_start, ic_end,
-                    chunk_partials, partial_stride);
-            }
-        } else {
-            for (int64_t q_head = 0; q_head < neq2; q_head++) {
-                float * q_partials = chunk_partials + q_head * partial_stride;
-                q_partials[0] = -INFINITY;  // M
-                q_partials[1] = 0.0f;       // S
-            }
+            ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, 0, neq2, ic_start, ic_end, chunk_partials, partial_stride);
         }
 
         ggml_barrier(params->threadpool);

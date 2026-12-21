@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "hyperword.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -79,6 +80,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-dspark",   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
     {"draft-dflash2",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
     {"draft-lilicorr", COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR},
+    {"hyperword",      COMMON_SPECULATIVE_TYPE_HYPERWORD},
     {"ngram-simple",   COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
@@ -2511,19 +2513,39 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 };
 
+// Rebuild from committed history so rollback, slot reuse and prompt edits cannot leak rules.
+// See tests/Hyperword.v for the push, selection and verification semantics.
+struct common_speculative_impl_hyperword : public common_speculative_impl {
+    static constexpr int32_t window = common_hyperword_prompt::window;
+
+    static int32_t limit(int32_t n) {
+        return std::clamp(n, 0, window);
+    }
+
+    common_speculative_impl_hyperword(const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_HYPERWORD, n_seq, limit(params.draft.n_max)) {}
+
+    void begin(llama_seq_id, const llama_tokens &) override {}
+    bool process(const common_batch &) override { return true; }
+    void accept(llama_seq_id, uint16_t, bool) override {}
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        for (auto & dp : dparams) {
+            if (dp.drafting) {
+                const int32_t budget = dp.n_max < 0 ? n_max : std::min(n_max, dp.n_max);
+                common_hyperword_prompt::draft(*dp.prompt, dp.id_last, budget, *dp.result);
+            }
+        }
+    }
+};
+
 // state of self-speculation (simple implementation, not ngram-map)
 struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     common_params_speculative_ngram_map params;
 
-    // shared across all sequences
-    common_ngram_simple_config config;
-
-    common_speculative_impl_ngram_simple(
-            const common_params_speculative & params, uint32_t n_seq,
-            common_ngram_simple_config config)
-        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, n_seq, params.ngram_simple.size_m)
-        , params(params.ngram_simple)
-        , config(config)
+    common_speculative_impl_ngram_simple(const common_params_speculative_ngram_map & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, n_seq, params.size_m)
+        , params(params)
     {
         SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
         SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d\n",
@@ -2548,7 +2570,7 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                 continue;
             }
 
-            *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+            *dp.result = common_ngram_simple_draft(params, *dp.prompt, dp.id_last);
         }
     }
 
@@ -2596,7 +2618,7 @@ struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
                 continue;
             }
 
-            common_ngram_map_draft(config[seq_id], *dp.prompt, dp.id_last, *dp.result);
+            common_ngram_map_draft(config[seq_id], *dp.prompt, dp.id_last, *dp.result, dp.n_max);
         }
     }
 
@@ -2999,6 +3021,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:   return "draft-dspark";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:  return "draft-dflash2";
         case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR: return "draft-lilicorr";
+        case COMMON_SPECULATIVE_TYPE_HYPERWORD:      return "hyperword";
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:   return "ngram-simple";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:    return "ngram-map-k";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
@@ -3091,6 +3114,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+                break;
+            case COMMON_SPECULATIVE_TYPE_HYPERWORD:
+                n_max = std::max(n_max, common_speculative_impl_hyperword::limit(spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
@@ -3228,6 +3254,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.model                 = params_spec.mparams;
         result.n_gpu_layers          = params_spec.n_gpu_layers;
         result.tensor_buft_overrides = params_spec.tensor_buft_overrides;
+        // the mapped K/V file is for the target model (and its MTP head)
+        result.kv_offload_dir.clear();
 
         // a draft pinned to a single device doesn't need the meta wrapper an inherited -sm tensor would give it
         // (the device list is null-terminated, so a single device means size 2)
@@ -3396,10 +3424,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_HYPERWORD);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
@@ -3472,22 +3501,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 }
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_HYPERWORD:
+                impls.push_back(std::make_unique<common_speculative_impl_hyperword>(config.params, n_seq));
+                break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE: {
-                common_ngram_map ngram_map = get_common_ngram_map(config.type, config.params.ngram_simple);
-
-                uint16_t ngram_size_key   = ngram_map.size_key;
-                uint16_t mgram_size_value = ngram_map.size_value;
-
-                auto config_simple = common_ngram_simple_config {
-                    /* .size_ngram = */ ngram_size_key,
-                    /* .size_mgram = */ mgram_size_value
-                };
-                auto state = std::make_unique<common_speculative_impl_ngram_simple>(
-                    /* .params = */ config.params,
-                    /* .n_seq  = */ n_seq,
-                    /* .state  = */ config_simple
-                );
-                impls.push_back(std::move(state));
+                impls.push_back(std::make_unique<common_speculative_impl_ngram_simple>(config.params.ngram_simple, n_seq));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K: {
@@ -3525,6 +3543,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     const bool uses_p_min = std::any_of(impls.begin(), impls.end(), [](const auto & impl) {
         switch (impl->type) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+            case COMMON_SPECULATIVE_TYPE_HYPERWORD:
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:

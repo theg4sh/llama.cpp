@@ -537,6 +537,65 @@ static __m256 __lasx_xvreplfr2vr_s(const float val) {
 // TODO: move to ggml-threading
 void ggml_barrier(struct ggml_threadpool * tp);
 
+struct mmid_row_mapping {
+    int32_t i1;
+    int32_t i2;
+};
+
+struct ggml_mmid_schedule {
+    int64_t groups;
+    int64_t extra;
+    int64_t rank;
+    int64_t workers;
+};
+
+struct ggml_mmid_range {
+    int64_t first;
+    int64_t rows;
+};
+
+// For a single token, store (slot, expert) for each active slot. Publish it with the converted inputs.
+static inline void ggml_mmid_prepare(const struct ggml_compute_params * params,
+        struct ggml_tensor * dst, struct mmid_row_mapping * active, int64_t * count, struct ggml_tensor * pair) {
+    if (params->ith == 0) {
+        const struct ggml_tensor * ids = dst->src[2];
+        GGML_ASSERT(ids->ne[0] <= INT32_MAX);
+        *count = 0;
+        for (int32_t slot = 0; slot < ids->ne[0]; ++slot) {
+            const int32_t expert = *(const int32_t *) ((const char *) ids->data + slot * ids->nb[0]);
+            if (expert == -1) {
+                memset((char *) dst->data + slot * dst->nb[1], 0, dst->ne[0] * sizeof(float));
+                if (pair) {
+                    memset((char *) pair->data + slot * pair->nb[1], 0, pair->ne[0] * sizeof(float));
+                }
+                continue;
+            }
+            GGML_ASSERT(expert >= 0 && expert < dst->src[0]->ne[2]);
+            active[*count].i1 = slot;
+            active[*count].i2 = expert;
+            ++*count;
+        }
+    }
+
+    ggml_barrier(params->threadpool);
+}
+
+static inline struct ggml_mmid_schedule ggml_mmid_schedule_init(int64_t rows, int ith, int nth) {
+    const int64_t groups = rows / 16;
+    struct ggml_mmid_schedule schedule = { groups / nth, groups % nth, ith, nth };
+    return schedule;
+}
+
+// Rotate the extra 16-float groups so the same workers do not get a longer slice for every slot.
+static inline struct ggml_mmid_range ggml_mmid_next(struct ggml_mmid_schedule * schedule) {
+    const int64_t rank = schedule->rank;
+    const int64_t first = rank * schedule->groups + MIN(rank, schedule->extra);
+    const bool longer = rank < schedule->extra;
+    schedule->rank = rank - schedule->extra + (longer ? schedule->workers : 0);
+    struct ggml_mmid_range range = { first * 16, (schedule->groups + longer) * 16 };
+    return range;
+}
+
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);
 int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
 

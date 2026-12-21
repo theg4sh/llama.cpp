@@ -1512,22 +1512,29 @@ struct test_sigmoid_back : public test_case {
 
 // GGML_OP_NORM
 struct test_norm : public test_case {
+    // Keep the reshaped graph with the other NORM cases.
+    test_group group(ggml_tensor *) override { return TEST_GROUP_OTHER; }
+
     const ggml_type type;
     const std::array<int64_t, 4> ne;
     const bool v; // whether a is a non-contiguous view
     const float eps;
     const bool noncontig_rows;
+    const bool reshape;
+
+    bool run_whole_graph() override { return reshape; }
 
     std::string vars() override {
-        return VARS_TO_STR5(type, ne, v, eps, noncontig_rows);
+        return VARS_TO_STR6(type, ne, v, eps, noncontig_rows, reshape);
     }
 
     test_norm(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {64, 5, 4, 3},
             bool v = false,
             float eps = 1e-6f,
-            bool noncontig_rows = false)
-        : type(type), ne(ne), v(v), eps(eps), noncontig_rows(noncontig_rows) {}
+            bool noncontig_rows = false,
+            bool reshape = false)
+        : type(type), ne(ne), v(v), eps(eps), noncontig_rows(noncontig_rows), reshape(reshape) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const std::array<int64_t, 4> ne_a = noncontig_rows ?
@@ -1545,6 +1552,9 @@ struct test_norm : public test_case {
         }
 
         ggml_tensor * out = ggml_norm(ctx, a, eps);
+        if (reshape) {
+            out = ggml_norm(ctx, ggml_reshape_2d(ctx, out, out->ne[0], ggml_nrows(out)), eps);
+        }
         ggml_set_name(out, "out");
 
         return out;
@@ -4186,6 +4196,8 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_count_equal(GGML_TYPE_F32, {4, 5000, 1, 1}, same_src));
     }
 
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {15,    2, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {17,    2, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32,    1, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32,  513, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {100,  10, 1, 1}));
@@ -4522,6 +4534,7 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_silu_back());
     test_cases.emplace_back(new test_sigmoid_back());
 
+    test_cases.emplace_back(new test_norm(GGML_TYPE_F32, {8, 3, 16384, 1}, false, 1e-6f, false, true));
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
         for (uint32_t n : { 64, 1025 }) {
             for (bool v : { false, true }) {
@@ -5160,6 +5173,7 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32000, 512, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {248320, 1, 1, 1}));
 
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {512, 34, 2, 1}));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3000, 80, 1, 1}));

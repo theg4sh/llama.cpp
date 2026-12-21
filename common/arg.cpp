@@ -1761,6 +1761,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
     add_opt(common_arg(
+        {"--kv-offload-dir"}, "DIR",
+        "keep the K/V of sparse attention layers in a file in DIR, mapped to host memory (errors on unsupported models; Linux and macOS only, default: off)",
+        [](common_params & params, const std::string & value) {
+            params.kv_offload_dir = value;
+        }
+    ).set_env("LLAMA_ARG_KV_OFFLOAD_DIR"));
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",
@@ -4528,8 +4535,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-ngram-simple-min-hits"}, "N",
         string_format("minimum hits for ngram-simple speculative decoding (default: %d)", params.speculative.ngram_simple.min_hits),
         [](common_params & params, int value) {
-            if (value < 1) {
-                throw std::invalid_argument("ngram min hits must be at least 1");
+            if (value < 1 || value > UINT16_MAX) {
+                throw std::invalid_argument("ngram min hits must be between 1 and 65535 inclusive");
             }
             params.speculative.ngram_simple.min_hits = value;
         }
@@ -4559,8 +4566,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-ngram-map-k-min-hits"}, "N",
         string_format("minimum hits for ngram-map-k speculative decoding (default: %d)", params.speculative.ngram_map_k.min_hits),
         [](common_params & params, int value) {
-            if (value < 1) {
-                throw std::invalid_argument("ngram min hits must be at least 1");
+            if (value < 1 || value > UINT16_MAX) {
+                throw std::invalid_argument("ngram min hits must be between 1 and 65535 inclusive");
             }
             params.speculative.ngram_map_k.min_hits = value;
         }
@@ -4590,8 +4597,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-ngram-map-k4v-min-hits"}, "N",
         string_format("minimum hits for ngram-map-k4v speculative decoding (default: %d)", params.speculative.ngram_map_k4v.min_hits),
         [](common_params & params, int value) {
-            if (value < 1) {
-                throw std::invalid_argument("ngram min hits must be at least 1");
+            if (value < 1 || value > UINT16_MAX) {
+                throw std::invalid_argument("ngram min hits must be between 1 and 65535 inclusive");
             }
             params.speculative.ngram_map_k4v.min_hits = value;
         }

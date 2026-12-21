@@ -1760,50 +1760,36 @@ static void llama_sampler_min_p_apply(struct llama_sampler * smpl, llama_token_d
         return;
     }
 
-    bool min_p_applied = false;
-
-    // if the cur_p aren't sorted, try the unsorted implementation first
     if (!cur_p->sorted) {
-        std::vector<llama_token_data> filtered_tokens;
-
         float max_logit = -FLT_MAX;
         for (size_t i = 0; i < cur_p->size; ++i) {
             max_logit = std::max(max_logit, cur_p->data[i].logit);
         }
-        const float min_logit = max_logit + logf(ctx->p); // min logit for p_i >= p * p_max
+        const float min_logit = max_logit + logf(ctx->p);
 
-        for (size_t i = 0; i < cur_p->size; ++i) {
-            if (cur_p->data[i].logit >= min_logit) {
-                filtered_tokens.push_back(cur_p->data[i]);
-            }
+        // Keep the original order intact until we know the sorted fallback is unnecessary.
+        const size_t required = std::max<size_t>(1, ctx->min_keep);
+        size_t kept = 0;
+        for (size_t i = 0; i < cur_p->size && kept < required; ++i) {
+            kept += cur_p->data[i].logit >= min_logit;
+        }
+        if (kept == required) {
+            auto * end = std::remove_if(cur_p->data, cur_p->data + cur_p->size, [min_logit](const llama_token_data & token) {
+                return !(token.logit >= min_logit);
+            });
+            cur_p->size = end - cur_p->data;
+            return;
         }
 
-        // if we have enough values the operation was a success
-        if (!filtered_tokens.empty() && filtered_tokens.size() >= ctx->min_keep) {
-            std::copy(filtered_tokens.begin(), filtered_tokens.end(), cur_p->data);
-            cur_p->size = filtered_tokens.size();
-            min_p_applied = true;
-        }
+        llama_token_data_array_partial_sort_inplace(cur_p, cur_p->size);
     }
 
-    // if the cur_p are sorted or the unsorted implementation failed, use this implementation
-    if (!min_p_applied) {
-        // Sort the logits in descending order
-        if (!cur_p->sorted) {
-            llama_token_data_array_partial_sort_inplace(cur_p, cur_p->size);
+    const float min_logit = cur_p->data[0].logit + logf(ctx->p);
+    for (size_t i = std::max<size_t>(1, ctx->min_keep); i < cur_p->size; ++i) {
+        if (cur_p->data[i].logit < min_logit) {
+            cur_p->size = i;
+            break;
         }
-
-        const float min_logit = cur_p->data[0].logit + logf(ctx->p); // min logit for p_i >= p * p_max
-        size_t i = 1; // first token always matches
-
-        for (; i < cur_p->size; ++i) {
-            if (cur_p->data[i].logit < min_logit && i >= ctx->min_keep) {
-                break; // prob too small
-            }
-        }
-
-        // Resize the output vector to keep only the matching tokens
-        cur_p->size = i;
     }
 }
 

@@ -806,13 +806,28 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
             continue;
         }
 
+        // Index the draft if repeated scans cost more than building a vocabulary-sized table.
+        const size_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        std::vector<float> q_by_id;
+        if (!q.empty() && cur_p->size > 1 + n_vocab / q.size()) {
+            q_by_id.resize(n_vocab);
+            // Match prob_of's first occurrence for repeated IDs.
+            for (auto it = q.rbegin(); it != q.rend(); ++it) {
+                if ((size_t) it->id < n_vocab) {
+                    q_by_id[it->id] = it->p;
+                }
+            }
+        }
+
         // rejected: tokens outside q's support keep all of p
         residual.clear();
         float sum = 0.0f;
         for (size_t k = 0; k < cur_p->size; ++k) {
-            const float r = p_of(k) - prob_of(q.data(), q.size(), cur_p->data[k].id);
+            const llama_token token = cur_p->data[k].id;
+            const float q_k = (size_t) token < q_by_id.size() ? q_by_id[token] : prob_of(q.data(), q.size(), token);
+            const float r = p_of(k) - q_k;
             if (r > 0.0f) {
-                residual.push_back({ cur_p->data[k].id, 0.0f, r });
+                residual.push_back({ token, 0.0f, r });
                 sum += r;
             }
         }
