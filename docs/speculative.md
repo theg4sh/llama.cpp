@@ -214,7 +214,7 @@ build/bin/test-hyperword --coq > build/proof/Cases.v
 (cd build/proof && coqc -q Hyperword.v && coqc -q Cases.v && coqchk -silent -o Hyperword Cases)
 ```
 
-[Hyperword.smt2](../tests/Hyperword.smt2) checks reference and probe arithmetic, copy indices, stack coverage, clipping, target progress and in-place compaction. Run the file in Z3 and Bitwuzla. Each solver should give seven alternating sat and unsat pairs. The Rocq theorem `Packed.prompt_exact` assumes each reference names an equal, earlier span. The native tests cover collisions, overlapping repeats, incompressible prompts, negative IDs, block boundaries, slot reuse and double expansion.
+[Hyperword.smt2](../tests/Hyperword.smt2) checks reference and probe arithmetic, copy indices, stack coverage, clipping, target progress and in-place compaction. Run the file in Z3 and Bitwuzla. Each solver should give seven alternating sat and unsat pairs. In Rocq, `Packed.prompt_exact` checks expansion of legal references. The `Packed.scan_replay` theorem proves the scan has an earlier source for every final join and can reconstruct the whole prompt using one item per final stack entry. The native tests cover collisions, overlapping repeats, incompressible prompts, negative IDs, block boundaries, slot reuse and double expansion.
 
 The equations cover all nonempty binary prompts up to length nine with either next token, plus four clipping cases. This is a finite comparison with the C++ program. The universal proofs apply to the Coq definitions.
 
