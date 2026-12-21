@@ -1150,7 +1150,7 @@ void llama_prefetch(llama_memory_ranges mr) {
             break;
         }
 
-        // Retry the first incomplete range and the remaining suffix with madvise.
+        // A short count affects only this call. Retry the first incomplete range in full.
         size_t remaining = (size_t) advised;
         size_t done = 0;
         while (done < count && remaining >= vec[done].iov_len) {
@@ -1162,13 +1162,16 @@ void llama_prefetch(llama_memory_ranges mr) {
         }
     }
 #endif
+    int first_error = 0;
     for (; next < mr.size(); ++next) {
         const auto & range = mr[next];
         // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
-        if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0) {
-            LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
-            return;
+        if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0 && !first_error) {
+            first_error = errno;
         }
+    }
+    if (first_error) {
+        LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(first_error));
     }
 #endif
 #else
