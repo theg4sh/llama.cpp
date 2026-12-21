@@ -1535,6 +1535,7 @@ extern "C" {
     LLAMA_API struct llama_sampler * llama_sampler_init_top_p      (float   p, size_t min_keep);
 
     /// @details Minimum P sampling as described in https://github.com/ggml-org/llama.cpp/pull/3841
+    /// With min_keep = 0, the host sampler still keeps the highest-logit token if no candidate meets the threshold.
     LLAMA_API struct llama_sampler * llama_sampler_init_min_p      (float   p, size_t min_keep);
 
     /// @details Locally Typical Sampling implementation described in the paper https://arxiv.org/abs/2202.00666.

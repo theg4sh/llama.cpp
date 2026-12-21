@@ -318,6 +318,20 @@ static void bench(llama_sampler * cnstr, const char * cnstr_name, const std::vec
 #define BENCH(__cnstr, __data, __n_iter) bench((__cnstr), #__cnstr, (__data), (__n_iter))
 
 static void test_min_p_order() {
+    for (bool sorted : {false, true}) {
+        sampler_tester tester({0.1f, 0.6f, 0.3f}, {});
+        if (sorted) {
+            tester.apply(llama_sampler_init_top_k(3));
+        }
+        GGML_ASSERT(tester.cur_p.sorted == sorted);
+        tester.apply(llama_sampler_init_min_p(1.05f, 0));
+        GGML_ASSERT(tester.cur_p.size == 1 && tester.cur_p.data[0].id == 1);
+    }
+
+    sampler_tester tied({0.4f, 0.2f, 0.4f}, {});
+    tied.apply(llama_sampler_init_min_p(1.0f, 0));
+    GGML_ASSERT(tied.cur_p.size == 2 && tied.cur_p.data[0].id == 0 && tied.cur_p.data[1].id == 2);
+
     for (size_t min_keep : { 0, 1, 2, 3, 5 }) {
         sampler_tester tester({0.01f, 0.35f, 0.09f, 0.55f}, {});
         tester.apply(llama_sampler_init_min_p(0.5f, min_keep));
