@@ -155,23 +155,19 @@ With `ngram-map-k` off vs on in the **same build** (four-token key, eight-token 
 
 The [server fix](tools/server/server-common.cpp) honors disabled reasoning even if a template opens a thinking block. Explicit budgets take precedence. GLM passed the `none` and `off` checks without emitting reasoning text.
 
-## Hyperwords and graph experiments
+## Lossless hyperwords
 
-The [`hyperword` drafter](docs/speculative.md#experimental-graph-words-hyperword) learns ordered pairs from the last 512 committed tokens in a slot, then expands a previous continuation into ordinary token IDs for target verification. Building the separate [native research harness](pocs/hyperwords/README.md) requires `LLAMA_BUILD_HYPERWORDS=ON`. Its dynamic vocabulary, Python client, saved adapter and benchmarks are experimental.
+The [lossless codec and drafter](docs/speculative.md#experimental-graph-words-hyperword) share a fixed pair table. The server packs paused text prompts into literals and backward references, then replays the original IDs at their original positions. During generation the drafter proposes a bounded slice after a matching two-token context. Target verification is still required.
 
-| Experiment | Recorded result | Limit |
-| --- | --- | --- |
-| [Draft verification](pocs/hyperwords/README.md#comparisons), eight i7-13700H requests | Serial 6.827 s, n-gram 6.226 s, hyperword 5.704 s with four threads | Both drafters matched 6/8 serial outputs. One thread with single-position batches matched 8/8 but took longer than serial. |
-| [Composition and memory](pocs/hyperwords/README.md#learned-composition) | Checking all remaining transition rows raised the small-training-set result from 9/320 to 320/320. The grid control used 28 vs 257 positions for 128 moves. | Exhaustive checks cost work. Shorter prompts alone did not shrink a fixed KV allocation. |
-| [Scoped retrieval](pocs/hyperwords/README.md#graph-memory) | SQLite snapshots support ordered groups, intersection, host-authorized copies and recovery. Direct intersection answered 12/12 color queries. Model-directed lookup answered 3/12. | The host supplied the protocol and access scope. |
-| [Ordered embeddings](pocs/hyperwords/ADAPTER.md#native-evaluation) | On SmolLM2, learned input pairs reduced positions from 28,758 to 26,060. | Only 54/216 replies matched serial. SQuAD F1 fell from 0.249 to 0.219. |
-| [Python source selection](pocs/hyperwords/GRAPH-CHECKS.md#release-evidence) | The [local server client](pocs/hyperwords/DEPLOY.md) selects dependencies, keeps source revisions and retries rejected answers with full context. Full vs checked requests scored 57 vs 101 of 160 and took 50.38 vs 35.85 s. | Selection often removed competing literals. The validator accepted 58 wrong answers. Outlines shortened only 5 of 139 eligible real files. Full context remains the default. |
+On the [Qwen2.5 test](RESEARCH_HISTORY.md#lossless-hyperwords-on-epyc), 24/24 greedy replies matched serial decoding. The 24 requests took 21.806 s with hyperwords and 33.532 s with serial decoding. Repetitive prompts account for most of the gain. This test does not guarantee identical outputs for different batch shapes or a speedup for fresh prose.
+
+The separate `poc-branch` holds the learned embeddings, graph research and sibling-thread pipeline. The Qwen4 pipeline did not produce a repeatable gain over the same worker placement. The ternary kernels and migration tools remain on `poc-ternary`. Historical hashes in these notes identify the original measurements before the branch split.
 
 ## Verification and papers
 
 At the earlier CPU checkpoints, the Release suite passed 80/80 tests. Focused runs covered sanitizer and portable builds, repeated and skipped experts, strided outputs, storage reuse and speculative rejection. The [final syscall comparison](RESEARCH_HISTORY.md#2026-12-20---page-hints-and-combined-results) matched 72 token IDs and 15,897,600 F32 logits byte for byte across Qwen4, Gemma and Qwen2.5. Short and failed page-hint requests exercised the fallback.
 
-Rocq/Coq specifications cover [routing, block order and slot reuse](tests/CpuKernels.v), [decode arithmetic](tests/DecodeKernels.v), [reasoning budgets](tests/ReasoningBudget.v), [draft expansion](tests/Hyperword.v) and [closed call graphs](pocs/hyperwords/CodeGraph.v). The [reproduction commands](RESEARCH_HISTORY.md#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) run the same formulas in Z3 and Bitwuzla. Each pair requires a valid example, then rules out a counterexample under the stated assumptions.
+Rocq/Coq specifications cover [routing, block order and slot reuse](tests/CpuKernels.v), [decode arithmetic](tests/DecodeKernels.v), [reasoning budgets](tests/ReasoningBudget.v), [draft expansion](tests/Hyperword.v). The [reproduction commands](RESEARCH_HISTORY.md#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20) run the same formulas in Z3 and Bitwuzla. Each pair requires a valid example, then rules out a counterexample under the stated assumptions.
 
 | Proof suite | Pairs per solver | Scope |
 | --- | ---: | --- |
@@ -180,8 +176,9 @@ Rocq/Coq specifications cover [routing, block order and slot reuse](tests/CpuKer
 | [x86 kernels](tests/CpuKernels.smt2) | 29 | Packed codes, signed products, saturation, scales and minima, lane order, input addresses, BF16 and F32 indexing, Q2_K shift schedules and Q4_K shuffle limits, full-range Q8_0 reconstruction, lookahead bounds, cache lines, overlapping Q4_K loads and scale decoding, SSSE3 pair and tail bounds |
 | [Page faults](tests/PageFaults.smt2) | 6 | Page coverage and merging, incomplete replies, first use without eviction, page counts and batch size limits |
 | [Inference data](tests/InferenceData.smt2) | 30 | CPU grouping across populated and memoryless nodes, packed row sizes, row callbacks, NUMA partitions, draft verification, expert windows, Q4_0 crossings, private activations, routing, workspace, routed counts, split KV traversal, file and view bounds, transfer ownership, rollback, output addresses, cache lines, setup cost and destination width |
+| [Hyperword replay](tests/Hyperword.smt2) | 7 | Reference packing, overlapping copies, bounded drafts, collision probes, stack coverage, progress and in-place compaction |
 
-Both solvers passed all 78 pairs. They detected the 36 earlier deliberate errors, three in the updated Q4_K and Q8_0 checks, seven in the pipeline checks, two in the SSSE3 bounds and 33 in the inference data checks. Rocq checked `CpuKernels.v`, `DecodeKernels.v`, [PageFaults.v](tests/PageFaults.v) and [InferenceData.v](tests/InferenceData.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
+Both solvers passed all 82 pairs. See the [complete solver check](RESEARCH_HISTORY.md#proof-and-implementation-checks). Rocq checked `CpuKernels.v`, `DecodeKernels.v`, [PageFaults.v](tests/PageFaults.v) and [InferenceData.v](tests/InferenceData.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
 
 **[Production AVX2 kernels](RESEARCH_HISTORY.md#production-avx2-kernels-2026-12-20).** The following changes require no flags. The speed figures compare paired runs on the EPYC host. The research log gives separate stock benchmark results.
 
@@ -210,21 +207,17 @@ The method papers explain the algorithms used or explored on this branch. The sy
 | Goto and van de Geijn (2008), [Anatomy of High-Performance Matrix Multiplication](https://www.cs.utexas.edu/~flame/pubs/GotoTOMS_revision.pdf) | Preparing packed operands for the inner loop. The AVX2 pipeline keeps the existing Q4_Kx8 layout. |
 | Nguyen et al. (2024), [Turning Up the Heat](https://arxiv.org/abs/2407.01082) | [Min-p sampling](RESEARCH_HISTORY.md#token-selection-and-verification) sets the threshold relative to the most probable token. The branch optimizes candidate storage. |
 | Leviathan, Kalman and Matias (2022), [Fast Inference from Transformers via Speculative Decoding](https://arxiv.org/abs/2211.17192) | Draft acceptance and residual sampling after rejection. The branch indexes draft probabilities to speed up that step. |
-| Feher et al. (2025), [Retrofitting Large Language Models with Dynamic Tokenization](https://aclanthology.org/2025.acl-long.1444/) | Motivated the [local vocabulary experiments](pocs/hyperwords/PROSE.md#model-decisions) with a frozen model. |
 | Geng et al. (2025), [zip2zip](https://arxiv.org/abs/2506.01084) | Motivated adapting the dictionary to repeated spans at inference time. |
-| Lan et al. (2026), [Distilling Sequential Computation in Transformer Language Models](https://arxiv.org/abs/2609.27233) | Motivated comparing the [ordered embeddings](pocs/hyperwords/ADAPTER.md#what-the-checkpoint-learned) with the original predictive distribution. |
 | Navarro et al. (2002), [Practical, Transparent Operating System Support for Superpages](https://www.usenix.org/conference/osdi-02/practical-transparent-operating-system-support-superpages) | Explains how larger pages increase translation lookaside buffer (TLB) coverage. We measured OS page faults. TLB misses would need separate counters. |
 | Kwon et al. (2016), [Coordinated and Efficient Huge Page Management with Ingens](https://www.usenix.org/conference/osdi16/technical-sessions/presentation/kwon) | Explains why physical contiguity and access patterns matter for huge page allocation. The experiments used stock Linux page policies. |
 | de Moura and Bjorner (2008), [Z3](https://link.springer.com/chapter/10.1007/978-3-540-78800-3_24) | One of two independent solvers used to search for counterexamples to the bit-vector claims. |
 | Niemetz and Preiner (2023), [Bitwuzla](https://link.springer.com/chapter/10.1007/978-3-031-37703-7_1) | Checked the same SMT-LIB formulas and deliberately perturbed versions. |
-| Rajpurkar et al. (2016), [SQuAD](https://aclanthology.org/D16-1264/) | [Question answering](pocs/hyperwords/PROSE.md#evaluation-design) with exact match and word overlap F1. |
-| Paperno et al. (2016), [LAMBADA](https://aclanthology.org/P16-1144/) | Final-word prediction in narrative passages. |
 | Merity et al. (2016), [Pointer Sentinel Mixture Models](https://arxiv.org/abs/1609.07843) | Introduced WikiText. The conversion tests used WikiText-2 validation and test excerpts. |
 
 <details>
-<summary>Index of all 160 commits through b054161</summary>
+<summary>Historical index of 160 commits through b054161</summary>
 
-Each range excludes its left endpoint. Run `git log --reverse --oneline RANGE` with any range below.
+Each range excludes its left endpoint. These identifiers refer to historical builds and may require a pre-rebase checkout.
 
 | Range | Commits | Scope |
 | --- | ---: | --- |
