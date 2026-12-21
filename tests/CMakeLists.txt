@@ -303,13 +303,18 @@ llama_build(test-fusion.cpp)
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
 llama_build_and_test(test-jinja.cpp  LABEL behavior)
 llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
-llama_test_cmd(python3
+if (Python3_EXECUTABLE)
+    set_property(TEST test-jinja-py PROPERTY ENVIRONMENT "LLAMA_TEST_PYTHON=${Python3_EXECUTABLE}")
+else()
+    set(Python3_EXECUTABLE python3)
+endif()
+llama_test_cmd("${Python3_EXECUTABLE}"
     NAME test-conversion-fp8
     LABEL "python behavior"
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
     ARGS -m unittest discover -s tests -p test_conversion_fp8.py -v
 )
-llama_test_cmd(python3
+llama_test_cmd("${Python3_EXECUTABLE}"
     NAME test-kv-cache-scales
     LABEL "python behavior"
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}

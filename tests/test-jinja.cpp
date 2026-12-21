@@ -3966,11 +3966,14 @@ static void test_template_py(testing & t, const std::string & name, const std::s
             }
         }
 
+        const char * python_executable = std::getenv("LLAMA_TEST_PYTHON");
+        if (!python_executable || !*python_executable) {
 #ifdef _WIN32
-        const char * python_executable = "python.exe";
+            python_executable = "python.exe";
 #else
-        const char * python_executable = "python3";
+            python_executable = "python3";
 #endif
+        }
 
         std::vector<std::string> args = {python_executable, "-c", py_script, };
 

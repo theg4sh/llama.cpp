@@ -40,6 +40,8 @@ cmake -B build
 cmake --build build --config Release
 ```
 
+The Python tests need Jinja2 and the [conversion dependencies](../requirements/requirements-convert_hf_to_gguf.txt). To run them with a specific virtual environment, set `-DPython3_EXECUTABLE=/path/to/venv/bin/python` when configuring CMake. This also selects the interpreter used by the Jinja comparison test.
+
 **Notes**:
 
 - For faster compilation, add the `-j` argument to run multiple jobs in parallel, or use a generator that does this automatically such as Ninja. For example, `cmake --build build --config Release -j 8` will run 8 jobs in parallel.
