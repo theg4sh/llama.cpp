@@ -532,6 +532,7 @@ struct ggml_threadpool {
     int          n_threads;   // Number of threads in the pool
     int32_t      prio;        // Scheduling priority
     uint32_t     poll;        // Polling level (0 - no polling)
+    bool         has_cpumask; // explicit worker masks take precedence over NUMA placement
 #ifdef GGML_USE_OPENMP
     bool spin_barrier;
 #endif
@@ -542,7 +543,7 @@ struct ggml_threadpool {
     bool adaptive_affinity;
     bool relax_numa;
     atomic_bool contended;
-    int  moe_cpus[GGML_MAX_N_THREADS];
+    int  moe_cpus[GGML_MAX_N_THREADS]; // filled by ggml_cpu_moe_cores only for non-split expert graphs
 #endif
 
     enum ggml_status ec;
@@ -3836,7 +3837,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity(state->ith);
 #else
-    set_numa_thread_affinity(state);
+    if (!tp->has_cpumask) {
+        set_numa_thread_affinity(state);
+    }
 #endif
 
 #if defined(GGML_CPU_HAVE_MOE_AFFINITY)
@@ -4060,7 +4063,7 @@ static thread_ret_t ggml_graph_compute_secondary_thread(void* data) {
     struct ggml_threadpool * threadpool = state->threadpool;
 
     ggml_thread_apply_priority(threadpool->prio);
-    if (ggml_thread_cpumask_is_valid(state->cpumask)) {
+    if (threadpool->has_cpumask) {
         ggml_thread_apply_affinity(state->cpumask);
     }
 
@@ -4112,7 +4115,7 @@ static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int 
     if (threadpool->pause) {
        // Update main thread prio and affinity to match the threadpool settings
        ggml_thread_apply_priority(threadpool->prio);
-       if (ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask)) {
+       if (threadpool->has_cpumask) {
            ggml_thread_apply_affinity(threadpool->workers[0].cpumask);
        }
 
@@ -4147,12 +4150,13 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->workers          = NULL;
         threadpool->n_threads        = tpp->n_threads;
         threadpool->poll             = tpp->poll;
+        threadpool->has_cpumask      = ggml_thread_cpumask_is_valid(tpp->cpumask);
         threadpool->prio             = tpp->prio;
         threadpool->ec               = GGML_STATUS_SUCCESS;
 #if defined(GGML_CPU_HAVE_MOE_AFFINITY)
         const char * mode = getenv("GGML_CPU_MOE_AFFINITY");
         threadpool->adaptive_affinity = !mode;
-        threadpool->auto_affinity = (!mode || strcmp(mode, "1") == 0) && !ggml_thread_cpumask_is_valid(tpp->cpumask) &&
+        threadpool->auto_affinity = (!mode || strcmp(mode, "1") == 0) && !threadpool->has_cpumask &&
             !getenv("OMP_PLACES") && !getenv("OMP_PROC_BIND") && !getenv("GOMP_CPU_AFFINITY");
 #endif
     }
@@ -4197,7 +4201,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
     if (!threadpool->pause) {
         // Update main thread prio and affinity at the start, otherwise we'll do it in resume
         ggml_thread_apply_priority(threadpool->prio);
-        if (ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask)) {
+        if (threadpool->has_cpumask) {
             ggml_thread_apply_affinity(threadpool->workers[0].cpumask);
         }
     }
@@ -4288,13 +4292,16 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             int ith = omp_get_thread_num();
 
             ggml_thread_apply_priority(threadpool->prio);
-            if (ggml_thread_cpumask_is_valid(threadpool->workers[ith].cpumask)) {
+            if (threadpool->has_cpumask) {
                 ggml_thread_apply_affinity(threadpool->workers[ith].cpumask);
             }
             ggml_graph_compute_thread(&threadpool->workers[ith]);
         }
     } else {
         atomic_store_explicit(&threadpool->n_graph, 1, memory_order_relaxed);
+        if (threadpool->has_cpumask) {
+            ggml_thread_apply_affinity(threadpool->workers[0].cpumask);
+        }
         ggml_graph_compute_thread(&threadpool->workers[0]);
     }
 #else
@@ -4316,8 +4323,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     }
 #endif
 
-    // don't leave affinity set on the main thread
-    clear_numa_thread_affinity();
+    if (!threadpool->has_cpumask) {
+        clear_numa_thread_affinity();
+    }
 
     enum ggml_status ret = threadpool->ec;
 

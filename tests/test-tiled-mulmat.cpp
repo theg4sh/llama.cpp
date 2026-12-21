@@ -962,6 +962,63 @@ static void test_expert_affinity(ggml_backend_t backend, bool paired = false) {
         ggml_free(ctx);
     }
 }
+
+static void test_explicit_affinity(ggml_backend_t backend) {
+    auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    auto create = (decltype(ggml_threadpool_new) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_new");
+    auto release = (decltype(ggml_threadpool_free) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free");
+    auto attach = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
+    GGML_ASSERT(create && release && attach);
+
+    cpu_set_t allowed, requested;
+    GGML_ASSERT(sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+    CPU_ZERO(&requested);
+    auto params = ggml_threadpool_params_default(2);
+    for (int i = 0; i < GGML_MAX_N_THREADS && CPU_COUNT(&requested) < 2; ++i) {
+        if (CPU_ISSET(i, &allowed)) {
+            params.cpumask[i] = true;
+            CPU_SET(i, &requested);
+        }
+    }
+    GGML_ASSERT(CPU_COUNT(&requested) == 2);
+
+    cpu_set_t masks[2];
+    auto capture = [](ggml_tensor *, const ggml_tensor *, int ith, int, void * data) {
+        GGML_ASSERT(sched_getaffinity(0, sizeof(cpu_set_t), &static_cast<cpu_set_t *>(data)[ith]) == 0);
+    };
+    ggml_context * ctx = ggml_init({ 1024*1024, nullptr, true });
+    ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, ggml_map_custom1_inplace(ctx, x, capture, GGML_N_TASKS_MAX, masks));
+    auto buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    for (bool strict : { false, true }) {
+        params.strict_cpu = strict;
+        auto pool = create(&params);
+        GGML_ASSERT(pool);
+        attach(backend, pool);
+        for (int n : { 1, 2, 1 }) {
+            cpu_set_n_threads(backend, n);
+            CPU_ZERO(&masks[0]);
+            CPU_ZERO(&masks[1]);
+            GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+            for (int i = 0; i < n; ++i) {
+                cpu_set_t overlap;
+                CPU_AND(&overlap, &masks[i], &requested);
+                GGML_ASSERT(CPU_EQUAL(&overlap, &masks[i]) && CPU_COUNT(&overlap) == (strict ? 1 : 2));
+            }
+            if (strict && n == 2) {
+                GGML_ASSERT(!CPU_EQUAL(&masks[0], &masks[1]));
+            }
+            cpu_set_t after;
+            GGML_ASSERT(sched_getaffinity(0, sizeof(after), &after) == 0 && CPU_EQUAL(&after, &masks[0]));
+        }
+        attach(backend, nullptr);
+        release(pool);
+        GGML_ASSERT(sched_setaffinity(0, sizeof(allowed), &allowed) == 0);
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+}
 #endif
 
 int main(int argc, char ** argv) {
@@ -1039,6 +1096,7 @@ int main(int argc, char ** argv) {
         if (first == 1) {
             test_expert_affinity(backend, true);
         }
+        test_explicit_affinity(backend);
         for (int threads : {1, 2, 3, 5, 8}) {
             cpu_set_n_threads(backend, threads);
             test_projection_pair(backend, GGML_TYPE_Q4_K, 1, true, repeated, repeated, 256);
