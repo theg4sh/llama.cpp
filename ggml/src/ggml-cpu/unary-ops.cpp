@@ -265,7 +265,21 @@ static void apply_unary_mul_op(const ggml_compute_params * params, ggml_tensor *
 
         float * y = (float *) ((char *) dst_mul->data + i03*nb3 + i02*nb2 + i01*nb1);
 
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX512F__)
+        if constexpr (op == op_silu) {
+            int64_t i00 = 0;
+            for (; i00 + 15 < ne00; i00 += 16) {
+                const __m512 vx = _mm512_loadu_ps(x + i00);
+                const __m512 vw = _mm512_loadu_ps(w + i00);
+                const __m512 u = ggml_v_silu(vx);
+                _mm512_storeu_ps(y + i00, _mm512_mul_ps(u, vw));
+            }
+            for (; i00 < ne00; i00++) {
+                y[i00] = op(x[i00]) * w[i00];
+            }
+            continue;
+        }
+#elif defined(__AVX2__) && defined(__FMA__)
         if constexpr (op == op_silu) {
             int64_t i00 = 0;
             for (; i00 + 7 < ne00; i00 += 8) {
