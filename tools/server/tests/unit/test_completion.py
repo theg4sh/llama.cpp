@@ -98,6 +98,31 @@ def test_completion_stream_vs_non_stream():
     assert content_stream == res_non_stream.body["content"]
 
 
+@pytest.mark.parametrize("return_tokens", [False, True])
+@pytest.mark.parametrize("n_predict", [2, 12])
+def test_completion_stream_utf8_tokens(return_tokens: bool, n_predict: int):
+    server.start()
+    # The byte fallback splits both the emoji and the euro sign. The shorter run ends mid-character.
+    params = {
+        "prompt": "Hello",
+        "grammar": r'root ::= "A\U0001F60A\u20AC\u00E9B"',
+        "n_predict": n_predict,
+        "temperature": 0,
+        "cache_prompt": False,
+    }
+    full = server.make_request("POST", "/completion", data={**params, "return_tokens": True})
+    assert full.status_code == 200
+    chunks = list(server.make_stream_request("POST", "/completion", data={
+        **params, "stream": True, "return_tokens": return_tokens,
+    }))
+    ids = [token for chunk in chunks for token in chunk["tokens"]]
+    assert ids == full.body["tokens"]
+    assert len(ids) == chunks[-1]["timings"]["predicted_n"]
+    if n_predict == 12:
+        assert any(len(chunk["tokens"]) > 1 for chunk in chunks)
+        assert "".join(chunk["content"] for chunk in chunks) == full.body["content"]
+
+
 def test_completion_connection_reuse():
     server.start()
     conn = http.client.HTTPConnection(server.server_host, server.server_port, timeout=30)
