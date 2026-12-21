@@ -451,16 +451,21 @@ struct common_params_speculative {
     }
 
     uint32_t need_n_rs_seq() const {
-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
-        });
-
-        return needs_rs_seq ? draft.n_max : 0u;
+        uint32_t n = 0;
+        for (const auto t : types) {
+            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) {
+                n = std::max(n, (uint32_t) std::max(draft.n_max, 0));
+            } else if (t == COMMON_SPECULATIVE_TYPE_HYPERWORD) {
+                const int hw_max = hyperword_n_max >= 0 ? hyperword_n_max : draft.n_max;
+                n = std::max(n, (uint32_t) std::clamp(hw_max, 0, 16));
+            }
+        }
+        return n;
     }
 };
 

@@ -1357,27 +1357,50 @@ void common_moe_cache_fit(common_params & params) {
 
                 std::vector<ggml_backend_dev_t> devs_dft;
                 uint32_t n_expert_dft = 0;
-                const auto mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
-                    n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, nullptr, log_level);
-                // it allocates its graphs in the compute buffers of the main context if the program pairs the two contexts,
-                // unless the cache keeps experts in them
-                const bool shared = params.speculative.draft.ctx_paired && devs_dft == m.devs &&
-                    m.mem.back().compute_shareable && mem_dft.back().compute_shareable;
-                for (size_t j = 0; j < devs_dft.size(); j++) {
-                    for (size_t i = 0; i < m.devs.size(); i++) {
-                        if (devs_dft[j] == m.devs[i]) {
-                            m.mem[i].model   += has_draft ? mem_dft[j].model : 0; // an MTP context runs on the weights of the main model
-                            m.mem[i].context += mem_dft[j].context;
-                            const auto & draft = params.speculative.draft;
-                            if (spec_mtp && draft.lm_head_vocab > 0) {
-                                // Include the device row map and allocator alignment before sizing the expert cache.
-                                m.mem[i].model += draft.lm_head_vocab * (ggml_row_size(draft.lm_head_type, 2048) + sizeof(int32_t)) + MiB;
+                common_device_memory_data_vec mem_dft;
+                bool dft_measured = true;
+                try {
+                    mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
+                        n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, nullptr, log_level);
+                } catch (const std::exception & e) {
+                    if (!has_draft) {
+                        throw;
+                    }
+                    dft_measured = false;
+                    LOG_WRN("%s: failed to measure draft model memory (%s); estimating from file size\n", __func__, e.what());
+                    if (!m.devs.empty() && !m.mem.empty()) {
+                        int64_t est_bytes = 256*MiB;
+                        for (const auto & p_dft : params_dft.model.get_paths()) {
+                            std::error_code ec;
+                            const auto sz = std::filesystem::file_size(p_dft, ec);
+                            if (!ec) {
+                                est_bytes += (int64_t) sz;
                             }
-                            if (shared) {
-                                m.dft_own[i]     = (int64_t) std::min(m.mem[i].compute, mem_dft[j].compute);
-                                m.mem[i].compute = std::max(m.mem[i].compute, mem_dft[j].compute);
-                            } else {
-                                m.mem[i].compute += mem_dft[j].compute;
+                        }
+                        m.mem[0].model += (size_t) est_bytes;
+                    }
+                }
+                if (dft_measured) {
+                    // it allocates its graphs in the compute buffers of the main context if the program pairs the two contexts,
+                    // unless the cache keeps experts in them
+                    const bool shared = params.speculative.draft.ctx_paired && devs_dft == m.devs &&
+                        m.mem.back().compute_shareable && mem_dft.back().compute_shareable;
+                    for (size_t j = 0; j < devs_dft.size(); j++) {
+                        for (size_t i = 0; i < m.devs.size(); i++) {
+                            if (devs_dft[j] == m.devs[i]) {
+                                m.mem[i].model   += has_draft ? mem_dft[j].model : 0; // an MTP context runs on the weights of the main model
+                                m.mem[i].context += mem_dft[j].context;
+                                const auto & draft = params.speculative.draft;
+                                if (spec_mtp && draft.lm_head_vocab > 0) {
+                                    // Include the device row map and allocator alignment before sizing the expert cache.
+                                    m.mem[i].model += draft.lm_head_vocab * (ggml_row_size(draft.lm_head_type, 2048) + sizeof(int32_t)) + MiB;
+                                }
+                                if (shared) {
+                                    m.dft_own[i]     = (int64_t) std::min(m.mem[i].compute, mem_dft[j].compute);
+                                    m.mem[i].compute = std::max(m.mem[i].compute, mem_dft[j].compute);
+                                } else {
+                                    m.mem[i].compute += mem_dft[j].compute;
+                                }
                             }
                         }
                     }
