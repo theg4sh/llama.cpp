@@ -52,6 +52,10 @@ public:
     void add_document(const llama_tokens & tokens);
     void build();
 
+    bool save_to_file(const std::string & path, uint64_t vocab_hash) const;
+    bool load_from_file(const std::string & path, uint64_t vocab_hash);
+    bool load_from_file(const std::string & path, uint64_t vocab_hash, uint32_t n_vocab);
+
     // Reserve budget tokens in the caller's output for allocation-free drafting.
     void draft(const llama_tokens & prompt, llama_token last, int32_t budget, llama_tokens & result) const;
 

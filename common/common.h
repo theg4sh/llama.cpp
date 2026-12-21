@@ -431,6 +431,7 @@ struct common_params_speculative {
     common_params_speculative_draft draft;
 
     std::string hyperword_corpus; // optional file or project directory for Hyperword lookup
+    std::string hyperword_cache;  // optional persistent corpus index
     int32_t hyperword_n_max = -1; // negative inherits draft.n_max
     int32_t hyperword_n_min = 1;  // shorter matches yield to the next drafter
 

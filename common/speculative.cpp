@@ -2514,6 +2514,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 };
 
+static uint64_t hyperword_vocab_hash(const llama_vocab * vocab) {
+    const uint32_t size = llama_vocab_n_tokens(vocab);
+    uint64_t hash = 14695981039346656037ULL;
+    auto mix = [&](uint32_t value) {
+        hash = (hash ^ value) * 1099511628211ULL;
+    };
+    mix(size);
+    mix(llama_vocab_bos(vocab));
+    mix(llama_vocab_eos(vocab));
+    for (uint32_t i = 0; i < size; ++i) {
+        const char * piece = llama_vocab_get_text(vocab, i);
+        if (piece != nullptr) {
+            while (*piece) {
+                mix(uint8_t(*piece++));
+            }
+        }
+        mix(0);
+    }
+    return hash;
+}
+
 static void load_hyperword_corpus(common_hyperword_corpus & corpus, const llama_vocab * vocab, const std::string & path) {
     namespace fs = std::filesystem;
     const int64_t start = llama_time_us();
@@ -2594,7 +2615,8 @@ struct common_speculative_impl_hyperword : public common_speculative_impl {
             dictionaries.emplace_back(params.hyperword, n_max);
         }
 
-        if (params.hyperword_corpus.empty()) {
+        const auto & cache = params.hyperword_cache;
+        if (params.hyperword_corpus.empty() && cache.empty()) {
             return;
         }
         const auto * ctx = params.draft.ctx_tgt;
@@ -2603,11 +2625,44 @@ struct common_speculative_impl_hyperword : public common_speculative_impl {
             SPC_WRN("%s", "hyperword corpus requires the target vocabulary, using live history only\n");
             return;
         }
+        uint64_t hash = 0;
         try {
+            if (!cache.empty()) {
+                const int64_t start = llama_time_us();
+                hash = hyperword_vocab_hash(vocab);
+                if (corpus.load_from_file(cache, hash, llama_vocab_n_tokens(vocab))) {
+                    SPC_INF("hyperword cache loaded: %zu files, %zu tokens, %zu 4-grams, %zu 3-grams, %.2f ms\n",
+                            corpus.documents(), corpus.size(), corpus.entries4(), corpus.entries3(),
+                            (llama_time_us() - start) / 1000.0);
+                    return;
+                }
+                if (params.hyperword_corpus.empty()) {
+                    SPC_WRN("cannot load hyperword cache '%s', using live history only\n", cache.c_str());
+                    return;
+                }
+            }
             load_hyperword_corpus(corpus, vocab, params.hyperword_corpus);
         } catch (const std::exception & e) {
             corpus.clear();
             SPC_WRN("failed to load hyperword corpus, using live history only: %s\n", e.what());
+            return;
+        }
+
+        if (!cache.empty() && !corpus.empty()) {
+            const int64_t start = llama_time_us();
+            try {
+                std::error_code ec;
+                if (std::filesystem::equivalent(cache, params.hyperword_corpus, ec)) {
+                    SPC_WRN("%s", "hyperword cache and corpus refer to the same file, skipping save\n");
+                } else if (corpus.save_to_file(cache, hash)) {
+                    SPC_INF("hyperword cache saved: %" PRIu64 " bytes, %.2f ms\n",
+                            uint64_t(std::filesystem::file_size(cache)), (llama_time_us() - start) / 1000.0);
+                } else {
+                    SPC_WRN("cannot save hyperword cache '%s'\n", cache.c_str());
+                }
+            } catch (const std::exception & e) {
+                SPC_WRN("failed to save hyperword cache: %s\n", e.what());
+            }
         }
     }
 
