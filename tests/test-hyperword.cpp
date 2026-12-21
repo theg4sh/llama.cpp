@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <utility>
 
 static common_speculative_ptr make_drafter(int32_t limit) {
     common_params_speculative params;
@@ -33,6 +34,59 @@ static llama_tokens propose(common_speculative * spec, const llama_tokens & prom
     return result;
 }
 
+// Find sources by scanning the raw history, without the incremental occurrence index.
+static llama_tokens reference(const llama_tokens & tokens, llama_token last, size_t cap, size_t budget) {
+    llama_tokens query = tokens;
+    query.push_back(last);
+    std::vector<std::pair<size_t, size_t>> sources;
+    for (size_t end = tokens.size(); end >= cap + 2 && sources.size() < 8; --end) {
+        const size_t pos = end - cap;
+        size_t score = 0;
+        while (score < std::min<size_t>(pos, 32) && tokens[pos - 1 - score] == query[query.size() - 1 - score]) {
+            ++score;
+        }
+        if (score >= 2) {
+            sources.emplace_back(score, pos);
+        }
+    }
+
+    llama_tokens result;
+    if (sources.size() >= 2) {
+        std::sort(sources.rbegin(), sources.rend());
+        const auto a = tokens.begin() + sources[0].second;
+        const auto b = tokens.begin() + sources[1].second;
+        if (a + cap <= b || b + cap <= a) {
+            return llama_tokens(a, std::mismatch(a, a + budget, b).first);
+        }
+    }
+    common_hyperword_prompt::draft(tokens, last, int32_t(budget), result);
+    return result;
+}
+
+static void test_consensus() {
+    // The most recent pair follows 6. Both earlier pairs follow 9 and agree until the third ID.
+    auto spec = make_drafter(3);
+    llama_tokens tokens = {9, 1, 2, 7, 8, 3, 9, 1, 2, 7, 8, 4, 6, 1, 2, 0, 0, 0, 9, 1};
+    GGML_ASSERT(propose(spec.get(), tokens, 2) == llama_tokens({7, 8}));
+    GGML_ASSERT(propose(spec.get(), tokens, 2, 1) == llama_tokens{7});
+    tokens[9] = 5;
+    GGML_ASSERT(propose(spec.get(), tokens, 2).empty());
+    tokens[9] = 7;
+    tokens[11] = 3;
+    GGML_ASSERT(propose(spec.get(), tokens, 2) == llama_tokens({7, 8, 3}));
+
+    // The longer left match drops out when eight more recent sources are available.
+    spec = make_drafter(1);
+    tokens = {9, 1, 2, 7};
+    for (int i = 0; i < 7; ++i) {
+        tokens.insert(tokens.end(), {6, 1, 2, 3});
+    }
+    tokens.insert(tokens.end(), {9, 1});
+    GGML_ASSERT(propose(spec.get(), tokens, 2).empty());
+    tokens.insert(tokens.end(), {6, 1, 2, 3, 9, 1});
+    GGML_ASSERT(propose(spec.get(), tokens, 2) == llama_tokens{3});
+}
+
 static void test_incremental() {
     std::mt19937 rng(173);
     for (int32_t history : {4, 7, 31, 64, 127, 512}) {
@@ -54,10 +108,10 @@ static void test_incremental() {
             if (i % 23 == 0) {
                 GGML_ASSERT(dict.warmup(prompt) == suffix.size());
             }
-            llama_tokens expected, actual;
-            common_hyperword_prompt::draft(suffix, last, 16, expected);
-            dict.draft(prompt, last, 16, actual);
-            GGML_ASSERT(actual == expected);
+            const int32_t budget = 1 + i % 16;
+            llama_tokens actual;
+            dict.draft(prompt, last, budget, actual);
+            GGML_ASSERT(actual == reference(suffix, last, 16, budget));
         }
     }
 
@@ -86,6 +140,12 @@ static void test_incremental() {
     llama_tokens repeated(32768, INT32_MAX);
     max_size.draft(repeated, INT32_MAX, 512, result);
     GGML_ASSERT(!result.empty() && result.size() <= 512 && result == llama_tokens(result.size(), INT32_MAX));
+    result.clear();
+    for (int pos : {0, 16384, 32767}) {
+        repeated[pos] = 1;
+    }
+    max_size.draft(repeated, INT32_MAX, 512, result);
+    GGML_ASSERT(result == llama_tokens(512, INT32_MAX));
 }
 
 static void test_warmup() {
@@ -245,6 +305,25 @@ static void test_prompts(common_speculative * spec, bool coq) {
             print_list(propose(spec, repeated, 2, limit));
             printf(". Proof. vm_compute. reflexivity. Qed.\n");
         }
+        const llama_tokens a = {3, 4, 5, 6, 7, 8, 9, 10};
+        for (size_t shared = 0; shared <= a.size(); ++shared) {
+            llama_tokens b = a;
+            if (shared < b.size()) {
+                b[shared] = 11;
+            }
+            llama_tokens prompt = {1, 2};
+            prompt.insert(prompt.end(), a.begin(), a.end());
+            prompt.insert(prompt.end(), {1, 2});
+            prompt.insert(prompt.end(), b.begin(), b.end());
+            prompt.push_back(1);
+            printf("Example agree%zu : Consensus.agree 8 ", shared);
+            print_list(a);
+            printf(" ");
+            print_list(b);
+            printf(" = ");
+            print_list(propose(spec, prompt, 2));
+            printf(". Proof. vm_compute. reflexivity. Qed.\n");
+        }
     }
     fprintf(stderr, "%d drafts over %d binary cases\n", hits, cases);
 }
@@ -302,6 +381,7 @@ int main(int argc, char ** argv) {
     if (coq) {
         return 0;
     }
+    test_consensus();
     test_incremental();
     test_warmup();
     test_adaptive();

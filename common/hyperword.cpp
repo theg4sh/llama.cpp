@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 
@@ -9,6 +10,7 @@ namespace {
 
 constexpr uint32_t window = common_hyperword_prompt::window;
 static_assert(common_params_speculative_hyperword::max_history <= UINT16_MAX, "hyperword positions must fit in 16 bits");
+static_assert(window <= 0x7fff, "hyperword draft limits must fit in 15 bits");
 
 struct word {
     int32_t id;
@@ -157,10 +159,11 @@ void common_hyperword_prompt::draft(const llama_tokens & prompt, llama_token las
 
 struct common_hyperword_dictionary::state {
     struct match {
-        uint16_t start = 0;
-        uint16_t width = 0;
-        uint16_t limit = 0;
-        bool skip = false;
+        uint16_t start;
+        uint16_t width;
+        uint16_t latest;
+        uint16_t limit : 15;
+        uint16_t skip  : 1;
     };
 
     uint32_t history;
@@ -173,6 +176,7 @@ struct common_hyperword_dictionary::state {
     std::vector<pair_key> keys;
     std::vector<word> stack;
     std::vector<match> contexts;
+    std::vector<uint16_t> previous; // Earlier start for the same pair. Only links from live contexts are reachable.
     uint32_t depth = 0;
 
     match sent = {};
@@ -189,7 +193,7 @@ struct common_hyperword_dictionary::state {
     match & lookup(llama_token left, llama_token right) {
         const uint32_t mask = uint32_t(contexts.size() - 1);
         uint32_t slot = pair_hash(left, right) & mask;
-        while (contexts[slot].width) {
+        while (contexts[slot].start) {
             const uint32_t start = contexts[slot].start;
             if (tokens[start - 2] == left && tokens[start - 1] == right) {
                 break;
@@ -200,7 +204,7 @@ struct common_hyperword_dictionary::state {
     }
 
     void rebuild(size_t start) {
-        // A push inserts at most one pair. Each context needs a join, which consumes a stack entry.
+        // A push inserts at most one pair. Each context has a distinct start in the retained history.
         if (stack.empty()) {
             uint32_t slots = 1;
             while (slots < 2 * history) {
@@ -211,6 +215,7 @@ struct common_hyperword_dictionary::state {
             keys.resize(slots);
             first_end.resize(slots);
             contexts.resize(slots);
+            previous.resize(history);
         } else {
             std::fill(first_end.begin(), first_end.end(), 0);
             std::fill(contexts.begin(), contexts.end(), match{});
@@ -225,6 +230,17 @@ struct common_hyperword_dictionary::state {
         tokens.insert(tokens.end(), prompt.begin() + origin + first, prompt.end());
         scanner s = { first_end.data(), keys.data(), stack.data(), uint32_t(keys.size() - 1), depth };
         for (uint32_t i = first; i < tokens.size(); ++i) {
+            // Index each continuation once it has enough committed IDs for a full draft.
+            if (i + 1 >= uint32_t(ceiling) + 2) {
+                const uint16_t pos = uint16_t(i + 1 - ceiling);
+                match & rule = lookup(tokens[pos - 2], tokens[pos - 1]);
+                if (!rule.start) {
+                    rule.start = pos;
+                }
+                previous[pos] = rule.latest;
+                rule.latest = pos;
+            }
+
             s.push(tokens[i], i + 1, [&](uint32_t start, uint16_t width) {
                 if (start >= 2) {
                     match & best = lookup(tokens[start - 2], tokens[start - 1]);
@@ -236,6 +252,42 @@ struct common_hyperword_dictionary::state {
             });
         }
         depth = s.depth;
+    }
+
+    void select(match & draft, uint16_t budget) const {
+        // Rank recent occurrences by matching left context. The sampled ID is outside tokens.
+        struct source {
+            uint16_t pos = 0;
+            uint16_t score = 0;
+        };
+        source best, second;
+        uint16_t pos = draft.latest;
+        for (int i = 0; i < 8 && pos; ++i) {
+            uint16_t score = 2;
+            while (score < 32 && score < pos && tokens[pos - score - 1] == tokens[tokens.size() - score]) {
+                ++score;
+            }
+            if (score > best.score) {
+                second = best;
+                best = { pos, score };
+            } else if (score > second.score) {
+                second = { pos, score };
+            }
+            pos = previous[pos];
+        }
+
+        // Overlapping copies of a run do not give two independent examples.
+        if (!second.pos || std::abs(int(best.pos) - int(second.pos)) < ceiling) {
+            draft.width = std::min(draft.width, budget);
+            return;
+        }
+
+        // A shared prefix can cross join boundaries. Stop at the first disagreement.
+        draft.start = best.pos;
+        draft.width = 0;
+        while (draft.width < budget && tokens[best.pos + draft.width] == tokens[second.pos + draft.width]) {
+            ++draft.width;
+        }
     }
 
     void feedback(const llama_tokens & prompt, size_t end) {
@@ -324,7 +376,7 @@ void common_hyperword_dictionary::draft(const llama_tokens & prompt, llama_token
     if (!d.sent.limit) {
         d.sent.limit = uint16_t(d.ceiling);
     }
-    d.sent.width = uint16_t(std::min<int32_t>(d.sent.width, std::min<int32_t>(d.sent.limit, budget)));
+    d.select(d.sent, uint16_t(std::min<int32_t>(d.sent.limit, budget)));
     d.sampled = last;
     const auto source = d.tokens.begin() + d.sent.start;
     result.insert(result.end(), source, source + d.sent.width);

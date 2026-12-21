@@ -191,9 +191,11 @@ On each draft the drafter checks the retained IDs against the prompt and process
 
 `--spec-hyperword-history N` limits the retained history to 4 through 32768 tokens per slot (default 4096). When full, the dictionary discards the oldest tokens in steps of one eighth of the limit, rounded down to at least one token. For example, after appending token 4097 it retains 3585 tokens. A larger history can discover longer repetitions at the cost of more memory and longer prefix checks. The draft history cannot extend beyond the active prompt.
 
-Given the last prompt token and the newly sampled token, the drafter selects the longest word previously observed just after that two-token context. The latest occurrence wins ties. With no match it leaves the draft empty. The drafter copies the word's original IDs in order, subject to the request limit and `--spec-draft-n-max` (at most 512).
+The last prompt token and the newly sampled token form a lookup key. For each key the dictionary links earlier occurrences with a full continuation of `--spec-draft-n-max` committed tokens (at most 512). One 16-bit link per retained token costs 8 KiB at the default history. The drafter checks up to eight recent occurrences and ranks them by matching suffix length, up to 32 IDs including the sampled token. More recent occurrences win ties.
 
-Adaptive drafting is enabled by default for hyperwords. Each two-token context starts at the configured ceiling. Full acceptance raises its limit by one up to the ceiling. Partial acceptance moves it halfway toward the verified count, with a minimum of one. A complete miss also skips the next occurrence of that context. A new request or a dictionary rebuild clears this feedback. Use `--no-spec-hyperword-adaptive` to always use the available length up to the limits.
+If the two best continuations do not overlap, the drafter copies their common prefix. This can cross several word boundaries. A disagreement at the first ID gives an empty draft. If fewer than two continuations qualify or the two overlap, it uses the longest joined word previously seen after that key, breaking ties by recency. With no such word it leaves the draft empty. All drafts respect the remaining request budget.
+
+Adaptive drafting is enabled by default for hyperwords. Each two-token context starts at the configured ceiling. Full acceptance raises its limit by one up to the ceiling. Partial acceptance moves it halfway toward the verified count, with a minimum of one. A complete miss also skips the next occurrence of that context. A new request or a dictionary rebuild clears this feedback. Use `--no-spec-hyperword-adaptive` to disable this feedback. Both modes use the same selection rule.
 
 Only ordinary vocabulary IDs reach the target. It can verify multiple positions in one batch. The graph lives in the drafter and leaves GGUF weights, vocabulary and KV positions unchanged. Low acceptance or graph construction costs can make this slower than serial decoding.
 
@@ -213,18 +215,29 @@ ctest --test-dir build -R '^test-hyperword$' --output-on-failure
 
 The [executable specification](../tests/Hyperword.v) proves lossless stack compression, ordered bounded expansion, sequential equivalence for compositional actions, and the origin and length of drafts. `push_same_rules` shows that context selection leaves the shared stack and pair rules unchanged. `resume_exact` proves that resuming a retained prefix gives the same scan result as processing the whole input for a given context. The verification theorem shows that the tokens returned by one match-based verification step form a nonempty prefix of serial output for any proposed word. This requires identical target decisions for the same accepted prefix in batch and serial execution. Floating-point differences, synthetic acceptance, and the implementation of the backend are outside that theorem.
 
-To compare C++ results against the specification with Coq 8.18, generate equations from the built test and check them in a separate directory.
+`Consensus.safe` and `Consensus.longest` establish that the draft is the longest prefix shared by the two selected continuations within budget. They make no prediction about how many IDs the target will accept. To compare C++ results against the specification with Rocq and Stdlib, generate equations from the built test and check them in a separate directory. This example assumes Linux with tmpfs at `/tmp`.
 
 ```sh
-mkdir -p build/proof
-cp tests/Hyperword.v build/proof/
-build/bin/test-hyperword --coq > build/proof/Cases.v
-(cd build/proof && coqc -q Hyperword.v && coqc -q Cases.v && coqchk -silent -o Hyperword Cases)
+(
+    set -eu
+    test "$(stat -f -c %T /tmp)" = tmpfs
+    work=$(mktemp -d /tmp/llama-hyperword-XXXXXXXX)
+    trap 'rm -r -- "$work"' EXIT
+    export TMPDIR="$work"
+    cp tests/Hyperword.v "$work/"
+    build/bin/test-hyperword --coq > "$work/Cases.v"
+    cd "$work"
+    rocq compile -q Hyperword.v
+    rocq compile -q Cases.v
+    rocq check -silent -o Hyperword Cases
+)
 ```
 
 [Hyperword.smt2](../tests/Hyperword.smt2) checks reference and probe arithmetic, copy indices, stack coverage, clipping, target progress, in-place compaction, eviction bounds, table capacity, context offsets and adaptive limits. Run the file in Z3 and Bitwuzla. Each solver should give eleven alternating sat and unsat pairs. In Rocq, `Packed.prompt_exact` checks expansion of legal references. The `Packed.scan_replay` theorem proves the scan has an earlier source for every final join and can reconstruct the whole prompt using one item per final stack entry. The native tests cover collisions, overlapping repeats, incompressible prompts, negative IDs, block boundaries, slot reuse and double expansion. They also compare incremental drafts with fresh scans after appends, rollbacks and edits and check feedback isolation across contexts and slots.
 
-The equations cover all nonempty binary prompts up to length nine with either next token, plus four clipping cases. This is a finite comparison with the C++ program. The universal proofs apply to the Coq definitions.
+[HyperwordVocab.smt2](../tests/HyperwordVocab.smt2) adds nine pairs for occurrence links, suffix and prefix offsets, first disagreement, index capacity, eligible starts, ranking, feedback storage and overlap. Run both files with [these solver commands](../RESEARCH_HISTORY.md#bit-vector-proofs-with-z3-and-bitwuzla-2026-12-20).
+
+The equations cover all nonempty binary prompts up to length nine with either next token, four clipping cases and all nine possible agreement lengths for two eight-token sources. This is a finite comparison with the C++ program. The universal proofs apply to the Rocq definitions.
 
 ### n-gram Cache (`ngram-cache`)
 

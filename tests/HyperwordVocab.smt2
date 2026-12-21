@@ -141,4 +141,18 @@
             (distinct skip (= ((_ extract 15 15) encoded) #b1))))
 (check-sat)
 (pop 1)
+
+; Adjacent spans are disjoint. Reject overlapping evidence regardless of which source scored higher.
+(push 1)
+(assert (and (bvuge cap one) (bvuge b (_ bv2 32)) (bvult b n)
+             (bvule cap (bvsub n a)) (bvule cap (bvsub n b))))
+(define-fun disjoint () Bool (or (bvule (bvadd a cap) b) (bvule (bvadd b cap) a)))
+(define-fun gap () V (ite (bvugt a b) (bvsub a b) (bvsub b a)))
+(push 1)
+(assert (and disjoint (= gap cap) (= cap (_ bv512 32))))
+(check-sat)
+(pop 1)
+(assert (distinct disjoint (bvuge gap cap)))
+(check-sat)
+(pop 1)
 (exit)
