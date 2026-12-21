@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <stdexcept>
 #include <thread>
 #include <string>
 #include <vector>
@@ -54,6 +55,9 @@ static const char * COMMIT = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 // the server lives in main, so its destructor runs before the static teardown
 // tears down the winsock state httplib brings in
 static void serve_repos(httplib::Server & server) {
+    server.Get("/content", [](const httplib::Request &, httplib::Response & res) {
+        res.set_content("llama.cpp", "text/plain");
+    });
     server.Get(R"(/api/models/(.+)/refs)", [](const httplib::Request & req, httplib::Response & res) {
         if (g_repos.count(req.matches[1])) {
             res.set_content(common_json{{"branches", common_json::array({ common_json{{"name", "main"}, {"targetCommit", COMMIT}} })}}.dump(),
@@ -76,6 +80,24 @@ static void serve_repos(httplib::Server & server) {
         }
         res.set_content(files.dump(), "application/json");
     });
+}
+
+static void test_remote_content(const std::string & endpoint) {
+    g_context = "local HTTP response";
+    const auto content = common_remote_get_content(endpoint + "content", {});
+    REQUIRE(content.first == 200);
+    REQUIRE(std::string(content.second.begin(), content.second.end()) == "llama.cpp");
+    REQUIRE(common_remote_get_content(endpoint + "missing", {}).first == 404);
+
+    common_remote_params params;
+    params.max_size = 1;
+    bool rejected = false;
+    try {
+        common_remote_get_content(endpoint + "content", params);
+    } catch (const std::runtime_error &) {
+        rejected = true;
+    }
+    REQUIRE(rejected);
 }
 
 static common_params_model model_ref(const std::string & hf_repo, const std::string & hf_file = "") {
@@ -2936,6 +2958,7 @@ int main(void) {
     httplib::Server server;
     serve_repos(server);
     int port = server.bind_to_any_port("127.0.0.1");
+    REQUIRE(port > 0);
 
     // isolate the cache, its location is read once so it is set
     // before anything else
@@ -2946,8 +2969,10 @@ int main(void) {
 
     std::thread server_thread([&server] { server.listen_after_bind(); });
     server.wait_until_ready();
-    common_set_env("MODEL_ENDPOINT", "http://127.0.0.1:" + std::to_string(port) + "/");
+    const std::string endpoint = "http://127.0.0.1:" + std::to_string(port) + "/";
+    common_set_env("MODEL_ENDPOINT", endpoint);
 
+    test_remote_content(endpoint);
     test_plan_resolution();
     test_plan_partials();
     test_sidecar_removal();

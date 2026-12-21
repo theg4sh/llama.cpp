@@ -1,6 +1,5 @@
 #include "arg.h"
 #include "common.h"
-#include "download.h"
 #include "llama.h"
 #include "speculative.h"
 
@@ -572,37 +571,6 @@ static void test(void) {
     assert(params.model.path == "overwritten.gguf");
     assert(params.cpuparams.n_threads == 1010);
 #endif // _WIN32
-
-    printf("test-arg-parser: test download functions\n\n");
-    const char * GOOD_URL = "http://ggml.ai/";
-    const char * BAD_URL  = "http://ggml.ai/404";
-
-    {
-        printf("test-arg-parser: test good URL\n\n");
-        auto res = common_remote_get_content(GOOD_URL, {});
-        assert(res.first == 200);
-        assert(res.second.size() > 0);
-        std::string str(res.second.data(), res.second.size());
-        assert(str.find("llama.cpp") != std::string::npos);
-    }
-
-    {
-        printf("test-arg-parser: test bad URL\n\n");
-        auto res = common_remote_get_content(BAD_URL, {});
-        assert(res.first == 404);
-    }
-
-    {
-        printf("test-arg-parser: test max size error\n");
-        common_remote_params params;
-        params.max_size = 1;
-        try {
-            common_remote_get_content(GOOD_URL, params);
-            assert(false && "it should throw an error");
-        } catch (std::exception & e) {
-            printf("  expected error: %s\n\n", e.what());
-        }
-    }
 
     printf("test-arg-parser: all tests OK\n\n");
 }
