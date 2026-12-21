@@ -1305,8 +1305,30 @@ void common_moe_cache_fit(common_params & params) {
 
                 std::vector<ggml_backend_dev_t> devs_dft;
                 uint32_t n_expert_dft = 0;
-                const auto mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
-                    n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, log_level);
+                common_device_memory_data_vec mem_dft;
+                bool dft_measured = true;
+                try {
+                    mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
+                        n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, log_level);
+                } catch (const std::exception & e) {
+                    if (!has_draft) {
+                        throw;
+                    }
+                    dft_measured = false;
+                    LOG_WRN("%s: failed to measure draft model memory (%s); estimating from file size\n", __func__, e.what());
+                    if (!m.devs.empty() && !m.mem.empty()) {
+                        int64_t est_bytes = 256*MiB;
+                        for (const auto & p_dft : params_dft.model.get_paths()) {
+                            std::error_code ec;
+                            const auto sz = std::filesystem::file_size(p_dft, ec);
+                            if (!ec) {
+                                est_bytes += (int64_t) sz;
+                            }
+                        }
+                        m.mem[0].model += (size_t) est_bytes;
+                    }
+                }
+                if (dft_measured) {
                 // it allocates its graphs in the compute buffers of the main context if the program pairs the two contexts,
                 // unless the cache keeps experts in them
                 const bool shared = params.speculative.draft.ctx_paired && devs_dft == m.devs &&
@@ -1329,6 +1351,7 @@ void common_moe_cache_fit(common_params & params) {
                             }
                         }
                     }
+                }
                 }
             }
         } catch (const std::exception & e) {

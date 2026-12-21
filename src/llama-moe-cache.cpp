@@ -1098,7 +1098,7 @@ struct llama_moe_cache::impl {
     static constexpr int64_t max_batch = 32;
 
     // tokens per ubatch that look up and fill the cache within the graph (see build_lookup)
-    static constexpr int64_t max_in_graph = 8;
+    static constexpr int64_t max_in_graph = 16;
 
     int32_t n_expert_used;
 
