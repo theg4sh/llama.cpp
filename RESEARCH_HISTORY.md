@@ -1350,7 +1350,7 @@ To repeat on a system with Python wheels for both solvers, use a tmpfs directory
     python3 -m venv "$work/venv"
     bin="$work/venv/bin"
     "$bin/python" -m pip install --no-cache-dir --only-binary=:all: z3-solver==4.16.0.0 bitwuzla==0.11.1
-    for spec in DecodeKernels:11 CpuSyscalls:5 CpuKernels:29 PageFaults:6 InferenceData:30 Hyperword:11 HyperwordVocab:9 Bf16Accumulator:1; do
+    for spec in DecodeKernels:11 CpuSyscalls:5 CpuKernels:29 PageFaults:6 InferenceData:30 Hyperword:11 HyperwordVocab:9 HyperwordTemplate:9 Bf16Accumulator:1; do
         proof=tests/${spec%:*}.smt2
         pairs=${spec#*:}
         timeout 135 "$bin/z3" "$proof" >"$work/z3"
@@ -2919,3 +2919,101 @@ All 17 paired completions returned identical ID arrays, covering 7936 compared p
 The long code replay explains the difference. The original implementation proposed 2348 tokens in 604 drafts. The new one proposed 2338 in 435 drafts. Of these drafts, 229 and 49 respectively needed at least one correction. For a draft of width `w` with `k` accepted tokens, the [Qwen4 checkpoint path](tools/server/server-context.cpp) processes `1 + w` rows for verification and a further `2 + k` rows when `k < w`. These replay counts estimate 4131 versus 3395 rows, including calls with no proposal. The estimate assumes a fixed target continuation and the checkpoint path on a miss. It illustrates how a similar number of proposed tokens can cost less to verify. Other backends can roll back without replay.
 
 Use the [existing hyperword flags](docs/speculative.md#experimental-graph-words-hyperword) to try the policy. There is no separate training step or shared corpus. The selection rule cannot learn across unrelated requests, find arbitrarily old matches or predict a changed variable solely from a repeated prefix. The launcher retains its presets because these cases compare two hyperword policies. They do not rank all speculative methods.
+
+## Hyperword templates, 2026-12-21
+
+### What the original rule missed
+
+The [two-source rule](#hyperword-vocabulary-selection-2026-12-21) ends a draft when its examples disagree. After a changing identifier, even the two-token lookup key can be new. A recurring test like `test_X ... pack(X) ... == X` contains both a predictable layout and a value already present in the current record. The new [drafter](common/hyperword.cpp) can continue through the layout and reuse a value. It never extrapolates an ID by numerical addition. IDs can encode parts of numbers, punctuation, names or arbitrary bytes.
+
+| Primary source | Consequence for this experiment |
+|---|---|
+| Baker, [Parameterized Pattern Matching](https://www.sciencedirect.com/science/article/pii/S0022000096900033), and Jalsenius et al., [Parameterized Matching in the Streaming Model](https://arxiv.org/abs/1109.5269) | Code can repeat with renamed values. Separate fixed positions from possible references. Our two-example test checks local agreement and does not require a bijection over the whole alphabet. |
+| Hamai et al., [The Parameterized Periodicity Lemma](https://arxiv.org/abs/2608.21912) | Reasoning from multiple periods requires assumptions about string length and renamings. Test each spacing directly. A short suffix is insufficient evidence to infer the fundamental period. |
+| Gulwani, [Automating String Processing in Spreadsheets using Input-Output Examples](https://www.microsoft.com/en-us/research/publication/automating-string-processing-spreadsheets-using-input-output-examples/) | Several transformations can fit the same observations. Restrict the choices to a literal or a backward reference and abstain when the references disagree. |
+| Wu et al., [TESS](https://arxiv.org/abs/2612.14213) | Use fixed regions as draft candidates. Infer them from the active history without requiring a supplied template. Measure the effect of this part separately. |
+| Zhang et al., [RACER](https://arxiv.org/abs/2604.14885) | Exact matches can end at variable content. The local experiment uses previously observed IDs and needs no extra logits or model pass. |
+| Li et al., [An Empirical Study of Speculative Decoding on Software Engineering Tasks](https://arxiv.org/abs/2604.26469) | Repetition varies by task. Measure generated boilerplate separately from ordinary source and prose. |
+| Leviathan et al., [Fast Inference from Transformers via Speculative Decoding](https://proceedings.mlr.press/v202/leviathan23a.html) | Keep target verification in control. Here every candidate follows the existing match-based verifier. The experiments use greedy generation. |
+
+The related upstream [ngram-suffix proposal](https://github.com/ggml-org/llama.cpp/pull/33352) retrieves exact continuations and can archive earlier conversations. The local change only extends the opt-in hyperword drafter. It keeps all evidence in the active slot and leaves the tokenizer, GGUF, prompt codec, KV positions and sampler unchanged.
+
+### Selection and guarantees
+
+Let `x` contain the retained prompt followed by the sampled ID. Write `t = len(x)`. For each spacing `p` from 8 through 128, use `w = min(p, 32)`. Require `t >= 2p + w`. Inspect the columns `(x[t-j-2p], x[t-j-p], x[t-j])` for `1 <= j <= w`. If the older two values agree, the current one must match. Allow at most `floor(w/5)` columns in which the older two differ.
+
+For proposal offset `i` starting at zero, compare `a = x[t+i-2p]` and `b = x[t+i-p]`. Stop before `i = p-1` or the current budget. This keeps both source reads inside the committed history. Copy a literal if `a = b`. Otherwise, collect the current values of all inspected columns whose first two entries are `(a,b)` and whose distance `i+j` is strictly below `p`. This last condition excludes the same field of the preceding record. A single distinct value supports a substitution. Missing or conflicting values stop the proposal. The sampled ID can supply a value. Unverified draft tokens cannot.
+
+Take the first proposal that strictly extends the old draft, including every old ID in order. A shorter or conflicting proposal leaves the old draft available. A period shorter than the old width plus two cannot help. This rule bounds the search and gives a deterministic preference for nearby repetitions. The bounds and four-fifths threshold are engineering choices. The method is sensitive to insertions, changing field widths and tokenization. A coincidental match can still be wrong.
+
+The [Rocq proofs](tests/Hyperword.v) establish uniqueness of a resolved value and prefix preservation within budget. For a fixed target continuation, `Fields.accepted_prefix` proves that each prefix that matched the old draft also matches the extended one. This follows by composing prefix relations and applying maximality of the common prefix. It concerns a single verification step. A longer proposal can cost more to verify, change later decisions or trigger a checkpoint restore. Floating-point changes between batch shapes are outside this result.
+
+The nine new [bit-vector checks](tests/HyperwordTemplate.smt2) cover aligned history reads, non-overlapping sources, field offsets, ambiguity, support, extension length, correction bounds, vacant lookup slots and fixed columns. Both Z3 and Bitwuzla passed 111 pairs across the nine suites. Each solver found a counterexample for precisely the changed property in nine temporary mutations. These changed the sample boundary, source stride, field reference, conflict handling, support divisor, length selection, feedback clip, empty-slot skip or fixed-column check.
+
+The [native tests](tests/test-hyperword.cpp) exercise an ambiguous field, an edited value, a correction counted as accepted, clipping and the 128-token spacing boundary. For a run of 32 identical IDs the original join yields seven tokens and a supported extension yields eight. Separate generated equations check each result. The Release build passed 81 of 81 tests. Rocq checked 2063 equations and the specification without axioms. The sanitizer build and the integrated library each matched proposal hashes and counters for three replays of each of six traces.
+
+For a separate comparison I used a temporary driver with seed 631, spacings 7 through 129 and ceilings 1, 3, 7, 8, 16, 64, 127, 128 and 512. The five input families were exact runs, changing fields, a changed token, a deletion and varied history limits. Each case warmed a fresh dictionary with feedback disabled and compared one proposal against the old native draft extended by the independent Python rule. The integrated and Clang AddressSanitizer/UndefinedBehaviorSanitizer builds agreed with the reference on all 5535 cases. Of these, 1366 were strict extensions. All preserved the old prefix and respected the request limit.
+
+### Comparing the rules
+
+Local commit `8de10e0` on `poc-branch` extends the [vocabulary replay](#vocabulary-ablation). Use the same records with `python3 pocs/hyperwords/vocabulary.py < traces.jsonl`. A is the published disjoint rule at `57e492e`. B permits extensions until the first variable. C also resolves repeated fields. Each cell below shows accepted IDs / proposed IDs / drafts needing correction. Python and native replay agreed for all 18 cells. These fixed traces measure matching and simulated checkpoint work.
+
+| Qwen4 trace | A, disjoint | B, literals | C, literals and fields |
+|---|---:|---:|---:|
+| Code, 3072 IDs | 2125/2338/49 | 2503/2684/50 | 2542/2635/35 |
+| Story, 1536 IDs | 494/641/61 | 496/643/61 | 496/643/61 |
+| Cycle, 1536 IDs | 1354/1354/0 | 1360/1360/0 | 1360/1360/0 |
+| C++ source, 65528 IDs | 15315/28809/4959 | 15331/28839/4961 | 15331/28843/4961 |
+| Numbered tests, 65528 IDs | 47785/49275/1106 | 54307/55686/1001 | 54684/55993/975 |
+| Cycle, 65528 IDs | 58225/58225/0 | 58236/58236/0 | 58236/58236/0 |
+
+On the long code trace, estimated target steps including checkpoint replay fell from 947 to 569 to 530. Estimated target rows were 3395, 3406 and 3276. The literal rule covered much of the layout. Resolving fields reduced the corrections from 50 to 35. In contrast, the C++ source trace gained just 16 accepted IDs and needed two more corrections. This experiment provides little evidence for accelerating arbitrary source files.
+
+The drafter can skip the scan when its budget is full. Otherwise it checks at most 121 spacings with at most 32 comparisons of triples per spacing. Each potential field tests at most 32 earlier positions. One 128-ID buffer costs 512 bytes per slot. It stores the actual proposal until feedback, since a substituted draft can contain IDs from different positions. A miss for a previously unseen key must leave the empty hash slot untouched.
+
+In an isolated replay on CPU 10, the median time per output ID included warmup, lookup, feedback, comparing and hashing proposals and appending the committed IDs. Four A-C-C-A rounds with three repetitions per process and the first discarded gave 16 samples per method per trace. Code rose from 87.4 to 165.4 ns, story from 104.3 to 650.2 ns, C++ from 489.0 to 1136.4 ns and numbered tests from 290.5 to 328.4 ns. Short and long cycles changed from 56.1 to 55.3 and 237.4 to 232.5 ns. This isolates a cost that is small compared with the millisecond-scale model calls on this host.
+
+### CPU validation of template drafts
+
+Use the [previous CPU setup](#matched-cpu-measurements), including its model revisions, thread counts, interleaved allocations, single slot, Qwen4 expert split, 4096 context and history, eight-token maximum, adaptive feedback, warmup and greedy request settings. The added held-out prompt below tests repeated route handlers. Generate 320 IDs for it. In this example the slash and letter may tokenize differently from the identifier after the dot.
+
+```python
+route = '// Add a handler for each letter of the English alphabet in order.\n'
+route += ''.join(f'router.get("/api/{c}", async (req, res) => res.json(await store.{c}.all()));\n' for c in 'abcdefg')
+route += 'router.get("/api/h'
+```
+
+The first pilot used three variants of the same Release library. Qwen2.5 ran A, B, C for each case. Qwen4 ran C, B, A. The server returned the same IDs across all three variants on both models. Rates below are single observations in tokens/s. C's additional gain over B appeared on the Python unit tests, where a number occurs multiple times. On the JSON and route prompts B and C had identical acceptance counts.
+
+| Model | Workload | A | B | C |
+|---|---|---:|---:|---:|
+| Qwen4 | Code | 28.74 | 35.13 | 38.89 |
+| Qwen4 | JSON | 36.24 | 42.91 | 42.98 |
+| Qwen4 | Routes | 30.70 | 42.71 | 42.62 |
+| Qwen4 | Story | 16.67 | 16.71 | 16.85 |
+| Qwen4 | Cycle | 45.48 | 48.66 | 48.62 |
+| Qwen2.5 | Code | 95.93 | 129.36 | 135.53 |
+| Qwen2.5 | JSON | 119.59 | 150.28 | 150.01 |
+| Qwen2.5 | Routes | 99.26 | 159.17 | 159.19 |
+| Qwen2.5 | Story | 64.03 | 63.96 | 63.76 |
+| Qwen2.5 | Cycle | 53.34 | 53.57 | 53.31 |
+
+The final comparison used the integrated CMake build at `c3b5567` for C and the saved Release library from `57e492e` for A. The harness verified the loaded library in each process. For Qwen4 run A then C on code, JSON, routes, story and cycle, then C then A in reverse workload order. Swap A and C for Qwen2.5. Run long Qwen4 code once in fresh servers, C then A. Use private sockets on tmpfs with one active request at a time and zero cached tokens. Check host and other llama CPU activity before each model load and sample the other processes' CPU ticks around each request.
+
+The first two columns of rates show both repeats where available, separated by a slash. Percentages use unrounded mean generation rates. Wall time includes prompt evaluation. Accepted and proposed counts are per request.
+
+| Model, workload, generated IDs | A t/s | C t/s | Mean t/s | Change | Mean seconds | Accepted/proposed |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen4 code 512 | 28.91/28.83 | 38.84/38.70 | 28.87 to 38.77 | +34.29% | 18.92 to 14.40 | 334/386 to 419/437 |
+| Qwen4 JSON 320 | 36.55/36.49 | 42.71/42.62 | 36.52 to 42.67 | +16.83% | 10.55 to 9.28 | 243/245 to 273/281 |
+| Qwen4 routes 320 | 30.94/31.01 | 42.36/42.42 | 30.97 to 42.39 | +36.87% | 11.85 to 9.08 | 212/212 to 273/273 |
+| Qwen4 cycle 192 | 45.71/45.73 | 48.21/48.39 | 45.72 to 48.30 | +5.63% | 4.84 to 4.62 | 159/159 to 165/165 |
+| Qwen4 prose 192 | 16.92/16.91 | 16.86/16.85 | 16.91 to 16.85 | -0.36% | 11.92 to 11.96 | 2/2 to 2/2 |
+| Qwen2.5 code 512 | 95.17/94.94 | 135.49/135.91 | 95.06 to 135.70 | +42.76% | 5.69 to 4.07 | 329/395 to 420/446 |
+| Qwen2.5 JSON 320 | 119.76/119.49 | 150.12/150.36 | 119.63 to 150.24 | +25.59% | 3.16 to 2.62 | 241/243 to 272/280 |
+| Qwen2.5 routes 320 | 98.84/98.79 | 158.64/158.77 | 98.82 to 158.71 | +60.61% | 3.63 to 2.41 | 208/208 to 271/271 |
+| Qwen2.5 cycle 192 | 53.34/53.30 | 53.17/53.15 | 53.32 to 53.16 | -0.30% | 3.75 to 3.76 | 30/67 to 30/67 |
+| Qwen2.5 prose 192 | 63.78/63.66 | 63.83/63.94 | 63.72 to 63.88 | +0.26% | 3.15 to 3.14 | 58/69 to 58/69 |
+| Qwen4 code 3072 | 29.24 | 36.73 | 29.24 to 36.73 | +25.61% | 106.27 to 84.84 | 2125/2338 to 2542/2635 |
+
+All 21 final pairs matched across 9216 generated token positions. Short runs also matched the pilot outputs and draft counts. Both long answers matched the earlier serial trace. Other llama processes were resident and averaged at most 0.0083 of one CPU core on any measured request. These measurements compare two hyperword policies on one CPU. They support using extensions on recurring layouts. Neither the short prose runs nor the C++ trace justify a general speed claim. The launcher presets are unchanged.

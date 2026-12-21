@@ -187,9 +187,9 @@ All five [launcher presets](run-fastest.sh) resolved their local model files. Th
 |---|---:|
 | Release tests | 81/81 passed |
 | CPU `MUL_MAT_ID` tests | 1,838/1,838 passed |
-| Z3 proof pairs on `mz32-devel` | 102/102 passed |
-| Bitwuzla proof pairs on `mz32-devel` | 102/102 passed |
-| Hyperword specification and generated cases | Rocq verified 2,044 binary, 4 clipping and 9 prefix agreement cases without axioms |
+| Z3 proof pairs on `mz32-devel` | 111/111 passed |
+| Bitwuzla proof pairs on `mz32-devel` | 111/111 passed |
+| Hyperword specification and generated cases | Rocq verified 2,044 binary, 8 clipping and extension, 9 agreement and 2 field cases without axioms |
 | Rocq kernel and memory modules | 4 verified without axioms |
 | Native NUMA routing cases | 80/80 per tested mask |
 | Two-node and four-node KVM cases | 80/80 each |
@@ -212,7 +212,9 @@ The [incremental dictionary](RESEARCH_HISTORY.md#persistent-hyperword-dictionari
 
 The [vocabulary comparison](RESEARCH_HISTORY.md#hyperword-vocabulary-selection-2026-12-21) selected the common prefix of two disjoint continuations with matching left context. It falls back to joined words when evidence is sparse or overlapping. Compared with the previous adaptive hyperword version, Qwen4 rose from 23.30 to 29.27 t/s on 3,072 code tokens (+25.6%). Over two short pairs per workload, mean generation rates on code and JSON gained 31.6% and 33.6% on Qwen4 and 23.3% and 22.6% on Qwen2.5. Qwen4 prose and its short cycle lost 0.6% and 0.7% respectively. All 17 paired outputs matched. The extra index uses 8 KiB per slot at the default history.
 
-The separate `poc-branch` holds the learned embeddings, graph research and sibling-thread pipeline. The six vocabulary policies for replay are in local commit `f3d5fb8` on that branch. The Qwen4 pipeline did not produce a repeatable gain over the same worker placement. The ternary kernels and migration tools remain on `poc-ternary`. Historical hashes in these notes identify the original measurements before the branch split.
+The [template extension](RESEARCH_HISTORY.md#hyperword-templates-2026-12-21) reuses the fixed parts of repeated records and fields that have one unambiguous current value. Compared with `57e492e`, Qwen4 generated 3,072 code tokens at 36.73 versus 29.24 t/s (+25.6%). Short code, JSON and route workloads gained 16.8-36.9% on Qwen4 and 25.6-60.6% on Qwen2.5. Prose stayed within 0.4% on both. All 9,216 IDs matched across 21 pairs. The scan costs extra CPU time and needs a 512-byte buffer per slot. The existing hyperword flag enables it.
+
+The separate `poc-branch` holds the learned embeddings, graph research and sibling-thread pipeline. Local commit `8de10e0` on that branch extends the six replay policies in `f3d5fb8` with literal and field extensions. The Qwen4 pipeline did not produce a repeatable gain over the same worker placement. The ternary kernels and migration tools remain on `poc-ternary`. Historical hashes in these notes identify the original measurements before the branch split.
 
 ## 11. Qwen4 performance and recommended launch
 
