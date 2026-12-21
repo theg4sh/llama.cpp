@@ -310,11 +310,23 @@ void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_para
     int32_t n_set = 0;
 
     if (cpuparams.n_threads < 0) {
-        // Assuming everything about cpuparams is invalid
         if (role_model != nullptr) {
-            cpuparams = *role_model;
+            cpuparams.n_threads = role_model->n_threads;
+            cpuparams.priority  = role_model->priority;
+            cpuparams.poll      = role_model->poll;
         } else {
             cpuparams.n_threads = common_cpu_get_num_math();
+        }
+    }
+
+    // A thread count does not override the CPU mask or strict placement.
+    if (role_model != nullptr) {
+        if (!cpuparams.mask_valid) {
+            std::copy_n(role_model->cpumask, GGML_MAX_N_THREADS, cpuparams.cpumask);
+            cpuparams.mask_valid = role_model->mask_valid;
+        }
+        if (!cpuparams.strict_cpu_valid) {
+            cpuparams.strict_cpu = role_model->strict_cpu;
         }
     }
 

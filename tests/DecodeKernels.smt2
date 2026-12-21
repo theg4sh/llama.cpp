@@ -158,6 +158,37 @@
 (check-sat)
 (pop 1)
 
+; Resolve the batch mask and strict flag independently of -tb. The old whole-record fallback lost either -C or -Cb.
+; A zero mask requests the default placement. An explicit false strict flag must override true.
+(push 1)
+(declare-const parent-mask (_ BitVec 512))
+(declare-const child-mask (_ BitVec 512))
+(declare-const parent-valid Bool)
+(declare-const child-valid Bool)
+(declare-const parent-strict Bool)
+(declare-const child-strict Bool)
+(declare-const strict-set Bool)
+(declare-const threads (_ BitVec 32))
+(define-fun inherit-count () Bool (bvslt threads (_ bv0 32)))
+(define-fun parent () (_ BitVec 512) (ite parent-valid parent-mask (_ bv0 512)))
+(define-fun legacy () (_ BitVec 512)
+  (ite inherit-count parent (ite child-valid child-mask (_ bv0 512))))
+(define-fun valid () Bool (or child-valid parent-valid))
+(define-fun copied () (_ BitVec 512) (ite child-valid child-mask parent-mask))
+(define-fun pool () (_ BitVec 512) (ite valid copied (_ bv0 512)))
+(define-fun strict () Bool (ite strict-set child-strict parent-strict))
+(push 1)
+(assert (and (= threads (_ bv8 32)) (= parent-mask (_ bv986880 512)) parent-valid (not child-valid)
+             parent-strict strict-set (not child-strict) (distinct legacy pool)))
+(check-sat)
+(pop 1)
+(assert (or (and child-valid (distinct pool child-mask))
+            (and (not child-valid) (distinct pool parent))
+            (and strict-set (distinct strict child-strict))
+            (and (not strict-set) (distinct strict parent-strict))))
+(check-sat)
+(pop 1)
+
 ; Explicit worker masks take precedence over automatic placement and the NUMA reset.
 ; Assume the strict CPU selector returns a set bit and the OS applies the requested mask.
 (push 1)

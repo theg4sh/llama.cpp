@@ -284,6 +284,23 @@ static void test(void) {
 
     std::vector<std::string> argv;
 
+    auto check_batch = [&](std::vector<std::string> extra, int threads, unsigned mask, bool strict) {
+        common_params cpu;
+        argv = {"binary_name", "-t", "2", "-C", "3", "--cpu-strict", "1"};
+        argv.insert(argv.end(), extra.begin(), extra.end());
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), cpu, LLAMA_EXAMPLE_SERVER));
+        const auto batch = ggml_threadpool_params_from_cpu_params(cpu.cpuparams_batch);
+        assert(batch.n_threads == threads && batch.strict_cpu == strict);
+        for (int i = 0; i < GGML_MAX_N_THREADS; ++i) {
+            assert(batch.cpumask[i] == (i < 8 && (mask & (1u << i))));
+        }
+    };
+    check_batch({"-tb", "1"}, 1, 3, true);
+    check_batch({"-Cb", "c"}, 2, 12, true);
+    check_batch({"-Crb", "2-3", "--cpu-strict-batch", "0"}, 2, 12, false);
+    check_batch({"-tb", "2", "--cpu-strict-batch", "0"}, 2, 3, false);
+    check_batch({"-Cb", "0"}, 2, 0, true);
+
     printf("test-arg-parser: test invalid usage\n\n");
 
     for (const char * value : {"-1", "0", "3", "32769"}) {
