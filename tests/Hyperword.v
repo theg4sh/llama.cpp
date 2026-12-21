@@ -492,7 +492,21 @@ Proof.
   - rewrite Bool.andb_false_r. split; [exact H|]. exists []. now rewrite app_nil_r.
 Qed.
 
+(* For a fixed target continuation, an extension keeps every token that would have matched. *)
+Theorem accepted_prefix budget prior proposal target :
+  length prior <= budget ->
+  Consensus.prefix (Consensus.agree budget prior target)
+                   (Consensus.agree budget (extend budget prior proposal) target).
+Proof.
+  intros bound.
+  destruct (Consensus.safe budget prior target) as [Hlen [[rest Hprior] Htarget]].
+  destruct (preserves budget prior proposal bound) as [_ [extra Hext]].
+  apply Consensus.longest; [exact Hlen| |exact Htarget].
+  exists (rest ++ extra). rewrite Hext, app_assoc. now rewrite <- Hprior.
+Qed.
+
 End Fields.
 
 Print Assumptions Fields.unique.
 Print Assumptions Fields.preserves.
+Print Assumptions Fields.accepted_prefix.

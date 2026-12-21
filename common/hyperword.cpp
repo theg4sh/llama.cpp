@@ -179,6 +179,8 @@ struct common_hyperword_dictionary::state {
     std::vector<uint16_t> previous; // Earlier start for the same pair. Only links from live contexts are reachable.
     uint32_t depth = 0;
 
+    static constexpr int max_period = 128;
+    llama_token pattern[max_period]; // An extended draft has no contiguous source. Save it for feedback.
     match sent = {};
     llama_token sampled = LLAMA_TOKEN_NULL;
     int32_t accepted = -1;
@@ -290,6 +292,80 @@ struct common_hyperword_dictionary::state {
         }
     }
 
+    // The sample follows the retained IDs. Only the two older windows supply literal continuations.
+    bool aligned(int end, int period, int span) const {
+        int changes = 0;
+        for (int j = 1; j <= span; ++j) {
+            const int pos = end - j;
+            if (tokens[pos - 2*period] != tokens[pos - period]) {
+                if (++changes > span/5) {
+                    return false;
+                }
+            } else if (tokens[pos - period] != (j == 1 ? sampled : tokens[pos])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    llama_token resolve(int end, int period, int span, int offset) const {
+        const llama_token a = tokens[end - 2*period + offset];
+        const llama_token b = tokens[end -   period + offset];
+        if (a == b) {
+            return a;
+        }
+
+        // Reuse a changed field only when all earlier occurrences of (a, b) agree on its current value.
+        llama_token value = LLAMA_TOKEN_NULL;
+        for (int j = 1; j <= span && offset + j < period; ++j) {
+            const int pos = end - j;
+            if (tokens[pos - 2*period] == a && tokens[pos - period] == b) {
+                const llama_token current = j == 1 ? sampled : tokens[pos];
+                if (value != LLAMA_TOKEN_NULL && value != current) {
+                    return LLAMA_TOKEN_NULL;
+                }
+                value = current;
+            }
+        }
+        return value;
+    }
+
+    void extend(int budget) {
+        if (sent.width >= budget) {
+            return;
+        }
+
+        const int end = int(tokens.size()) + 1;
+        for (int period = std::max(8, sent.width + 2); period <= max_period; ++period) {
+            const int span = std::min(period, 32);
+            if (end < 2*period + span) {
+                break;
+            }
+            if (!aligned(end, period, span)) {
+                continue;
+            }
+
+            // Keep the entire original draft. Stop before a source would reach the sample.
+            int i = 0;
+            for (; i < std::min(budget, period - 1); ++i) {
+                const llama_token id = resolve(end, period, span, i);
+                if (id == LLAMA_TOKEN_NULL || (i < sent.width && tokens[sent.start + i] != id)) {
+                    break;
+                }
+                pattern[i] = id;
+            }
+            if (i > sent.width) {
+                sent.start = 0;
+                sent.width = uint16_t(i);
+                return;
+            }
+        }
+    }
+
+    const llama_token * proposal() const {
+        return sent.start ? tokens.data() + sent.start : pattern;
+    }
+
     void feedback(const llama_tokens & prompt, size_t end) {
         if (!adaptive || accepted < 0 || !sent.width || end >= prompt.size() || prompt[end] != sampled) {
             return;
@@ -297,10 +373,14 @@ struct common_hyperword_dictionary::state {
         // Check the committed IDs. A checkpoint replay can include a target correction in the count.
         int32_t verified = 0;
         while (verified < accepted && end + 1 + verified < prompt.size() &&
-                tokens[sent.start + verified] == prompt[end + 1 + verified]) {
+                proposal()[verified] == prompt[end + 1 + verified]) {
             ++verified;
         }
         match & rule = lookup(tokens.back(), sampled);
+        // An aligned repeat can extend a context that has no dictionary entry yet.
+        if (!rule.start) {
+            return;
+        }
         rule.limit = uint16_t(verified == sent.width ? std::min(ceiling, sent.limit + 1) : std::max(1, (sent.limit + verified) / 2));
         rule.skip = verified == 0;
     }
@@ -376,8 +456,10 @@ void common_hyperword_dictionary::draft(const llama_tokens & prompt, llama_token
     if (!d.sent.limit) {
         d.sent.limit = uint16_t(d.ceiling);
     }
-    d.select(d.sent, uint16_t(std::min<int32_t>(d.sent.limit, budget)));
+    const uint16_t limit = uint16_t(std::min<int32_t>(d.sent.limit, budget));
     d.sampled = last;
-    const auto source = d.tokens.begin() + d.sent.start;
+    d.select(d.sent, limit);
+    d.extend(limit);
+    const auto source = d.proposal();
     result.insert(result.end(), source, source + d.sent.width);
 }

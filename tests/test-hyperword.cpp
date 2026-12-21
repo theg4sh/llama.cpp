@@ -259,6 +259,62 @@ static void print_list(const llama_tokens & tokens) {
     printf("]");
 }
 
+static void test_fields(bool coq) {
+    auto spec = make_drafter(3);
+    llama_tokens history;
+    for (int id = 90; id <= 93; ++id) {
+        history.insert(history.end(), {20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, id, id, 13, id, 17, 18});
+    }
+    history.resize(history.size() - 5);
+    // Both earlier fields supplied the same value. A conflict now stops the draft at the literal.
+    for (int last : {93, 94}) {
+        const auto result = propose(spec.get(), history, last);
+        GGML_ASSERT(result == (last == 93 ? llama_tokens{13, 93, 17} : llama_tokens{13}));
+        if (coq) {
+            printf("Example field%d : Fields.extend 3 [] (13 :: match Fields.resolve [93;%d] with Some x => [x;17] | None => [] end) = ", last, last);
+            print_list(result);
+            printf(". Proof. vm_compute. reflexivity. Qed.\n");
+        }
+    }
+    history.back() = 94;
+    GGML_ASSERT(propose(spec.get(), history, 94, 2) == llama_tokens({13, 94}));
+    history.resize(history.size() - 2);
+    GGML_ASSERT(propose(spec.get(), history, 33).empty());
+
+    // At period 128 the shortest supporting history has 287 committed IDs and the sample.
+    history.clear();
+    for (int i = 0; i < 287; ++i) {
+        history.push_back(i % 128);
+    }
+    history[31] = 1001;
+    history[159] = 1002;
+    spec = make_drafter(512);
+    GGML_ASSERT(propose(spec.get(), history, 1003) == llama_tokens(history.end() - 127, history.end()));
+    history.erase(history.begin());
+    GGML_ASSERT(propose(spec.get(), history, 1003).empty());
+}
+
+static void test_field_feedback() {
+    common_hyperword_dictionary dict({4096, true}, 4);
+    llama_tokens prompt, result;
+    auto append = [&](int start) {
+        for (int id = start; id < start + 4; ++id) {
+            prompt.insert(prompt.end(), {30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, id, 44, 45, 46, id, 47, 48, 49});
+        }
+        prompt.resize(prompt.size() - 6);
+    };
+    append(90);
+    dict.draft(prompt, 45, 4, result);
+    GGML_ASSERT(result == llama_tokens({46, 93, 47, 48}));
+    // The correction counts in the callback. Only the literal and the substituted field matched.
+    dict.accept(3);
+    prompt.insert(prompt.end(), {45, 46, 93, 88, 48, 49});
+    append(94);
+    result.clear();
+    dict.draft(prompt, 45, 4, result);
+    GGML_ASSERT(result == llama_tokens({46, 97, 47}));
+}
+
 // Emit checkable equations instead of trusting a second C++ implementation.
 static void test_prompts(common_speculative * spec, bool coq) {
     if (coq) {
@@ -299,9 +355,16 @@ static void test_prompts(common_speculative * spec, bool coq) {
         // Exercise clipped and nested joins beyond the exhaustive small domain.
         for (int limit : {0, 1, 3, 8}) {
             const llama_tokens repeated(32, 2);
+            llama_tokens joined;
+            common_hyperword_prompt::draft(repeated, 2, limit, joined);
             printf("Example clip%d : draft [2;2] ", limit);
             print_list(repeated);
             printf(" %d = ", limit);
+            print_list(joined);
+            printf(". Proof. vm_compute. reflexivity. Qed.\n");
+            printf("Example extend%d : Fields.extend %d ", limit, limit);
+            print_list(joined);
+            printf(" (repeat 2 %d) = ", limit);
             print_list(propose(spec, repeated, 2, limit));
             printf(". Proof. vm_compute. reflexivity. Qed.\n");
         }
@@ -378,9 +441,11 @@ int main(int argc, char ** argv) {
     const bool coq = strcmp(argv[1], "--coq") == 0;
     test_packing();
     test_prompts(spec.get(), coq);
+    test_fields(coq);
     if (coq) {
         return 0;
     }
+    test_field_feedback();
     test_consensus();
     test_incremental();
     test_warmup();
