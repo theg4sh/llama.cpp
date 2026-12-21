@@ -2644,7 +2644,7 @@ for cmd in (["z3"], [sys.executable, "-c", parse]):
 
 ## Qwen4 hyperwords over long continuations
 
-**The drafter uses only the last 512 committed tokens.** Its phrases can still become longer if the recent text becomes more repetitive. Earlier text outside that window cannot change the proposed word for an identical suffix and sampled token.
+**At `46af100` the drafter used only the last 512 committed tokens.** Its phrases could still become longer if the recent text became more repetitive. Earlier text outside that window could not change the proposed word for an identical suffix and sampled token. See the [subsequent dictionary and streaming changes](#persistent-hyperword-dictionaries-on-qwen4).
 
 | Workload | Output IDs | Serial t/s | N-gram t/s | Hyperword t/s | N-gram accepted / proposed | Hyperword accepted / proposed |
 |---|---:|---:|---:|---:|---:|---:|
@@ -2748,3 +2748,46 @@ cases = [(code, 3072), (cycle, 1536), (prose, 1536)]
 Use the server's final `predicted_per_second` for generation speed. For each 512-token interval, divide the change in `predicted_n` by the change in `predicted_ms` in seconds. Exclude the first token from the first interval because the prompt pass produces it. Attribute accepted drafts to the interval in which the verifier reports them. A batch can cross an interval boundary. Compare the concatenated output IDs, excluding the empty end event.
 
 The order was `hyperword` (code, cycle, prose), `none` (prose, code, cycle), then `ngram-map-k` (cycle, prose, code) with a cap of eight. Repeat the cycle with `hyperword` at 16 then 3, then use the temporary longer history for code and prose at eight. The n-gram method takes its eight-token length from the map's value size. The launcher normally uses 2,048 context positions. The tests used 8,192 to avoid shifting the context.
+
+## Persistent hyperword dictionaries on Qwen4
+
+The [incremental drafter](common/hyperword.cpp) keeps a stack, pair table and index of the longest phrase after each two-token context. An exact comparison checks the retained IDs at each call. If the prefix matches, only appended tokens require new joins. An eviction, rollback or edit within retained history triggers a rebuild. The ordinary append path still reads the retained prefix. This is a bounded linear comparison, followed by incremental work.
+
+Each active slot allocates its own tables on first use. On this x86-64 build the arrays take about 192 KiB at 4,096 tokens and 1.5 MiB at 32,768 tokens, excluding allocator and container overhead. Each token needs four bytes for the ID and eight bytes for the stack. Each of the two tables has the next power of two at or above twice the history length in slots. The pair table uses ten bytes per slot and the context index uses eight. The [runtime flags](docs/speculative.md#experimental-graph-words-hyperword) leave the 512-token replay codec and target KV positions unchanged.
+
+### Draft length and throughput
+
+I repeated the [Qwen4 setup and prompts](#reproducing-the-qwen4-runs) on 2026-12-21 with `--spec-type hyperword --spec-hyperword-history 4096`. The two code and story runs used `--spec-draft-n-max 8`, first with adaptation enabled and then with `--no-spec-hyperword-adaptive` in a fresh server. Each request started with zero cached tokens. Timings are one measurement per case on the same EPYC host.
+
+| Workload | Policy | Accepted / proposed | Acceptance | Generation t/s | Request s |
+|---|---|---:|---:|---:|---:|
+| Code, 3,072 IDs | Fixed | 1,899 / 2,737 | 69.38% | 21.85 | 141.76 |
+| Code, 3,072 IDs | Adaptive | 1,885 / 2,348 | 80.28% | 23.45 | 132.19 |
+| Story, 1,536 IDs | Fixed | 183 / 534 | 34.27% | 15.27 | 101.17 |
+| Story, 1,536 IDs | Adaptive | 248 / 443 | 55.98% | 16.53 | 93.50 |
+
+Both code runs matched the earlier serial IDs exactly. Adaptive drafting proposed 389 fewer IDs and accepted 14 fewer, with a 7.3% higher generation rate. The fixed result was close to the earlier 21.90 t/s with a fresh 4,096-token scan. Code and story requests fit entirely in the new history. Both story runs first differed from serial at token 165, and from each other at token 313. Their timings describe different continuations.
+
+An earlier experiment adjusted one limit for the entire sequence. On the same code IDs it accepted 1,624 / 2,334 proposals at 19.18 t/s. A miss could shorten drafts for unrelated phrases. The implemented controller tracks each two-token context separately and checks the committed IDs because checkpoint replay can include a correction in the callback count.
+
+On the six-token cycle with a ceiling of 16, adaptive drafting accepted all 1,413 proposals and matched all 1,536 serial IDs. Generation took 25.92 s including prefill and ran at 60.80 t/s during decoding.
+
+I also ran `-np 2 -c 16384` at that ceiling. Slot 0 generated 5,120 IDs and accepted all 4,783 proposals across history evictions. Slot 1 used the same instruction with `green sea, gold leaf, ` repeated 12 times. Its 256 IDs and 220 accepted proposals matched a standalone request and a repeat on slot 0 after reuse. The long output differed from the single-slot output at the first sampled token. It began with `10.` (three IDs), followed by 5,117 IDs of the expected cycle. The same prefix appeared with concurrent requests and `--spec-type none` in two 48-token checks. The prompt run alone on the two-slot server matched the original start with either mode. The difference occurred before drafting and depended on how requests were batched.
+
+### Dictionary cost and reuse
+
+I replayed the same three 65,536-ID traces from the [long continuation study](#qwen4-hyperwords-over-long-continuations). I pinned a single C++ driver to CPU 10 and compiled with GCC, `-O3 -march=native`. For each prefix length from 1 through 65,535, I passed the next recorded ID as the sampled token with a budget of eight. I compared the earlier 4,096-token scanner on the same aligned suffix with the persistent dictionary on the full prefix, with adaptation disabled. To keep the reference suffix aligned, erase its first 512 IDs each time it exceeds 4,096. Record each result length and all proposed IDs. Time the entire loop, excluding file I/O. Both paths include empty results.
+
+| Trace | Fresh scan, us per prefix | Incremental, us per prefix | Proposed IDs |
+|---|---:|---:|---:|
+| C++ source | 43.322 | 0.489 | 94,645 |
+| Six-token cycle | 36.644 | 0.478 | 523,637 |
+| Numbered unit tests | 51.060 | 0.500 | 380,326 |
+
+These are medians of three runs of the drafter alone. Model inference dominates end-to-end time. All 196,605 results matched byte for byte, including a separate incremental replay under AddressSanitizer and UndefinedBehaviorSanitizer. The [native tests](tests/test-hyperword.cpp) additionally check edits, short histories, rollback, acceptance feedback, slot reuse and clipping. Z3 and Bitwuzla each passed 86 example and counterexample pairs across the six solver files, including 11 for hyperwords. Rocq checked the [resumption and shared-stack proofs](tests/Hyperword.v) and 2,048 generated equations without axioms.
+
+### Streaming token IDs
+
+The fixed story run reproduced the earlier text and all 1,536 IDs from the non-streaming response. The old stream delivered 1,402 IDs. The [streaming fix](tools/server/server-context.cpp) returned both IDs `[25677, 232]` in all 134 events that encoded a space followed by U+1F60A. Concatenate the ID arrays through the final event.
+
+The [completion regression](tools/server/tests/unit/test_completion.py) forces a multi-token character and a limit inside it. In a separate Qwen4 check I forced ASCII, U+1F60A, U+20AC and U+00E9 with a grammar. Both settings of `return_tokens` gave matching streamed and non-streamed IDs at limits of 2, 3, 7, 24 and 40. When a limit cut a character, the stream withheld unfinished text and returned pending IDs in the final event. The non-streaming JSON represented the incomplete bytes as U+FFFD. The completed text matched exactly.

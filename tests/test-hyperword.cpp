@@ -19,9 +19,9 @@ static common_speculative_ptr make_drafter(int32_t limit) {
     return spec;
 }
 
-static llama_tokens propose(common_speculative * spec, const llama_tokens & prompt, llama_token last, int32_t limit = -1) {
+static llama_tokens propose(common_speculative * spec, const llama_tokens & prompt, llama_token last, int32_t limit = -1, llama_seq_id seq = 0) {
     llama_tokens result;
-    auto & dp = common_speculative_get_draft_params(spec, 0);
+    auto & dp = common_speculative_get_draft_params(spec, seq);
     dp.drafting = true;
     dp.n_max    = limit;
     dp.prompt   = &prompt;
@@ -31,6 +31,99 @@ static llama_tokens propose(common_speculative * spec, const llama_tokens & prom
     GGML_ASSERT(!dp.drafting);
     dp = {};
     return result;
+}
+
+static void test_incremental() {
+    std::mt19937 rng(173);
+    for (int32_t history : {4, 7, 31, 64, 127, 512}) {
+        common_hyperword_dictionary dict({history, false}, 16);
+        llama_tokens prompt;
+        const size_t stride = std::max(1, history / 8);
+        for (int i = 0; i < 2048; ++i) {
+            if (i % 103 == 102) {
+                prompt.resize(prompt.size() - 13);
+            }
+            if (i % 47 == 46) {
+                prompt[prompt.size() - 3] ^= 1;
+            }
+            prompt.insert(prompt.end(), 1 + rng() % 3, rng() % 5);
+            const llama_token last = rng() % 5;
+            const size_t excess = prompt.size() > size_t(history) ? prompt.size() - history : 0;
+            const size_t start = (excess + stride - 1) / stride * stride;
+            const llama_tokens suffix(prompt.begin() + start, prompt.end());
+            llama_tokens expected, actual;
+            common_hyperword_prompt::draft(suffix, last, 16, expected);
+            dict.draft(prompt, last, 16, actual);
+            GGML_ASSERT(actual == expected);
+        }
+    }
+
+    // The only matching phrase is older than the prompt codec's block size.
+    llama_tokens history(128, 42);
+    for (int i = 0; i < 640; ++i) {
+        history.push_back(1000 + i);
+    }
+    history.push_back(42);
+    common_hyperword_dictionary small({512, false}, 8);
+    common_hyperword_dictionary large({4096, false}, 8);
+    llama_tokens result;
+    small.draft(history, 42, 8, result);
+    GGML_ASSERT(result.empty());
+    large.draft(history, 42, 8, result);
+    GGML_ASSERT(result == llama_tokens(8, 42));
+    result.clear();
+    history[0] = LLAMA_TOKEN_NULL;
+    large.draft(history, 42, 8, result);
+    GGML_ASSERT(result.empty());
+    std::fill_n(history.begin(), 128, 43);
+    large.draft(history, 42, 8, result);
+    GGML_ASSERT(result.empty());
+
+    common_hyperword_dictionary max_size({32768, false}, 512);
+    llama_tokens repeated(32768, INT32_MAX);
+    max_size.draft(repeated, INT32_MAX, 512, result);
+    GGML_ASSERT(!result.empty() && result.size() <= 512 && result == llama_tokens(result.size(), INT32_MAX));
+}
+
+static void test_adaptive() {
+    common_params_speculative params;
+    params.types = { COMMON_SPECULATIVE_TYPE_HYPERWORD };
+    params.draft.n_max = 8;
+    common_speculative_ptr spec(common_speculative_init(params, 2));
+    llama_tokens prompt(128, 43);
+    prompt.insert(prompt.end(), 128, 42);
+    GGML_ASSERT(propose(spec.get(), prompt, 42).size() == 8);
+
+    // A replay includes the correction in the callback count. The first proposed ID missed.
+    common_speculative_accept(spec.get(), 0, 1);
+    prompt.insert(prompt.end(), {42, 77, 43});
+    GGML_ASSERT(propose(spec.get(), prompt, 43).size() == 8);
+    prompt.push_back(42);
+    GGML_ASSERT(propose(spec.get(), prompt, 42).empty());
+    prompt.push_back(42);
+    GGML_ASSERT(propose(spec.get(), prompt, 42).size() == 4);
+    GGML_ASSERT(propose(spec.get(), prompt, 42, -1, 1).size() == 8);
+    common_speculative_accept(spec.get(), 0, 4);
+    prompt.insert(prompt.end(), 5, 42);
+    GGML_ASSERT(propose(spec.get(), prompt, 42).size() == 5);
+    common_speculative_accept(spec.get(), 0, 0);
+    prompt.push_back(42);
+    GGML_ASSERT(propose(spec.get(), prompt, 42).empty());
+    prompt.push_back(42);
+    GGML_ASSERT(propose(spec.get(), prompt, 42).size() == 2);
+    common_speculative_begin(spec.get(), 0, prompt);
+    GGML_ASSERT(propose(spec.get(), prompt, 42).size() == 8);
+    common_speculative_accept(spec.get(), 0, 3);
+    prompt.insert(prompt.end(), {42, 42, 42, 77, 42});
+    GGML_ASSERT(propose(spec.get(), prompt, 42).size() == 5);
+    GGML_ASSERT(propose(spec.get(), prompt, 42, 1).size() == 1);
+
+    params.hyperword.adaptive = false;
+    spec.reset(common_speculative_init(params, 1));
+    GGML_ASSERT(propose(spec.get(), prompt, 42).size() == 8);
+    common_speculative_accept(spec.get(), 0, 0);
+    prompt.push_back(42);
+    GGML_ASSERT(propose(spec.get(), prompt, 42).size() == 8);
 }
 
 static void test_packing() {
@@ -176,6 +269,8 @@ int main(int argc, char ** argv) {
     if (coq) {
         return 0;
     }
+    test_incremental();
+    test_adaptive();
 
     const llama_tokens repeated(32, 0);
     GGML_ASSERT(propose(spec.get(), repeated, 0, 1) == llama_tokens{0});

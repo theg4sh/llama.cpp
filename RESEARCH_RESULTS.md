@@ -187,8 +187,9 @@ All five [launcher presets](run-fastest.sh) resolved their local model files. Th
 |---|---:|
 | Release tests | 81/81 passed |
 | CPU `MUL_MAT_ID` tests | 1,838/1,838 passed |
-| Z3 proof pairs on `mz32-devel` | 82/82 passed |
-| Bitwuzla proof pairs on `mz32-devel` | 82/82 passed |
+| Z3 proof pairs on `mz32-devel` | 86/86 passed |
+| Bitwuzla proof pairs on `mz32-devel` | 86/86 passed |
+| Hyperword specification and generated cases | Rocq verified 2,044 binary cases and 4 clipping cases without axioms |
 | Rocq kernel and memory modules | 4 verified without axioms |
 | Native NUMA routing cases | 80/80 per tested mask |
 | Two-node and four-node KVM cases | 80/80 each |
@@ -201,11 +202,13 @@ The [mathematical proofs](RESEARCH_SUMMARY.md#verification-and-papers) cover ari
 
 ## 10. Hyperword compression
 
-The [lossless codec and drafter](docs/speculative.md#experimental-graph-words-hyperword) share a fixed pair table. The server packs paused text prompts into literals and backward references, then replays the original IDs at their original positions. During generation the drafter proposes a bounded slice after a matching two-token context. Target verification is still required.
+The [lossless codec and drafter](docs/speculative.md#experimental-graph-words-hyperword) share the same pair-joining algorithm. The server packs paused text prompts into literals and backward references, then replays the original IDs at their original positions. During generation the drafter proposes a bounded slice after a matching two-token context. Target verification is still required.
 
 On the [Qwen2.5 test](RESEARCH_HISTORY.md#lossless-hyperwords-on-epyc), 24/24 greedy replies matched serial decoding. The 24 requests took 21.806 s with hyperwords and 33.532 s with serial decoding. Repetitive prompts account for most of the gain. This test does not guarantee identical outputs for different batch shapes or a speedup for fresh prose.
 
-In the [long Qwen4 runs](RESEARCH_HISTORY.md#qwen4-hyperwords-over-long-continuations), the drafter reused only the latest 512 committed tokens. On 3,072 tokens of repetitive code, serial, n-gram and hyperword produced identical IDs at 15.53, 19.12 and 20.36 t/s respectively. A temporary 4,096-token draft history reached 21.90 t/s on the same IDs. The prose outputs differed. The wider history is experimental and the launcher defaults are unchanged.
+In the [long Qwen4 runs](RESEARCH_HISTORY.md#qwen4-hyperwords-over-long-continuations), the drafter reused only the latest 512 committed tokens. On 3,072 tokens of repetitive code, serial, n-gram and hyperword produced identical IDs at 15.53, 19.12 and 20.36 t/s respectively. A temporary 4,096-token draft history reached 21.90 t/s on the same IDs. The prose outputs differed.
+
+The [incremental dictionary](RESEARCH_HISTORY.md#persistent-hyperword-dictionaries-on-qwen4) now keeps up to 4,096 committed IDs per slot by default. On the same code prompt it measured 21.85 t/s with a fixed limit of eight and 23.45 t/s with adaptive limits up to eight. All 3,072 IDs matched serial in both runs. These are single measurements. The launcher still uses its existing presets. Select `--spec-type hyperword` to try the dictionary.
 
 The separate `poc-branch` holds the learned embeddings, graph research and sibling-thread pipeline. The Qwen4 pipeline did not produce a repeatable gain over the same worker placement. The ternary kernels and migration tools remain on `poc-ternary`. Historical hashes in these notes identify the original measurements before the branch split.
 
@@ -248,7 +251,7 @@ GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=all \
 | Exact attribution of stock versus LTS kernel differences | Partially resolved |
 | Physical DRAM bandwidth and channel counter measurements | Open research |
 | Original master, rebased upstream and branch | Completed for Qwen4 pp512 and tg64 on 32 pinned cores |
-| Lossless hyperword replay and verified drafting | Implemented and tested with Qwen2.5 |
+| Lossless hyperword replay and verified drafting | Implemented and tested with Qwen2.5 and Qwen4 |
 
 The largest demonstrated practical benefits came from expert placement, adaptive CPU affinity and speculative decoding on repetitive workloads. The remaining opportunities are predominantly memory bandwidth, hardware topology and model compression.
 

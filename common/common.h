@@ -401,6 +401,14 @@ struct common_params_speculative_ngram_cache {
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
 };
 
+struct common_params_speculative_hyperword {
+    static constexpr int32_t min_history = 4;
+    static constexpr int32_t max_history = 32768;
+
+    int32_t history = 4096;
+    bool adaptive = true;
+};
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -416,6 +424,7 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k4v;
 
     common_params_speculative_ngram_cache ngram_cache;
+    common_params_speculative_hyperword hyperword;
 
     bool has_dft() const {
         return !draft.mparams.empty();

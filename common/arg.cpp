@@ -4516,6 +4516,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
     add_opt(common_arg(
+        {"--spec-hyperword-history"}, "N",
+        string_format("maximum committed tokens per hyperword dictionary (%d to %d, default: %d)",
+            common_params_speculative_hyperword::min_history, common_params_speculative_hyperword::max_history,
+            params.speculative.hyperword.history),
+        [](common_params & params, int value) {
+            if (value < common_params_speculative_hyperword::min_history || value > common_params_speculative_hyperword::max_history) {
+                throw std::invalid_argument("hyperword history is out of range");
+            }
+            params.speculative.hyperword.history = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_HYPERWORD_HISTORY"));
+    add_opt(common_arg(
+        {"--spec-hyperword-adaptive"},
+        {"--no-spec-hyperword-adaptive"},
+        string_format("adapt hyperword draft length up to --spec-draft-n-max (default: %s)",
+            params.speculative.hyperword.adaptive ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.hyperword.adaptive = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_HYPERWORD_ADAPTIVE"));
+    add_opt(common_arg(
         {"--spec-ngram-mod-n-min"}, "N",
         string_format("minimum number of ngram tokens to use for ngram-based speculative decoding (default: %d)", params.speculative.ngram_mod.n_min),
         [](common_params & params, int value) {

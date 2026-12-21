@@ -36,6 +36,7 @@ qwen2.5-short keeps batched prompts and verifies at most three tokens in a singl
 Use qwen2.5 for long copies or --spec-type none for the serial decoding path.
 
   ./run-fastest.sh qwen4 --port 8080
+  ./run-fastest.sh qwen4 -c 8192 --spec-type hyperword --spec-hyperword-history 4096 --spec-draft-n-max 8
   GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=all ./run-fastest.sh qwen4 --load-mode none
   ./run-fastest.sh qwen2.5 cli -st -p "Explain CPU caches."
 HELP

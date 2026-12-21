@@ -126,6 +126,20 @@ Section Mining.
         scan tail s d b
     end.
 
+  (* For each context key the dictionary retains its best word alongside the stack and rules. *)
+  Definition extend (state : list word * list word * option word) (id : nat) :=
+    let '(s, d, b) := state in push s (Atom id) d b.
+
+  Theorem resume_exact prefix suffix stack seen best :
+    let '(s, d, b) := fold_left extend prefix (stack, seen, best) in
+    scan suffix s d b = scan (prefix ++ suffix) stack seen best.
+  Proof.
+    revert stack seen best. induction prefix as [|id tail IH]; intros stack seen best.
+    - reflexivity.
+    - cbn [fold_left extend app scan].
+      destruct (push stack (Atom id) seen best) as [[s d] b]. apply IH.
+  Qed.
+
   Lemma scan_exact input stack seen best :
     candidate (unpack stack) best ->
     let '(s, b) := scan input stack seen best in
@@ -171,6 +185,15 @@ Section Mining.
   Qed.
 End Mining.
 
+(* All context keys share one stack and one set of pairs. *)
+Lemma push_same_rules key key' stack w seen b b' :
+  fst (push key stack w seen b) = fst (push key' stack w seen b').
+Proof.
+  revert w b b'. induction stack as [|a rest IH]; intros w b b'; cbn [push].
+  - reflexivity.
+  - destruct (in_dec eq_word (Join a w) seen); [apply IH|reflexivity].
+Qed.
+
 (* Target verification. A state can contain the entire accepted history.
    The target returns its next token and its successor state. *)
 Section Verification.
@@ -209,6 +232,8 @@ End Verification.
 
 Print Assumptions emit_exact.
 Print Assumptions act_exact.
+Print Assumptions push_same_rules.
+Print Assumptions resume_exact.
 Print Assumptions round_trip.
 Print Assumptions draft_safe.
 Print Assumptions verify_exact.

@@ -288,6 +288,8 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N` | max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS_DRAFT) |
 | `--spec-draft-model, -md, --model-draft FNAME` | draft model for speculative decoding (default: unused)<br/>(env: LLAMA_ARG_SPEC_DRAFT_MODEL) |
 | `--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-dflash,draft-dspark,draft-dflash2,draft-lilicorr,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-cache,hyperword` | comma-separated list of types of speculative decoding to use (default: none)<br/><br/>(env: LLAMA_ARG_SPEC_TYPE) |
+| `--spec-hyperword-history N` | maximum committed tokens per hyperword dictionary (4 to 32768, default: 4096)<br/>(env: LLAMA_ARG_SPEC_HYPERWORD_HISTORY) |
+| `--spec-hyperword-adaptive, --no-spec-hyperword-adaptive` | adapt hyperword draft length up to --spec-draft-n-max (default: enabled)<br/>(env: LLAMA_ARG_SPEC_HYPERWORD_ADAPTIVE) |
 | `--spec-ngram-mod-n-min N` | minimum number of ngram tokens to use for ngram-based speculative decoding (default: 48) |
 | `--spec-ngram-mod-n-max N` | maximum number of ngram tokens to use for ngram-based speculative decoding (default: 64) |
 | `--spec-ngram-mod-n-match N` | ngram-mod lookup length (default: 24) |
@@ -650,7 +652,7 @@ These words will not be included in the completion, so make sure to add them to 
 
 `cache_prompt`: Re-use KV cache from a previous request if possible. This way the common prefix does not have to be re-processed, only the suffix that differs between the requests. Because (depending on the backend) the logits are **not** guaranteed to be bit-for-bit identical for different batch sizes (prompt processing vs. token generation) enabling this option can cause nondeterministic results. Default: `true`
 
-`return_tokens`: Return the raw generated token ids in the `tokens` field. Otherwise `tokens` remains empty. Default: `false`
+`return_tokens`: Return the raw generated token IDs in the `tokens` field. Streaming responses always include the IDs. Default: `false`
 
 `samplers`: The order the samplers should be applied in. An array of strings representing sampler type names. If a sampler is not set, it will not be used. If a sampler is specified more than once, it will be applied multiple times. Default: `["dry", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature"]` - these are all the available values.
 
@@ -720,8 +722,8 @@ These words will not be included in the completion, so make sure to add them to 
       - `prob`: token probability, with the value between 0.0 and 1.0
     - Number of elements in `top_probs` may be less than `n_probs`
 
-- `content`: Completion result as a string (excluding `stopping_word` if any). In case of streaming mode, will contain the next token as a string.
-- `tokens`: Same as `content` but represented as raw token ids. Only populated if `"return_tokens": true` or `"stream": true` in the request.
+- `content`: Completion result as a string (excluding `stopping_word` if any). Streaming responses send text once a UTF-8 character is complete.
+- `tokens`: Raw generated token IDs, populated if `"return_tokens": true` or `"stream": true`. A single streaming event can include several IDs for a multi-token character. Concatenate the arrays from all events, including the final event, which can carry pending IDs if generation ends inside a character.
 - `stop`: Boolean for use with `stream` to check whether the generation has stopped (Note: This is not related to stopping words array `stop` from input options)
 - `generation_settings`: The provided options above excluding `prompt` but including `n_ctx`, `model`. These options may differ from the original ones in some way (e.g. bad values filtered out, strings converted to tokens, etc.).
 - `model`: The model alias (for model path, please use `/props` endpoint)

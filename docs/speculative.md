@@ -180,18 +180,24 @@ See:
 ### Experimental graph words (`hyperword`)
 
 ```sh
-llama-server -m model.gguf --spec-type hyperword --spec-draft-n-max 8
+llama-server -m model.gguf --spec-type hyperword --spec-hyperword-history 4096 --spec-draft-n-max 8
 ```
 
-This opt-in drafter learns variable-length words from the last 512 committed prompt tokens in each slot. It needs no draft model. Each token starts as a leaf. When the same adjacent pair of stack entries occurs again, the drafter joins them into a reusable word. A word can itself be a child of a later join. Every join consumes a stack entry, so the window bounds the work and storage even for runs of one repeated token.
+This opt-in drafter learns variable-length words from committed prompt tokens. It needs no draft model. Each token starts as a leaf. When the same adjacent pair of stack entries occurs again, the drafter joins them into a reusable word. A word can itself be a child of a later join. Every join consumes a stack entry, so the history bounds the work and storage even for runs of one repeated token.
 
-Given the last prompt token and the newly sampled token, the drafter selects the longest word previously observed just after that two-token context. The latest occurrence wins ties. The drafter expands this one word in order up to the configured and per-request limits. With no match it leaves the draft empty. Rebuilding the graph on each request for a draft keeps rejected history and other slots out of the dictionary.
+Each slot keeps its own dictionary in memory. On each draft the drafter checks the retained IDs against the prompt and processes only new tokens if the prefix still matches. It rebuilds from the current prompt after an edit, rollback or eviction. A new request can reuse a matching prefix in the same slot. Unverified proposals never enter the dictionary. No dictionary is saved to disk.
+
+`--spec-hyperword-history N` limits the retained history to 4 through 32768 tokens per slot (default 4096). When full, the dictionary discards the oldest tokens in steps of one eighth of the limit, rounded down to at least one token. For example, after appending token 4097 it retains 3585 tokens. A larger history can discover longer repetitions at the cost of more memory and longer prefix checks. The draft history cannot extend beyond the active prompt.
+
+Given the last prompt token and the newly sampled token, the drafter selects the longest word previously observed just after that two-token context. The latest occurrence wins ties. With no match it leaves the draft empty. The drafter copies the word's original IDs in order, subject to the request limit and `--spec-draft-n-max` (at most 512).
+
+Adaptive drafting is enabled by default for hyperwords. Each two-token context starts at the configured ceiling. Full acceptance raises its limit by one up to the ceiling. Partial acceptance moves it halfway toward the verified count, with a minimum of one. A complete miss also skips the next occurrence of that context. A new request or a dictionary rebuild clears this feedback. Use `--no-spec-hyperword-adaptive` to always use the available length up to the limits.
 
 Only ordinary vocabulary IDs reach the target. It can verify multiple positions in one batch. The graph lives in the drafter and leaves GGUF weights, vocabulary and KV positions unchanged. Low acceptance or graph construction costs can make this slower than serial decoding.
 
 When the unified KV cache fills, the server can pause a text request and retain the prompt for recomputation. In hyperword mode it packs that replay buffer in blocks of at most 512 IDs. Each final stack entry is one 32-bit literal or a backward distance and length. The earlier phrase already occurs in the decoded prefix, so the buffer needs no separate dictionary. Blocks with no repeated pair use one literal per token. Invalid IDs cause a raw fallback for the whole prompt.
 
-The scheduler always counts original positions. Resumption expands the buffer once before ordinary decoding, including copies that overlap their source. This saves host storage while paused. It does not reduce the active KV allocation. During generation the same scan uses a fixed table with exact pair comparison and copies a selected word directly from its occurrence.
+The scheduler always counts original positions. Resumption expands the buffer once before ordinary decoding, including copies that overlap their source. This saves host storage while paused. It does not reduce the active KV allocation. The replay block size is independent of the draft history.
 
 #### Checking the hyperword implementation
 
@@ -203,7 +209,7 @@ cmake --build build -j 4 --target test-llama-archs test-hyperword llama-server l
 ctest --test-dir build -R '^test-hyperword$' --output-on-failure
 ```
 
-The [executable specification](../tests/Hyperword.v) proves lossless stack compression, ordered bounded expansion, sequential equivalence for compositional actions, and the origin and length of drafts. The verification theorem shows that the tokens returned by one match-based verification step form a nonempty prefix of serial output for any proposed word. This requires identical target decisions for the same accepted prefix in batch and serial execution. Floating-point differences, synthetic acceptance, and the implementation of the backend are outside that theorem.
+The [executable specification](../tests/Hyperword.v) proves lossless stack compression, ordered bounded expansion, sequential equivalence for compositional actions, and the origin and length of drafts. `push_same_rules` shows that context selection leaves the shared stack and pair rules unchanged. `resume_exact` proves that resuming a retained prefix gives the same scan result as processing the whole input for a given context. The verification theorem shows that the tokens returned by one match-based verification step form a nonempty prefix of serial output for any proposed word. This requires identical target decisions for the same accepted prefix in batch and serial execution. Floating-point differences, synthetic acceptance, and the implementation of the backend are outside that theorem.
 
 To compare C++ results against the specification with Coq 8.18, generate equations from the built test and check them in a separate directory.
 
@@ -214,7 +220,7 @@ build/bin/test-hyperword --coq > build/proof/Cases.v
 (cd build/proof && coqc -q Hyperword.v && coqc -q Cases.v && coqchk -silent -o Hyperword Cases)
 ```
 
-[Hyperword.smt2](../tests/Hyperword.smt2) checks reference and probe arithmetic, copy indices, stack coverage, clipping, target progress and in-place compaction. Run the file in Z3 and Bitwuzla. Each solver should give seven alternating sat and unsat pairs. In Rocq, `Packed.prompt_exact` checks expansion of legal references. The `Packed.scan_replay` theorem proves the scan has an earlier source for every final join and can reconstruct the whole prompt using one item per final stack entry. The native tests cover collisions, overlapping repeats, incompressible prompts, negative IDs, block boundaries, slot reuse and double expansion.
+[Hyperword.smt2](../tests/Hyperword.smt2) checks reference and probe arithmetic, copy indices, stack coverage, clipping, target progress, in-place compaction, eviction bounds, table capacity, context offsets and adaptive limits. Run the file in Z3 and Bitwuzla. Each solver should give eleven alternating sat and unsat pairs. In Rocq, `Packed.prompt_exact` checks expansion of legal references. The `Packed.scan_replay` theorem proves the scan has an earlier source for every final join and can reconstruct the whole prompt using one item per final stack entry. The native tests cover collisions, overlapping repeats, incompressible prompts, negative IDs, block boundaries, slot reuse and double expansion. They also compare incremental drafts with fresh scans after appends, rollbacks and edits and check feedback isolation across contexts and slots.
 
 The equations cover all nonempty binary prompts up to length nine with either next token, plus four clipping cases. This is a finite comparison with the C++ program. The universal proofs apply to the Coq definitions.
 

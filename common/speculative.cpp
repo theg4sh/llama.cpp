@@ -2513,27 +2513,40 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 };
 
-// Rebuild from committed history so rollback, slot reuse and prompt edits cannot leak rules.
 // See tests/Hyperword.v for the push, selection and verification semantics.
 struct common_speculative_impl_hyperword : public common_speculative_impl {
-    static constexpr int32_t window = common_hyperword_prompt::window;
+    std::vector<common_hyperword_dictionary> dictionaries;
 
     static int32_t limit(int32_t n) {
-        return std::clamp(n, 0, window);
+        return std::clamp(n, 0, common_hyperword_prompt::window);
     }
 
     common_speculative_impl_hyperword(const common_params_speculative & params, uint32_t n_seq)
-        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_HYPERWORD, n_seq, limit(params.draft.n_max)) {}
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_HYPERWORD, n_seq, limit(params.draft.n_max)) {
+        dictionaries.reserve(n_seq);
+        for (uint32_t i = 0; i < n_seq; ++i) {
+            dictionaries.emplace_back(params.hyperword, n_max);
+        }
+    }
 
-    void begin(llama_seq_id, const llama_tokens &) override {}
+    void begin(llama_seq_id seq_id, const llama_tokens &) override {
+        dictionaries[seq_id].begin();
+    }
+
     bool process(const common_batch &) override { return true; }
-    void accept(llama_seq_id, uint16_t, bool) override {}
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (!is_other) {
+            dictionaries[seq_id].accept(n_accepted);
+        }
+    }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
-        for (auto & dp : dparams) {
+        for (uint32_t i = 0; i < n_seq; ++i) {
+            auto & dp = dparams[i];
             if (dp.drafting) {
                 const int32_t budget = dp.n_max < 0 ? n_max : std::min(n_max, dp.n_max);
-                common_hyperword_prompt::draft(*dp.prompt, dp.id_last, budget, *dp.result);
+                dictionaries[i].draft(*dp.prompt, dp.id_last, budget, *dp.result);
             }
         }
     }

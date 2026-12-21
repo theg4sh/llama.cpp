@@ -2,6 +2,8 @@
 
 #include "common.h"
 
+#include <memory>
+
 // Private references never enter a model batch. size() counts the original positions.
 class common_hyperword_prompt {
 public:
@@ -18,4 +20,20 @@ public:
 private:
     size_t count = 0;
     llama_tokens data;
+};
+
+// One dictionary per sequence. Only confirmed prompt tokens can create rules.
+class common_hyperword_dictionary {
+public:
+    common_hyperword_dictionary(const common_params_speculative_hyperword & params, int32_t ceiling);
+    common_hyperword_dictionary(common_hyperword_dictionary &&) noexcept;
+    ~common_hyperword_dictionary();
+
+    void begin();
+    void draft(const llama_tokens & prompt, llama_token last, int32_t budget, llama_tokens & result);
+    void accept(uint16_t accepted);
+
+private:
+    struct state;
+    std::unique_ptr<state> dict;
 };

@@ -287,6 +287,20 @@ static void test(void) {
 
     printf("test-arg-parser: test invalid usage\n\n");
 
+    for (const char * value : {"-1", "0", "3", "32769"}) {
+        common_params spec_params;
+        argv = {"binary_name", "--spec-hyperword-history", value};
+        assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), spec_params, LLAMA_EXAMPLE_SERVER));
+    }
+
+    for (const char * value : {"4", "4097", "32768"}) {
+        common_params spec_params;
+        argv = {"binary_name", "--spec-type", "hyperword", "--spec-hyperword-history", value, "--no-spec-hyperword-adaptive"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), spec_params, LLAMA_EXAMPLE_SERVER));
+        assert(spec_params.speculative.hyperword.history == std::stoi(value));
+        assert(!spec_params.speculative.hyperword.adaptive);
+    }
+
     for (const char * flag : {"--spec-ngram-simple-min-hits", "--spec-ngram-map-k-min-hits", "--spec-ngram-map-k4v-min-hits"}) {
         common_params spec_params;
         argv = {"binary_name", flag, "65536"};

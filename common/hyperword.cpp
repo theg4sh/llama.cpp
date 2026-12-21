@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <stdexcept>
 #include <utility>
 
 namespace {
 
 constexpr uint32_t window = common_hyperword_prompt::window;
+static_assert(common_params_speculative_hyperword::max_history <= UINT16_MAX, "hyperword positions must fit in 16 bits");
 
 struct word {
     int32_t id;
@@ -25,49 +27,66 @@ struct phrase {
     uint32_t words = 0;
 };
 
-// Each token inserts at most one pair. Occupied slots intern ordered joins in this block.
+static uint32_t pair_hash(int32_t left, int32_t right) {
+    const uint32_t hash = uint32_t(left) * 0x9e3779b1u + uint32_t(right) * 0x85ebca77u;
+    return hash ^ (hash >> 16);
+}
+
+// The prompt codec and the persistent drafter use the same ordered joins.
+struct scanner {
+    uint16_t * first_end;
+    pair_key * keys;
+    word * stack;
+    uint32_t mask;
+    uint32_t depth;
+
+    template <typename OnJoin>
+    void push(llama_token id, uint32_t end, OnJoin on_join) {
+        word w = { id, 1, 0 };
+        while (depth > 0) {
+            const word a = stack[depth - 1];
+            uint32_t slot = pair_hash(a.id, w.id) & mask;
+            while (first_end[slot] && (keys[slot].left != a.id || keys[slot].right != w.id)) {
+                slot = (slot + 1) & mask;
+            }
+            if (!first_end[slot]) {
+                first_end[slot] = uint16_t(end);
+                keys[slot] = { a.id, w.id };
+                break;
+            }
+
+            --depth;
+            w = { -1 - int32_t(slot), uint16_t(a.width + w.width), uint16_t(end - first_end[slot]) };
+            on_join(end - w.width, w.width);
+        }
+        stack[depth++] = w;
+    }
+};
+
 static phrase scan(const llama_token * tokens, uint32_t n, llama_token last, llama_token * packed) {
     constexpr uint32_t slots = 2 * window;
     static_assert((slots & (slots - 1)) == 0, "power of two required");
     uint16_t first_end[slots] = {};
     pair_key keys[slots];
     word stack[window];
-    uint32_t depth = 0;
+    scanner s = { first_end, keys, stack, slots - 1, 0 };
     phrase best;
 
     for (uint32_t i = 0; i < n; ++i) {
-        word w = { tokens[i], 1, 0 };
-        while (depth > 0) {
-            const word a = stack[depth - 1];
-            const uint32_t hash = uint32_t(a.id) * 0x9e3779b1u + uint32_t(w.id) * 0x85ebca77u;
-            uint32_t slot = (hash ^ (hash >> 16)) & (slots - 1);
-            while (first_end[slot] && (keys[slot].left != a.id || keys[slot].right != w.id)) {
-                slot = (slot + 1) & (slots - 1);
+        s.push(tokens[i], i + 1, [&](uint32_t start, uint16_t width) {
+            if (!packed && start >= 2 && width >= best.width && tokens[start - 2] == tokens[n - 1] && tokens[start - 1] == last) {
+                best = { start, width };
             }
-            if (!first_end[slot]) {
-                first_end[slot] = i + 1;
-                keys[slot] = { a.id, w.id };
-                break;
-            }
-
-            --depth;
-            w = { -1 - int32_t(slot), uint16_t(a.width + w.width), uint16_t(i + 1 - first_end[slot]) };
-            // The input slice is the exact expansion of the join, including nested words.
-            const uint32_t start = i + 1 - w.width;
-            if (!packed && start >= 2 && w.width >= best.width && tokens[start - 2] == tokens[n - 1] && tokens[start - 1] == last) {
-                best = { start, w.width };
-            }
-        }
-        stack[depth++] = w;
+        });
     }
 
     if (packed) {
-        for (uint32_t i = 0; i < depth; ++i) {
+        for (uint32_t i = 0; i < s.depth; ++i) {
             const word w = stack[i];
             packed[i] = w.id >= 0 ? w.id : -int32_t((w.distance - 1) * window + w.width);
         }
     }
-    best.words = depth;
+    best.words = s.depth;
     return best;
 }
 
@@ -134,4 +153,169 @@ void common_hyperword_prompt::draft(const llama_tokens & prompt, llama_token las
     const phrase best = scan(tokens, n, last, nullptr);
     const uint32_t len = std::min<uint32_t>(best.width, budget);
     result.insert(result.end(), tokens + best.start, tokens + best.start + len);
+}
+
+struct common_hyperword_dictionary::state {
+    struct match {
+        uint16_t start = 0;
+        uint16_t width = 0;
+        uint16_t limit = 0;
+        bool skip = false;
+    };
+
+    uint32_t history;
+    bool adaptive;
+    int32_t ceiling;
+
+    size_t origin = 0;
+    llama_tokens tokens;
+    std::vector<uint16_t> first_end;
+    std::vector<pair_key> keys;
+    std::vector<word> stack;
+    std::vector<match> contexts;
+    uint32_t depth = 0;
+
+    match sent = {};
+    llama_token sampled = LLAMA_TOKEN_NULL;
+    int32_t accepted = -1;
+
+    state(const common_params_speculative_hyperword & params, int32_t cap) :
+        history(params.history), adaptive(params.adaptive), ceiling(std::clamp(cap, 0, common_hyperword_prompt::window)) {
+        if (params.history < params.min_history || params.history > params.max_history) {
+            throw std::invalid_argument("hyperword history is out of range");
+        }
+    }
+
+    match & lookup(llama_token left, llama_token right) {
+        const uint32_t mask = uint32_t(contexts.size() - 1);
+        uint32_t slot = pair_hash(left, right) & mask;
+        while (contexts[slot].width) {
+            const uint32_t start = contexts[slot].start;
+            if (tokens[start - 2] == left && tokens[start - 1] == right) {
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+        return contexts[slot];
+    }
+
+    void rebuild(size_t start) {
+        // A push inserts at most one pair. Each context needs a join, which consumes a stack entry.
+        if (stack.empty()) {
+            uint32_t slots = 1;
+            while (slots < 2 * history) {
+                slots *= 2;
+            }
+            tokens.reserve(history);
+            stack.resize(history);
+            keys.resize(slots);
+            first_end.resize(slots);
+            contexts.resize(slots);
+        } else {
+            std::fill(first_end.begin(), first_end.end(), 0);
+            std::fill(contexts.begin(), contexts.end(), match{});
+        }
+        tokens.clear();
+        depth = 0;
+        origin = start;
+    }
+
+    void append(const llama_tokens & prompt) {
+        const uint32_t first = uint32_t(tokens.size());
+        tokens.insert(tokens.end(), prompt.begin() + origin + first, prompt.end());
+        scanner s = { first_end.data(), keys.data(), stack.data(), uint32_t(keys.size() - 1), depth };
+        for (uint32_t i = first; i < tokens.size(); ++i) {
+            s.push(tokens[i], i + 1, [&](uint32_t start, uint16_t width) {
+                if (start >= 2) {
+                    match & best = lookup(tokens[start - 2], tokens[start - 1]);
+                    if (width >= best.width) {
+                        best.start = uint16_t(start);
+                        best.width = width;
+                    }
+                }
+            });
+        }
+        depth = s.depth;
+    }
+
+    void feedback(const llama_tokens & prompt, size_t end) {
+        if (!adaptive || accepted < 0 || !sent.width || end >= prompt.size() || prompt[end] != sampled) {
+            return;
+        }
+        // Check the committed IDs. A checkpoint replay can include a target correction in the count.
+        int32_t verified = 0;
+        while (verified < accepted && end + 1 + verified < prompt.size() &&
+                tokens[sent.start + verified] == prompt[end + 1 + verified]) {
+            ++verified;
+        }
+        match & rule = lookup(tokens.back(), sampled);
+        rule.limit = uint16_t(verified == sent.width ? std::min(ceiling, sent.limit + 1) : std::max(1, (sent.limit + verified) / 2));
+        rule.skip = verified == 0;
+    }
+};
+
+common_hyperword_dictionary::common_hyperword_dictionary(const common_params_speculative_hyperword & params, int32_t ceiling)
+    : dict(new state(params, ceiling)) {}
+
+common_hyperword_dictionary::common_hyperword_dictionary(common_hyperword_dictionary &&) noexcept = default;
+common_hyperword_dictionary::~common_hyperword_dictionary() = default;
+
+void common_hyperword_dictionary::begin() {
+    dict->sent = {};
+    dict->accepted = -1;
+    if (dict->adaptive) {
+        for (auto & rule : dict->contexts) {
+            rule.limit = 0;
+            rule.skip = false;
+        }
+    }
+}
+
+void common_hyperword_dictionary::accept(uint16_t accepted) {
+    dict->accepted = std::min(accepted, dict->sent.width);
+}
+
+void common_hyperword_dictionary::draft(const llama_tokens & prompt, llama_token last, int32_t budget, llama_tokens & result) {
+    state & d = *dict;
+    if (budget <= 0 || d.ceiling <= 0 || last < 0 || prompt.size() < 4) {
+        begin();
+        return;
+    }
+
+    // Align evictions to the prompt so a cold rebuild and a resumed request choose the same suffix.
+    const size_t stride = std::max(1u, d.history / 8);
+    const size_t start = prompt.size() <= d.history ? 0 : (prompt.size() - d.history + stride - 1) / stride * stride;
+    const size_t end = d.origin + d.tokens.size();
+    const bool extends = !d.tokens.empty() && end <= prompt.size() &&
+        std::equal(d.tokens.begin(), d.tokens.end(), prompt.begin() + d.origin);
+    const bool rebuild = !extends || start != d.origin;
+    if (!rebuild) {
+        d.feedback(prompt, end);
+    }
+    d.accepted = -1;
+    d.sent = {};
+
+    const size_t first = rebuild ? start : end;
+    if (std::any_of(prompt.begin() + first, prompt.end(), [](llama_token t) { return t < 0; })) {
+        begin();
+        return;
+    }
+    if (rebuild) {
+        d.rebuild(start);
+    }
+    d.append(prompt);
+    state::match & rule = d.lookup(prompt.back(), last);
+    if (rule.skip) {
+        // After a complete miss, skip only the next occurrence of this context.
+        rule.skip = false;
+        return;
+    }
+    d.sent = rule;
+    if (!d.sent.limit) {
+        d.sent.limit = uint16_t(d.ceiling);
+    }
+    d.sent.width = uint16_t(std::min<int32_t>(d.sent.width, std::min<int32_t>(d.sent.limit, budget)));
+    d.sampled = last;
+    const auto source = d.tokens.begin() + d.sent.start;
+    result.insert(result.end(), source, source + d.sent.width);
 }
