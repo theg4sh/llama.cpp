@@ -4591,10 +4591,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-ngram-simple-min-hits"}, "N",
         string_format("minimum hits for ngram-simple speculative decoding (default: %d)", params.speculative.ngram_simple.min_hits),
         [](common_params & params, int value) {
-            if (value < 1 || value > UINT16_MAX) {
-                throw std::invalid_argument("ngram min hits must be between 1 and 65535 inclusive");
-            }
-            params.speculative.ngram_simple.min_hits = value;
+            params.speculative.ngram_simple.min_hits = common_params_speculative_ngram_map::checked_min_hits(value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 
@@ -4622,10 +4619,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-ngram-map-k-min-hits"}, "N",
         string_format("minimum hits for ngram-map-k speculative decoding (default: %d)", params.speculative.ngram_map_k.min_hits),
         [](common_params & params, int value) {
-            if (value < 1 || value > UINT16_MAX) {
-                throw std::invalid_argument("ngram min hits must be between 1 and 65535 inclusive");
-            }
-            params.speculative.ngram_map_k.min_hits = value;
+            params.speculative.ngram_map_k.min_hits = common_params_speculative_ngram_map::checked_min_hits(value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 
@@ -4653,10 +4647,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-ngram-map-k4v-min-hits"}, "N",
         string_format("minimum hits for ngram-map-k4v speculative decoding (default: %d)", params.speculative.ngram_map_k4v.min_hits),
         [](common_params & params, int value) {
-            if (value < 1 || value > UINT16_MAX) {
-                throw std::invalid_argument("ngram min hits must be between 1 and 65535 inclusive");
-            }
-            params.speculative.ngram_map_k4v.min_hits = value;
+            params.speculative.ngram_map_k4v.min_hits = common_params_speculative_ngram_map::checked_min_hits(value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 

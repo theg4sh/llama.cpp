@@ -300,11 +300,22 @@ static void test(void) {
         assert(!spec_params.speculative.hyperword.adaptive);
     }
 
-    for (const char * flag : {"--spec-ngram-simple-min-hits", "--spec-ngram-map-k-min-hits", "--spec-ngram-map-k4v-min-hits"}) {
-        common_params spec_params;
-        argv = {"binary_name", flag, "65536"};
-        assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), spec_params, LLAMA_EXAMPLE_SERVER));
-    }
+    auto test_min_hits = [&](const char * flag, common_params_speculative_ngram_map common_params_speculative::* field) {
+        for (const char * value : {"-1", "0", "65536", "65537", "99999999999999999999"}) {
+            common_params spec_params;
+            argv = {"binary_name", flag, value};
+            assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), spec_params, LLAMA_EXAMPLE_SERVER));
+        }
+        for (const char * value : {"1", "65535"}) {
+            common_params spec_params;
+            argv = {"binary_name", flag, value};
+            assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), spec_params, LLAMA_EXAMPLE_SERVER));
+            assert((spec_params.speculative.*field).min_hits == std::stoi(value));
+        }
+    };
+    test_min_hits("--spec-ngram-simple-min-hits", &common_params_speculative::ngram_simple);
+    test_min_hits("--spec-ngram-map-k-min-hits", &common_params_speculative::ngram_map_k);
+    test_min_hits("--spec-ngram-map-k4v-min-hits", &common_params_speculative::ngram_map_k4v);
 
     // missing value
     argv = {"binary_name", "-m"};

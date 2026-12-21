@@ -27,6 +27,7 @@ llama_tokens common_ngram_simple_draft(
         const llama_tokens & tokens, llama_token sampled) {
     const size_t n = config.size_n;
     const size_t m = config.size_m;
+    const uint16_t min_hits = common_params_speculative_ngram_map::checked_min_hits(config.min_hits);
     const size_t min_tail = std::min(n, m);
     if (min_tail == 0 || tokens.size() < n + min_tail) {
         return {};
@@ -43,7 +44,7 @@ llama_tokens common_ngram_simple_draft(
         if (hits == 0) {
             nearest = end;
         }
-        if (++hits >= config.min_hits) {
+        if (++hits >= min_hits) {
             const size_t count = std::min(m, tokens.size() - nearest);
             return llama_tokens(tokens.begin() + nearest, tokens.begin() + nearest + count);
         }

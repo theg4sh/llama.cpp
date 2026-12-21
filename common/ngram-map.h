@@ -48,8 +48,9 @@ struct common_ngram_map {
     bool     key_only;
     uint16_t min_hits;
 
-    common_ngram_map(uint16_t sz_key, uint16_t sz_value, bool only_keys, uint16_t min_hits)
-        : size_key(sz_key), size_value(sz_value), key_only(only_keys), min_hits(min_hits), draft_limit(sz_value) {}
+    common_ngram_map(uint16_t sz_key, uint16_t sz_value, bool only_keys, int32_t min_hits)
+        : size_key(sz_key), size_value(sz_value), key_only(only_keys),
+          min_hits(common_params_speculative_ngram_map::checked_min_hits(min_hits)), draft_limit(sz_value) {}
 
     std::vector<common_ngram_map_bucket> keys;
     std::vector<std::array<common_ngram_map_slot, 4>> values; // empty in key-only mode

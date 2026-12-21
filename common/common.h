@@ -12,6 +12,7 @@
 #include <list>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -393,7 +394,14 @@ struct common_params_speculative_ngram_mod {
 struct common_params_speculative_ngram_map {
     uint16_t size_n   = 12; // ngram size for lookup
     uint16_t size_m   = 48; // mgram size for speculative tokens
-    uint16_t min_hits = 1;  // minimum hits at ngram/mgram lookup for mgram to be proposed
+    int32_t  min_hits = 1;  // keep the input wide until it fits the 16-bit hit counter
+
+    static uint16_t checked_min_hits(int32_t value) {
+        if (value < 1 || value > UINT16_MAX) {
+            throw std::invalid_argument("ngram min hits must be between 1 and 65535 inclusive");
+        }
+        return static_cast<uint16_t>(value);
+    }
 };
 
 struct common_params_speculative_ngram_cache {

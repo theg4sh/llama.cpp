@@ -2561,6 +2561,7 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, n_seq, params.size_m)
         , params(params)
     {
+        common_params_speculative_ngram_map::checked_min_hits(params.min_hits);
         SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
         SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d\n",
                 this->params.size_n, this->params.size_m, this->params.min_hits);
@@ -2985,12 +2986,8 @@ struct common_speculative {
 static common_ngram_map get_common_ngram_map(
         common_speculative_type type,
         const common_params_speculative_ngram_map & config) {
-    uint16_t size_key   = config.size_n;
-    uint16_t size_value = config.size_m;
-    bool     key_only   = type == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K;
-    uint16_t min_hits   = config.min_hits;
-
-    return common_ngram_map(size_key, size_value, key_only, min_hits);
+    const bool key_only = type == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K;
+    return common_ngram_map(config.size_n, config.size_m, key_only, config.min_hits);
 }
 
 static std::unique_ptr<common_speculative_impl_ngram_cache> create_state_ngram_cache(

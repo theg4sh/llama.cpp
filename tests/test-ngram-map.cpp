@@ -1,5 +1,7 @@
 #include "ngram-map.h"
 
+#include <stdexcept>
+
 static llama_tokens draft(common_ngram_map & map, const llama_tokens & history, llama_token last = 2) {
     llama_tokens result;
     common_ngram_map_draft(map, history, last, result);
@@ -9,6 +11,28 @@ static llama_tokens draft(common_ngram_map & map, const llama_tokens & history, 
 int main() {
     const llama_tokens a = {3, 4};
     const llama_tokens b = {7, 8};
+
+    for (int32_t min_hits : {-1, 0, 65536, 65537}) {
+        const common_params_speculative_ngram_map config{1, 1, min_hits};
+        try {
+            common_ngram_simple_draft(config, {1, 2}, 1);
+            GGML_ABORT("accepted invalid simple ngram threshold");
+        } catch (const std::invalid_argument &) {
+        }
+        try {
+            common_ngram_map map(1, 1, true, config.min_hits);
+            GGML_ABORT("accepted invalid ngram map threshold");
+        } catch (const std::invalid_argument &) {
+        }
+    }
+
+    llama_tokens repeated(UINT16_MAX, 1);
+    common_ngram_map saturated(1, 1, true, UINT16_MAX);
+    GGML_ASSERT(draft(saturated, repeated, 1).empty());
+    repeated.push_back(1);
+    GGML_ASSERT(draft(saturated, repeated, 1) == llama_tokens{1});
+    repeated.push_back(1);
+    GGML_ASSERT(draft(saturated, repeated, 1) == llama_tokens{1});
 
     GGML_ASSERT(common_ngram_simple_draft({2, 2, 2}, {1, 2, 3, 4, 1}, 2).empty());
     GGML_ASSERT(common_ngram_simple_draft({2, 2, 2}, {1, 2, 3, 4, 1, 2, 7, 8, 1}, 2) == b);
