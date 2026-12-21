@@ -2577,14 +2577,17 @@ static void load_hyperword_corpus(common_hyperword_corpus & corpus, const llama_
 struct common_speculative_impl_hyperword : public common_speculative_impl {
     static constexpr int32_t window = common_hyperword_prompt::window;
 
-    static int32_t limit(int32_t n) {
+    static int32_t limit(const common_params_speculative & params) {
+        const int32_t n = params.hyperword_n_max >= 0 ? params.hyperword_n_max : params.draft.n_max;
         return std::clamp(n, 0, window);
     }
 
+    const int32_t n_min;
     common_hyperword_corpus corpus;
 
     common_speculative_impl_hyperword(const common_params_speculative & params, uint32_t n_seq)
-        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_HYPERWORD, n_seq, limit(params.draft.n_max)) {
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_HYPERWORD, n_seq, limit(params))
+        , n_min(std::max(0, params.hyperword_n_min)) {
         if (params.hyperword_corpus.empty()) {
             return;
         }
@@ -2611,8 +2614,12 @@ struct common_speculative_impl_hyperword : public common_speculative_impl {
             if (dp.drafting) {
                 const int32_t budget = dp.n_max < 0 ? n_max : std::min(n_max, dp.n_max);
                 common_hyperword_prompt::draft(*dp.prompt, dp.id_last, budget, *dp.result);
-                if (dp.result->empty() && !corpus.empty()) {
+                if ((int32_t) dp.result->size() < n_min && !corpus.empty()) {
+                    dp.result->clear();
                     corpus.draft(*dp.prompt, dp.id_last, budget, *dp.result);
+                }
+                if ((int32_t) dp.result->size() < n_min) {
+                    dp.result->clear();
                 }
             }
         }
@@ -3196,7 +3203,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_HYPERWORD:
-                n_max = std::max(n_max, common_speculative_impl_hyperword::limit(spec->draft.n_max));
+                n_max = std::max(n_max, common_speculative_impl_hyperword::limit(*spec));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
@@ -3731,6 +3738,9 @@ void common_speculative_draft(common_speculative * spec) {
         for (auto & dp : dparams) {
             GGML_ASSERT(!dp.drafting || dp.result->empty());
 
+            if (dp.drafting && dp.n_max == 0) {
+                dp.drafting = false;
+            }
             if (dp.drafting) {
                 n_drafting++;
             }
@@ -3742,6 +3752,10 @@ void common_speculative_draft(common_speculative * spec) {
     }
 
     for (auto & impl : spec->impls) {
+        // Autoregressive drafters check their limit after sampling the first token.
+        if (impl->n_max <= 0) {
+            continue;
+        }
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
             impl->draft(dparams);
