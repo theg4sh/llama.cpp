@@ -78,8 +78,13 @@ def test_ptq1_quantize_cli_roundtrip(tmp_path, width, qtype):
     for path in (target, copied):
         reader = GGUFReader(path)
         assert reader.fields["general.file_type"].contents() == 143
-        assert reader.tensors[0].tensor_type == qtype
-        np.testing.assert_array_equal(reader.tensors[0].data, expected)
-        np.testing.assert_array_equal(dequantize(reader.tensors[0].data, qtype), dequantize(expected, qtype))
+        tensor = reader.tensors[0]
+        assert tensor.tensor_type == qtype
+        # The C++ writer includes trailing unit dimensions.
+        np.testing.assert_array_equal(tensor.shape[:2], [width, 128])
+        assert all(dim == 1 for dim in tensor.shape[2:])
+        payload = tensor.data.reshape(expected.shape)
+        np.testing.assert_array_equal(payload, expected)
+        np.testing.assert_array_equal(dequantize(payload, qtype), dequantize(expected, qtype))
         if qtype == GGMLQuantizationType.PTQ1_0:
-            np.testing.assert_array_equal(dequantize(reader.tensors[0].data, qtype), data)
+            np.testing.assert_array_equal(dequantize(payload, qtype), data)
