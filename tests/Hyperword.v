@@ -281,5 +281,96 @@ Theorem prompt_exact xs ws :
 Proof.
   intro H. apply prefix_exact in H. rewrite firstn_all in H. exact H.
 Qed.
+
+(* Each newly interned pair ends at the current token. A later hit therefore has an earlier source. *)
+Definition occurs w xs := exists p q, xs = (p ++ spell w) ++ q.
+
+Definition backed prefix w :=
+  match w with
+  | Atom _ => True
+  | Join _ _ => exists p q, prefix ++ spell w = (p ++ spell w) ++ q /\ q <> []
+  end.
+
+Fixpoint valid stack :=
+  match stack with
+  | [] => True
+  | w :: rest => valid rest /\ backed (unpack rest) w
+  end.
+
+Definition dictionary xs seen := forall w, In w seen -> occurs w xs.
+
+Lemma extend xs seen x : dictionary xs seen -> dictionary (xs ++ [x]) seen.
+Proof.
+  intros D w W. destruct (D w W) as [p [q H]].
+  exists p, (q ++ [x]). rewrite H, app_assoc. reflexivity.
+Qed.
+
+Lemma push_backed key seen prior x stack w best :
+  valid stack -> backed (unpack stack) w -> unpack stack ++ spell w = prior ++ [x] ->
+  dictionary prior seen ->
+  let '(s, d, _) := push key stack w seen best in
+  unpack s = prior ++ [x] /\ valid s /\ dictionary (prior ++ [x]) d.
+Proof.
+  revert w best. induction stack as [|a rest IH]; intros w best V B E D; cbn [push].
+  - split; [exact E|]. split; [exact (conj V B)|now apply extend].
+  - destruct (in_dec eq_word (Join a w) seen) as [H|H].
+    + cbn [unpack] in E. rewrite <- app_assoc in E. apply IH.
+      * exact (proj1 V).
+      * destruct (D _ H) as [p [q F]]. exists p, (q ++ [x]).
+        split; [cbn [spell] in *; rewrite E, F; repeat rewrite app_assoc; reflexivity|].
+        intro A. apply (f_equal (@length nat)) in A. rewrite app_length in A. simpl in A. lia.
+      * exact E.
+      * exact D.
+    + split; [exact E|]. split; [exact (conj V B)|].
+      intros v [H'|H']; [subst v|exact (extend prior seen x D v H')].
+      exists (unpack rest), []. rewrite app_nil_r. cbn [spell unpack] in *.
+      rewrite app_assoc. symmetry. exact E.
+Qed.
+
+Lemma scan_backed key input stack seen best :
+  valid stack -> dictionary (unpack stack) seen ->
+  valid (fst (scan key input stack seen best)).
+Proof.
+  revert stack seen best. induction input as [|x tail IH]; intros stack seen best V D.
+  - exact V.
+  - pose proof (push_backed key seen (unpack stack) x stack (Atom x) best V I eq_refl D) as H.
+    cbn [scan]. destruct (push key stack (Atom x) seen best) as [[s d] b].
+    destruct H as [E [V' D']]. apply IH; [exact V'|rewrite E; exact D'].
+Qed.
+
+Lemma copy_earlier (prefix w p q : list nat) :
+  prefix ++ w = (p ++ w) ++ q -> q <> [] ->
+  copy prefix (length q) (length w) = prefix ++ w.
+Proof.
+  intros E Q.
+  pose proof (f_equal (@length nat) E) as L. repeat rewrite app_length in L.
+  assert (P : 0 < length q) by (destruct q; simpl; [contradiction|lia]).
+  pose proof (back_exact (prefix ++ w) (length w) (length prefix) (length q)) as C.
+  rewrite firstn_app, firstn_all, Nat.sub_diag, firstn_O, app_nil_r in C.
+  replace (length prefix + length w) with (length (prefix ++ w)) in C by apply app_length.
+  rewrite firstn_all in C. apply C; try lia.
+  intros i R. rewrite app_length in R. rewrite E at 1.
+  rewrite app_nth1 by (rewrite app_length; lia).
+  rewrite app_nth2 by lia. rewrite app_nth2 by lia. f_equal. lia.
+Qed.
+
+Theorem scan_replay key input :
+  let stack := fst (scan key input [] [] None) in
+  exists ws, length ws = length stack /\ fold_left expand ws [] = input.
+Proof.
+  assert (A : forall stack, valid stack ->
+    exists ws, length ws = length stack /\ fold_left expand ws [] = unpack stack).
+  { induction stack as [|w rest IH].
+    - intro. exists []. auto.
+    - intros [V B]. destruct (IH V) as [ws [L E]]. destruct w as [t|a b].
+      + exists (ws ++ [Literal t]). rewrite fold_left_app, E, app_length. simpl. split; [lia|reflexivity].
+      + destruct B as [p [q [F Q]]].
+        exists (ws ++ [Back (length q) (length (spell (Join a b)))]).
+        rewrite fold_left_app, E, app_length. split; [simpl; lia|].
+        cbn [fold_left expand unpack]. exact (copy_earlier _ _ p q F Q). }
+  specialize (A _ (scan_backed key input [] [] None I (fun _ H => False_rect _ H))).
+  rewrite round_trip in A. exact A.
+Qed.
 End Packed.
 Print Assumptions Packed.prompt_exact.
+Print Assumptions Packed.scan_replay.
