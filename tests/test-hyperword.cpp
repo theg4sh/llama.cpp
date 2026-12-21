@@ -1,4 +1,5 @@
 #include "common.h"
+#include "hyperword.h"
 #include "llama-cpp.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -6,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <random>
 
 static common_speculative_ptr make_drafter(int32_t limit) {
     common_params_speculative params;
@@ -31,6 +33,38 @@ static llama_tokens propose(common_speculative * spec, const llama_tokens & prom
     return result;
 }
 
+static void test_packing() {
+    common_hyperword_prompt saved;
+    std::mt19937 rng(173);
+    for (int size : {0, 1, 2, 3, 511, 512, 513, 1024, 4097, 65537}) {
+        for (int alphabet : {1, 2, 7, 64, 4096}) {
+            llama_tokens tokens(size);
+            for (auto & t : tokens) {
+                t = rng() % alphabet;
+            }
+            saved.assign(tokens, true);
+            GGML_ASSERT(saved.size() == tokens.size() && saved.words() <= tokens.size());
+            if (size >= 511 && alphabet == 1) {
+                GGML_ASSERT(saved.words() < tokens.size() / 4);
+            }
+            GGML_ASSERT(saved.expand() == tokens);
+            GGML_ASSERT(saved.expand() == tokens);
+            saved.assign(tokens, false);
+            GGML_ASSERT(saved.words() == tokens.size() && saved.expand() == tokens);
+        }
+    }
+
+    llama_tokens invalid(1024, 42);
+    invalid.back() = LLAMA_TOKEN_NULL;
+    saved.assign(invalid, true);
+    GGML_ASSERT(saved.words() == invalid.size() && saved.expand() == invalid);
+    saved.assign({INT32_MAX, 0, INT32_MAX, 0, INT32_MAX, 0}, true);
+    GGML_ASSERT(saved.words() < saved.size());
+    GGML_ASSERT(saved.expand() == llama_tokens({INT32_MAX, 0, INT32_MAX, 0, INT32_MAX, 0}));
+    saved.clear();
+    GGML_ASSERT(saved.size() == 0 && saved.expand().empty());
+}
+
 static void print_list(const llama_tokens & tokens) {
     printf("[");
     for (size_t i = 0; i < tokens.size(); ++i) {
@@ -52,6 +86,9 @@ static void test_prompts(common_speculative * spec, bool coq) {
             for (int i = 0; i < n; ++i) {
                 prompt.push_back((bits >> i) & 1);
             }
+            common_hyperword_prompt saved;
+            saved.assign(prompt, true);
+            GGML_ASSERT(saved.expand() == prompt);
             for (llama_token last : {0, 1}) {
                 const auto result = propose(spec, prompt, last);
                 if (!result.empty()) {
@@ -97,7 +134,10 @@ static void test_target(common_speculative * spec, const char * path) {
     GGML_ASSERT(ctx);
 
     // Force full, partial and zero matches on the tiny random fixture.
-    const llama_tokens prompt(32, 42);
+    common_hyperword_prompt saved;
+    saved.assign(llama_tokens(32, 42), true);
+    GGML_ASSERT(saved.words() < saved.size());
+    const auto & prompt = saved.expand();
     const auto word = propose(spec, prompt, 42);
     GGML_ASSERT(word.size() >= 4 && word == llama_tokens(word.size(), 42));
     for (size_t accept : {word.size(), size_t(1), size_t(0)}) {
@@ -131,6 +171,7 @@ int main(int argc, char ** argv) {
     GGML_ASSERT(argc == 2);
     auto spec = make_drafter(8);
     const bool coq = strcmp(argv[1], "--coq") == 0;
+    test_packing();
     test_prompts(spec.get(), coq);
     if (coq) {
         return 0;

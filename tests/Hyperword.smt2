@@ -84,3 +84,15 @@
 (assert (not (and (bvugt next pos) (bvsge next (_ bv0 32)) (bvule next (bvadd pos (bvadd budget one))))))
 (check-sat)
 (pop 1)
+
+; In-place packing writes the stack only after reading the entire current block.
+(push 1)
+(declare-const base U)
+(declare-const written U)
+(declare-const depth U)
+(assert (and (bvule base (_ bv2147483647 32)) (bvule written base) (bvule depth end)))
+(check-sat)
+(assert (not (and (bvule (bvadd written depth) (bvadd base end))
+                  (bvuge (bvadd written depth) written))))
+(check-sat)
+(pop 1)
