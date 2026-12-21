@@ -233,7 +233,7 @@ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, const void * G
 #undef LOAD
 #elif defined(__AVX2__) || defined(__AVX__)
     i = n & ~31;
-    sumf = ggml_dot_bf16_blocks(i, x, y);
+    sumf += ggml_dot_bf16_blocks(i, x, y);
 #elif defined(__riscv_v) && defined(__riscv_zvfbfwma)
     size_t vl = __riscv_vsetvlmax_e32m4();
 
