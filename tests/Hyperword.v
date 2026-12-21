@@ -399,3 +399,50 @@ Qed.
 End Packed.
 Print Assumptions Packed.prompt_exact.
 Print Assumptions Packed.scan_replay.
+
+Module Consensus.
+
+Definition prefix (p xs : list nat) := exists rest, xs = p ++ rest.
+
+Fixpoint agree (budget : nat) (xs ys : list nat) : list nat :=
+  match budget, xs, ys with
+  | S k, x :: xt, y :: yt => if x =? y then x :: agree k xt yt else []
+  | _, _, _ => []
+  end.
+
+Lemma empty xs : prefix [] xs.
+Proof. exists xs. reflexivity. Qed.
+
+Theorem safe k xs ys :
+  length (agree k xs ys) <= k /\ prefix (agree k xs ys) xs /\ prefix (agree k xs ys) ys.
+Proof.
+  revert xs ys. induction k as [|k IH]; intros xs ys.
+  - cbn [agree]. split; [apply Nat.le_refl|split; apply empty].
+  - destruct xs as [|x xt], ys as [|y yt]; cbn [agree]; try (repeat split; [apply Nat.le_0_l|apply empty|apply empty]).
+    destruct (x =? y) eqn:E.
+    + apply Nat.eqb_eq in E. subst y.
+      destruct (IH xt yt) as [H [ [u Hu] [v Hv] ]].
+      split; [apply le_n_S; exact H|]. split.
+      * exists u. simpl. f_equal. exact Hu.
+      * exists v. simpl. f_equal. exact Hv.
+    + repeat split; [apply Nat.le_0_l|apply empty|apply empty].
+Qed.
+
+Theorem longest k xs ys p :
+  length p <= k -> prefix p xs -> prefix p ys -> prefix p (agree k xs ys).
+Proof.
+  revert k xs ys. induction p as [|x p IH]; intros k xs ys H [u Hu] [v Hv].
+  - apply empty.
+  - destruct k; [simpl in H; lia|]. subst xs ys.
+    cbn [app agree]. rewrite Nat.eqb_refl.
+    destruct (IH k (p ++ u) (p ++ v)) as [w Hw].
+    + simpl in H. lia.
+    + exists u. reflexivity.
+    + exists v. reflexivity.
+    + exists w. simpl. f_equal. exact Hw.
+Qed.
+
+End Consensus.
+
+Print Assumptions Consensus.safe.
+Print Assumptions Consensus.longest.
