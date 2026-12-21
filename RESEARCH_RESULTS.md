@@ -2,7 +2,7 @@
 
 **For Qwen4 on the current NPS4 boot, use interleaved memory, split expert rows and try 16 generation workers with 32 batch workers.** The [generation sweep](RESEARCH_HISTORY.md#split-generation-by-worker-count) measured 18.18 t/s with 16 workers and 17.13 t/s with 32. The [IRQ test](RESEARCH_HISTORY.md#device-irq-affinity-on-the-same-boot) gave no consistent reason to restrict interrupts. See the [launch command](#11-qwen4-performance-and-recommended-launch) and [remaining work](#12-remaining-work).
 
-The full-model tests used the branch through `7dbf7cd` on 2026-12-20. Most tests used an AMD EPYC 7D12 with 32 physical cores, 64 hardware threads, 251 GiB of usable RAM and the native AVX2 CPU backend. Rates are tokens per second (t/s). Each comparison has its own baseline. Adding the percentages would double-count changes.
+The earlier full-model tests used the branch through `7dbf7cd` on 2026-12-20. Most tests used an AMD EPYC 7D12 with 32 physical cores, 64 hardware threads, 251 GiB of usable RAM and the native AVX2 CPU backend. Rates are tokens per second (t/s). Each comparison has its own baseline. Adding the percentages would double-count changes.
 
 ## 1. Overall branch status
 
@@ -167,7 +167,7 @@ The earlier `/opt/llama-dev` crash was traced to incompatible shared libraries l
 
 ## 8. Local models and launcher
 
-All eight [launcher presets](run-fastest.sh) resolved their local model files. The launcher checks shards, supports server and CLI modes, preserves explicit overrides and accepts `--dry-run`.
+All five [launcher presets](run-fastest.sh) resolved their local model files. The launcher checks shards, supports server and CLI modes, preserves explicit overrides and accepts `--dry-run`.
 
 | Preset | Decode / prompt threads | Speculation |
 |---|---:|---|
@@ -187,9 +187,8 @@ All eight [launcher presets](run-fastest.sh) resolved their local model files. T
 |---|---:|
 | Release tests | 81/81 passed |
 | CPU `MUL_MAT_ID` tests | 1,838/1,838 passed |
-| Checked conversion tests | 16/16 passed |
-| Z3 proof pairs | 78/78 passed |
-| Bitwuzla proof pairs | 78/78 passed |
+| Z3 proof pairs on `mz32-devel` | 82/82 passed |
+| Bitwuzla proof pairs on `mz32-devel` | 82/82 passed |
 | Rocq kernel and memory modules | 4 verified without axioms |
 | Native NUMA routing cases | 80/80 per tested mask |
 | Two-node and four-node KVM cases | 80/80 each |
@@ -200,19 +199,13 @@ The [NPS4 comparison](RESEARCH_HISTORY.md#nps4-correctness-and-fallback-checks) 
 
 The [mathematical proofs](RESEARCH_SUMMARY.md#verification-and-papers) cover arithmetic, memory bounds, scheduling and specified invariants. Runtime tests separately validate compiled behavior and physical placement.
 
-## 10. Experimental research
+## 10. Hyperword compression
 
-The branch includes [experimental implementations](RESEARCH_SUMMARY.md#hyperwords-and-graph-experiments) for the following.
+The [lossless codec and drafter](docs/speculative.md#experimental-graph-words-hyperword) share a fixed pair table. The server packs paused text prompts into literals and backward references, then replays the original IDs at their original positions. During generation the drafter proposes a bounded slice after a matching two-token context. Target verification is still required.
 
-- Hyperword speculative drafting.
-- Dynamic vocabulary compression.
-- Ordered embedding composition.
-- Graph-based memory and retrieval.
-- Persistent scoped graph storage.
-- Python source dependency selection.
-- Checked source compression with fallback.
+On the [Qwen2.5 test](RESEARCH_HISTORY.md#lossless-hyperwords-on-epyc), 24/24 greedy replies matched serial decoding. The 24 requests took 21.806 s with hyperwords and 33.532 s with serial decoding. Repetitive prompts account for most of the gain. This test does not guarantee identical outputs for different batch shapes or a speedup for fresh prose.
 
-Output quality and reliability vary across workloads. Full context remains the default for source selection.
+The separate `poc-branch` holds the learned embeddings, graph research and sibling-thread pipeline. The Qwen4 pipeline did not produce a repeatable gain over the same worker placement. The ternary kernels and migration tools remain on `poc-ternary`. Historical hashes in these notes identify the original measurements before the branch split.
 
 ## 11. Qwen4 performance and recommended launch
 
@@ -253,7 +246,7 @@ GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=all \
 | Exact attribution of stock versus LTS kernel differences | Partially resolved |
 | Physical DRAM bandwidth and channel counter measurements | Open research |
 | Original master, rebased upstream and branch | Completed for Qwen4 pp512 and tg64 on 32 pinned cores |
-| Production-quality hyperword compression | Experimental |
+| Lossless hyperword replay and verified drafting | Implemented and tested with Qwen2.5 |
 
 The largest demonstrated practical benefits came from expert placement, adaptive CPU affinity and speculative decoding on repetitive workloads. The remaining opportunities are predominantly memory bandwidth, hardware topology and model compression.
 

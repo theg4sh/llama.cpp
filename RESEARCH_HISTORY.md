@@ -2579,3 +2579,65 @@ OMP_NUM_THREADS=32 GGML_CPU_MOE_AFFINITY=0 GGML_CPU_NUMA_EXPERTS=0 numactl --int
 | Branch `7dbf7cd` | 127.546 | 15.741 | - | - |
 
 The generation improvements for the two pairs were +3.35% and +3.67% over original master, and +3.81% and +4.39% over rebased upstream. The prompt improvements for the same pairs were +13.30% and +14.13%, and +12.93% and +13.52%. Every sampled 32-worker mask matched CPUs 0-31. Device IRQ masks matched before and after each run. These figures compare a single model and configuration. They do not measure other models, long contexts, speculation or an additional benefit from expert splitting.
+
+## Lossless hyperwords on EPYC
+
+On 2026-12-21 the Qwen2.5 1.5B Q4_K_M test ran on a 32-core EPYC 7D12 with NPS4 and memory in nodes 1 and 2. The Release build used GCC 16.2.1, native AVX2, CPU only, one server slot and a private Unix socket. The control was the previous `mz32-devel` at `0f9e2e8`. The updated build used the same target kernels. Speculation stayed opt-in.
+
+| Method | HTTP time for 24 calls | Replies matching serial IDs | Draft tokens accepted / proposed |
+|---|---:|---:|---:|
+| Serial | 33.532 s | 24/24 | - |
+| Previous hyperword | 23.422 s | 24/24 | 552/578 |
+| Packed hyperword | 21.806 s | 24/24 | 552/578 |
+| N-gram map, four-token key | 21.230 s | 16/24 | 576/726 |
+
+The packed run took 35.0% less wall time than serial. The two hyperword rounds took 10.839 and 10.967 seconds with the new implementation, and 12.610 and 10.812 seconds with the previous implementation. These timings do not establish a repeatable gain over the previous drafter at model scale. The n-gram differences were on the prose and arithmetic prompts. Batched target decisions can differ from serial execution. The verification theorem assumes identical decisions for the same accepted prefix.
+
+Use `llama-server -m "$model" --offline --host "$socket" -np 1 -ngl 0 -c 2048 -t 16 -tb 28 --spec-type hyperword --spec-draft-n-max 8` with the original model and a socket on tmpfs. For the controls use `--spec-type none` or `--spec-type ngram-map-k --spec-ngram-map-k-size-n 4 --spec-ngram-map-k-size-m 8 --spec-ngram-map-k-min-hits 1`. After a six-token warmup, POST each prompt twice to `/completion`, first with `cache_prompt=false` and then with `true`. Set `temperature=0`, `seed=42`, `n_predict=48`, `ignore_eos=true` and `return_tokens=true`. Repeat in reverse prompt order. Sum the request times, excluding startup. Compare all returned IDs against the corresponding serial request.
+
+```python
+prompts = [
+    "Continue this pattern: " + "red fox, blue moon, " * 12,
+    "def squared(x):\n    return x * x\n\ndef cubed(x):\n    return x * x * x\n\ndef fourth(x):",
+    "The most important difference between a lake and an ocean is",
+    "A librarian counted seven books, lent three and received four. The final count is",
+    "Copy exactly.\n" + "The CPU reads data in units of cache lines. A cache miss can stall the processor.\n" * 16 + "The CPU reads data in",
+    "1. apples\n2. pears\n3. oranges\n" * 46 + "1. apples\n2.",
+]
+```
+
+With a 256-position unified cache, four slots, eight threads, context shifting disabled and four simultaneous copies of `"A " * 16`, the server paused one slot after 64 tokens and replayed it. Each of the four 70-token replies matched the previous build. [The codec](common/hyperword.cpp) compresses the host replay buffer while paused. Prompt processing and KV storage still use ordinary token positions.
+
+| Alphabet size | 32-bit words for 512 tokens | Old draft, us | New draft, us |
+|---:|---:|---:|---:|
+| 1 | 32 | 59.764 | 3.620 |
+| 2 | 118 | 61.499 | 3.171 |
+| 7 | 255 | 61.526 | 2.808 |
+| 64 | 485 | 64.023 | 2.077 |
+| 4096 | 512 | 64.243 | 1.984 |
+
+These are medians of three process means on CPU 10. Start one `std::mt19937` at seed 173 per process. For each alphabet in order, fill one 512-ID vector with `rng() % alphabet`. Pack once, check expansion, then time 12,000 calls to `common_speculative_draft` with budget eight, cycling the sampled token through the vector. The word counts exclude vector metadata and temporary scan storage. The former ordered map allocated nodes during each call. The fixed table uses full key comparisons and the final slice is copied from the committed prompt. Compression takes place on preemption and the single-slot timing does not measure a gain from reducing replay storage.
+
+### Proof and implementation checks
+
+[Hyperword.v](tests/Hyperword.v) proves that each terminal join can be represented by one backward reference, even if its source overlaps the destination. The replay theorem reconstructs the original prompt in order. The [native test](tests/test-hyperword.cpp) emitted the same 2,048 equations as the previous build. Rocq checked all equations, 2,044 binary prompt and token combinations plus four clipped cases. The new [bit-vector suite](tests/Hyperword.smt2) passed seven witness and counterexample pairs in both Z3 and Bitwuzla. Both solvers also exposed one deliberately broken variant per pair. See the [build and proof commands](docs/speculative.md#checking-the-hyperword-implementation).
+
+Run the following from the root with Z3 on PATH and the Bitwuzla Python binding installed. The checks reject unknown results, missing answers and extra output. The formulas model the documented arithmetic and ordering assumptions. They do not prove the compiled backend, the OS scheduler, or the generated text.
+
+```python
+from pathlib import Path
+import subprocess
+import sys
+
+files = sorted(Path("tests").glob("*.smt2")) + sorted(Path("pocs/smt-siblings").glob("*.smt2"))
+parse = "import bitwuzla as bw,sys; bw.Parser(bw.TermManager(),bw.Options()).parse(sys.argv[1])"
+for cmd in (["z3"], [sys.executable, "-c", parse]):
+    total = 0
+    for path in files:
+        count = path.read_text().count("(check-sat)")
+        result = subprocess.run([*cmd, path], capture_output=True, text=True, check=True)
+        if not count or count % 2 or result.stderr.strip() or result.stdout.split() != ["sat", "unsat"] * (count // 2):
+            raise RuntimeError((path, result.stdout, result.stderr))
+        total += count // 2
+    print(cmd[0], total)
+```
