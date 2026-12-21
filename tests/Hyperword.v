@@ -446,3 +446,53 @@ End Consensus.
 
 Print Assumptions Consensus.safe.
 Print Assumptions Consensus.longest.
+
+Module Fields.
+
+(* Candidates are current values at offsets matching both older values. *)
+Definition resolve (xs : list nat) : option nat :=
+  match xs with
+  | [] => None
+  | x :: tail => if forallb (Nat.eqb x) tail then Some x else None
+  end.
+
+Theorem unique xs v :
+  resolve xs = Some v <-> In v xs /\ (forall y, In y xs -> y = v).
+Proof.
+  destruct xs as [|x tail].
+  - simpl. split; [discriminate | tauto].
+  - unfold resolve. split.
+    + destruct (forallb (Nat.eqb x) tail) eqn:E; [| discriminate].
+      intros H. inversion H; subst. split; [left; reflexivity |].
+      intros y [H1|H1]; [symmetry; exact H1|].
+      rewrite forallb_forall in E. specialize (E y H1).
+      symmetry. now apply Nat.eqb_eq.
+    + intros [_ H]. assert (x = v) by (apply H; left; reflexivity). subst x.
+      assert (forallb (Nat.eqb v) tail = true) as E.
+      { rewrite forallb_forall. intros y Hy. apply Nat.eqb_eq. symmetry. apply H. right. exact Hy. }
+      now rewrite E.
+Qed.
+
+Definition extend (budget : nat) (prior proposal : list nat) :=
+  if (length prior <? length proposal) && (length proposal <=? budget) &&
+     (if list_eq_dec Nat.eq_dec prior (firstn (length prior) proposal) then true else false)
+  then proposal else prior.
+
+Theorem preserves budget prior proposal :
+  length prior <= budget ->
+  length (extend budget prior proposal) <= budget /\ Consensus.prefix prior (extend budget prior proposal).
+Proof.
+  intros H. unfold extend.
+  destruct (list_eq_dec Nat.eq_dec prior (firstn (length prior) proposal)) as [E|E].
+  - rewrite Bool.andb_true_r. destruct ((length prior <? length proposal) && (length proposal <=? budget)) eqn:B.
+    + apply Bool.andb_true_iff in B as [_ B]. apply Nat.leb_le in B.
+      split; [exact B|]. exists (skipn (length prior) proposal). rewrite E at 1.
+      symmetry. apply firstn_skipn.
+    + split; [exact H|]. exists []. now rewrite app_nil_r.
+  - rewrite Bool.andb_false_r. split; [exact H|]. exists []. now rewrite app_nil_r.
+Qed.
+
+End Fields.
+
+Print Assumptions Fields.unique.
+Print Assumptions Fields.preserves.
