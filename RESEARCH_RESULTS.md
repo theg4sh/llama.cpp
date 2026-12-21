@@ -205,6 +205,8 @@ The [lossless codec and drafter](docs/speculative.md#experimental-graph-words-hy
 
 On the [Qwen2.5 test](RESEARCH_HISTORY.md#lossless-hyperwords-on-epyc), 24/24 greedy replies matched serial decoding. The 24 requests took 21.806 s with hyperwords and 33.532 s with serial decoding. Repetitive prompts account for most of the gain. This test does not guarantee identical outputs for different batch shapes or a speedup for fresh prose.
 
+In the [long Qwen4 runs](RESEARCH_HISTORY.md#qwen4-hyperwords-over-long-continuations), the drafter reused only the latest 512 committed tokens. On 3,072 tokens of repetitive code, serial, n-gram and hyperword produced identical IDs at 15.53, 19.12 and 20.36 t/s respectively. A temporary 4,096-token draft history reached 21.90 t/s on the same IDs. The prose outputs differed. The wider history is experimental and the launcher defaults are unchanged.
+
 The separate `poc-branch` holds the learned embeddings, graph research and sibling-thread pipeline. The Qwen4 pipeline did not produce a repeatable gain over the same worker placement. The ternary kernels and migration tools remain on `poc-ternary`. Historical hashes in these notes identify the original measurements before the branch split.
 
 ## 11. Qwen4 performance and recommended launch

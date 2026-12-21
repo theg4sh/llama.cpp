@@ -2641,3 +2641,110 @@ for cmd in (["z3"], [sys.executable, "-c", parse]):
         total += count // 2
     print(cmd[0], total)
 ```
+
+## Qwen4 hyperwords over long continuations
+
+**The drafter uses only the last 512 committed tokens.** Its phrases can still become longer if the recent text becomes more repetitive. Earlier text outside that window cannot change the proposed word for an identical suffix and sampled token.
+
+| Workload | Output IDs | Serial t/s | N-gram t/s | Hyperword t/s | N-gram accepted / proposed | Hyperword accepted / proposed |
+|---|---:|---:|---:|---:|---:|---:|
+| Numbered unit tests | 3,072 | 15.53 | 19.12 | 20.36 | 1,506 / 2,352 | 1,564 / 2,091 |
+| Six-token cycle | 1,536 | 16.14 | 49.77 | 47.93 | 1,361 / 1,361 | 1,355 / 1,355 |
+| Story continuation | 1,536 | 16.14 | 15.28 | 16.83 | 160 / 611 | 290 / 492 |
+
+With an eight-token draft budget, both methods matched every serial ID on the code and cycle runs. Hyperword generated code 31.1% faster than serial and 6.5% faster than the launcher's n-gram method. N-gram led on the cycle. These observations cover one run per configuration. The story first differed from serial at output position 84 for n-gram and 165 for hyperword, counting from one. Those rates describe different continuations. The target verifies drafts in batches, and floating-point differences between batch shapes can change greedy decisions.
+
+### Composition during generation
+
+I replayed each output prefix in a copy of the scanner that records join width in tokens and nesting depth. I checked the selected phrase against the built drafter before budget clipping. Mean width averages the widest join over all prefixes with a following token, including positions skipped by batched generation. The accepted and proposed counts come from the server.
+
+| Generated code IDs | Serial t/s | Hyperword t/s | Accepted / proposed | Mean widest join |
+|---|---:|---:|---:|---:|
+| 1-512 | 16.53 | 20.97 | 251 / 364 | 8.84 |
+| 513-1,024 | 16.06 | 20.93 | 261 / 352 | 10.03 |
+| 1,025-1,536 | 15.57 | 20.54 | 262 / 344 | 10.03 |
+| 1,537-2,048 | 15.12 | 19.89 | 263 / 346 | 10.03 |
+| 2,049-2,560 | 15.03 | 19.89 | 262 / 344 | 10.03 |
+| 2,561-3,072 | 14.99 | 20.03 | 265 / 341 | 10.03 |
+
+Code acceptance rose from 69.0% to 77.7%. After the first 512 tokens, the widest join averaged about 10 tokens and nine nested joins. The graph reached 11 tokens, but the longest word selected at an actual draft step was seven. None of the 775 nonempty drafts hit the eight-token cap. The entire code request took 152.03 s with hyperword versus 198.97 s for serial, including prompt evaluation and streaming.
+
+The average widest join in the prose run rose from 3.39 to 4.01 to 7.87 tokens across the three intervals as the text began repeating dialogue. The corresponding acceptance counts were 10/50, 27/110 and 253/332. The first 164 output IDs matched serial, at 16.85 vs 16.81 t/s over that common prefix. The later output differed. A gain in this last interval does not establish a general prose speedup.
+
+### When the draft cap matters
+
+On the six-token cycle the full window consistently yielded a 13-token word. All proposals matched the target and all three calls produced the same 1,536 IDs as serial. Raising the draft cap let the verifier process a longer word per target pass. Changing the cap also changes which positions start a draft. The last column counts selected words longer than the cap before clipping.
+
+| `--spec-draft-n-max` | First 512 t/s | Middle 512 t/s | Last 512 t/s | Overall t/s | Words above cap / nonempty drafts |
+|---|---:|---:|---:|---:|---:|
+| 3 (default) | 37.80 | 36.62 | 35.50 | 36.61 | 382 / 384 |
+| 8 | 48.12 | 49.15 | 46.58 | 47.93 | 148 / 179 |
+| 16 | 53.65 | 64.59 | 61.39 | 59.51 | 0 / 132 |
+
+This shows why speed can rise as the first window fills. A cap of 16 helped exact repetition. Neither code nor prose selected a word above eight in the stock runs.
+
+### What survives a longer history
+
+The [drafter](common/hyperword.cpp) rescans at most the last 512 committed IDs and uses the sampled ID to find a continuation. A wider phrase can form as repeated pairs fill this window. The next step starts with a fresh pair table. Waiting longer, increasing `-c`, and serving unrelated requests do not train a persistent dictionary. The prompt packer separately encodes non-overlapping blocks of at most 512 IDs for paused requests. This saves host replay storage. Active KV positions stay unchanged.
+
+I replayed three 65,536-token sequences with the Qwen4 tokenizer. At every index from 512 to 65,535 I called the built `common_hyperword_prompt::draft` twice, using the full prefix and its last 512 tokens, the same sampled token at that index, and a budget of 512. All 195,072 comparisons matched, including empty proposals. I also ran `assign(prefix, true)`, counted `words()` and verified `expand() == prefix` at each power of two from 64 to 65,536. All 33 round trips passed.
+
+| Replay input | Packed entries at 64 | At 512 | At 8,192 | At 65,536 | Longest final reference at 65,536 |
+|---|---:|---:|---:|---:|---:|
+| Six-token cycle | 25 | 76 | 1,216 | 9,728 (14.84%) | 13 |
+| Numbered unit tests | 45 | 187 | 2,980 | 23,613 (36.03%) | 11 |
+| C++ source | 40 | 344 | 6,041 | 48,689 (74.29%) | 10 |
+
+Each packed entry occupies four bytes, the same as a token ID. Percentages exclude allocator overhead. The cycle produced 70 backward references in its first 512 tokens and 8,960 across 128 blocks. The longest reference stayed at 13 tokens. On the C++ sample, the packed fraction increased from 67.19% at 512 tokens to 74.29% at 65,536. Later blocks contained less local repetition.
+
+To reproduce the inputs, tokenize without special tokens or special parsing, then keep the first 65,536 IDs. For the cycle, repeat the six IDs of `" red fox, blue moon,"`. For the unit tests, concatenate the [unit test loop body](#reproducing-the-qwen4-runs) for `range(2300)` without the introductory comment or import. For C++ use `common/speculative.cpp`, `tools/server/server-context.cpp`, `common/arg.cpp` and `src/llama-context.cpp` at `46af100`, in that order, adding one newline after each file.
+
+### Testing a longer history
+
+I changed only the draft history and scanner capacity in a temporary build on tmpfs. For this comparison, template the internal `scan` on a history limit with 512 as the default. Allocate twice that many pair slots and one stack entry per possible token. In `common_hyperword_prompt::draft`, take at most 4,096 committed IDs and call `scan<4096>`. Keep the paused-prompt codec at 512, the output budget at eight, and all other objects and server options unchanged. Both libraries passed `test-hyperword` with the generated dense model. There is no runtime switch for the wider history in this revision.
+
+With 4,096 tokens of draft history and an eight-token cap, **code generation reached 21.90 t/s**. This was 7.5% above the current hyperword build, with all 3,072 output IDs identical. The first 512 tokens ran at 20.97 t/s in both builds. Wider history produced longer useful drafts later. The gain needs repeated testing across workloads before changing the default.
+
+| Code metric | 512-token history | 4,096-token history |
+|---|---:|---:|
+| Unclipped selected length, mean / maximum | 2.70 / 7 | 4.63 / 12 |
+| Nonempty drafts | 775 | 614 |
+| Accepted / proposed | 1,564 / 2,091 | 1,899 / 2,737 |
+| Accepted share of proposed tokens | 74.80% | 69.38% |
+| Accepted share of all output tokens | 50.91% | 61.82% |
+| Total request time | 152.03 s | 141.52 s |
+
+A lower acceptance rate can accompany higher throughput. Here the longer history allowed the target to accept 335 more tokens in fewer nonempty drafts.
+
+The wider prose run produced 15.33 t/s and accepted 183/534 draft tokens. It diverged from serial at position 165 and from the 512-token build at position 543. The stream counted 1,536 tokens but returned only 1,402 IDs. In 134 events a space followed by U+1F60A took two IDs (`25677, 232`). The [partial response path](tools/server/server-context.cpp) waits for complete UTF-8 and then reports only the last ID. Repeating the request with `stream=false` returned all 1,536 IDs at 15.31 t/s, with identical text, draft totals and matching IDs at every emitted position. Use the non-streaming response for full ID comparisons if the stream skips positions.
+
+The fixed traces isolate changes to the available words. For the six-token cycle, the widest join rose from 13 to 37 tokens. In both cases an eight-token budget matched 58,225 of the next 65,527 IDs in replay. For the C++ trace, the mean widest join rose from 4.47 to 7.44 tokens. The matched share of the trace rose from 11.28% to 18.99%, while the share of proposed tokens that matched fell from 32.57% to 27.67%. More candidates also mean more opportunities for rejection.
+
+For replay, reserve the first eight IDs as the prompt. Start with one generated ID, clip each word to the budget and remaining length minus one, and compare it with the next recorded IDs. Advance by the matching prefix length plus one, and by one more on partial rejection to account for the Qwen4 checkpoint replay. The [server](tools/server/server-context.cpp) reuses the accepted prefix and target correction and samples an additional token when it restores a checkpoint. This rule reproduced the actual draft and acceptance counters in the hyperword runs. Only the live server runs measure inference speed.
+
+### Reproducing the Qwen4 runs
+
+On 2026-12-21 I used the Qwen4 35B-A3B Q4_K_M weights from OpenUncensored snapshot `81a0b3d826fcfb27cdc3a04ee91df94218a451d7` on an EPYC 7D12, NPS4, Linux 7.3.9-arch1-1. The native CPU Release build was `46af100`, GCC 16.2.1. All modes ran on the same host, one server at a time. Each process got a private socket on tmpfs, one 16-token warmup, and one measured request per listed workload. Each request started with zero cached tokens. Other work, including replay analysis on one CPU, could affect small timing differences.
+
+```bash
+OMP_NUM_THREADS=32 GGML_CPU_NUMA_EXPERTS=1 numactl --interleave=1,2 \
+    build/bin/llama-server -m "$model" --offline --host "$socket" -np 1 -ngl 0 --no-mmproj \
+    -c 8192 -t 32 -tb 32 --numa distribute --load-mode none --spec-type "$mode" \
+    --spec-draft-n-max "$cap" --spec-ngram-map-k-size-n 4 --spec-ngram-map-k-size-m 8 --spec-ngram-map-k-min-hits 1
+```
+
+Use these literal prompts and lengths. Warm up with `Write the first ten integer squares starting at zero:`. POST each prompt to `/tokenize` with `add_special=true` and `parse_special=true`, then send its IDs as `prompt` to `/completion`. Set `n_predict` as shown, `temperature=0`, `seed=42`, `ignore_eos=true`, `cache_prompt=false`, `stream=true`, `return_tokens=true` and `timings_per_token=true`. These are fixed-length raw continuations. The model can start repeating itself.
+
+```python
+code = '# Python unit tests for an unsigned 16-bit binary codec. One test for every integer from 0 through 1023.\nimport struct\n\n'
+for i in range(3):
+    code += f'def test_value_{i}():\n    assert struct.unpack("<H", struct.pack("<H", {i}))[0] == {i}\n\n'
+code += 'def test_value_3():\n'
+cycle = 'Continue the pattern exactly, without changing any words.\n' + 'red fox, blue moon, ' * 8
+prose = 'Chapter 1: The first crossing\n\nThe night I met the cartographer, I found him sitting alone on the pier, sketching an island no one had ever seen. He turned the map toward me.\n\n"Tell me what you see," he said.\n\n'
+cases = [(code, 3072), (cycle, 1536), (prose, 1536)]
+```
+
+Use the server's final `predicted_per_second` for generation speed. For each 512-token interval, divide the change in `predicted_n` by the change in `predicted_ms` in seconds. Exclude the first token from the first interval because the prompt pass produces it. Attribute accepted drafts to the interval in which the verifier reports them. A batch can cross an interval boundary. Compare the concatenated output IDs, excluding the empty end event.
+
+The order was `hyperword` (code, cycle, prose), `none` (prose, code, cycle), then `ngram-map-k` (cycle, prose, code) with a cap of eight. Repeat the cycle with `hyperword` at 16 then 3, then use the temporary longer history for code and prose at eight. The n-gram method takes its eight-token length from the map's value size. The launcher normally uses 2,048 context positions. The tests used 8,192 to avoid shifting the context.
