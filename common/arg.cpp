@@ -4568,6 +4568,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_HYPERWORD_CORPUS"));
     add_opt(common_arg(
+        {"--spec-hyperword-n-max"}, "N",
+        string_format("maximum Hyperword draft length (negative uses --spec-draft-n-max, default: %d)", params.speculative.hyperword_n_max),
+        [](common_params & params, int value) {
+            params.speculative.hyperword_n_max = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_HYPERWORD_N_MAX"));
+    add_opt(common_arg(
+        {"--spec-hyperword-n-min"}, "N",
+        string_format("Hyperword drafts shorter than N yield to the next drafter (default: %d)", params.speculative.hyperword_n_min),
+        [](common_params & params, int value) {
+            params.speculative.hyperword_n_min = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_HYPERWORD_N_MIN"));
+    add_opt(common_arg(
         {"--spec-ngram-mod-n-min"}, "N",
         string_format("minimum number of ngram tokens to use for ngram-based speculative decoding (default: %d)", params.speculative.ngram_mod.n_min),
         [](common_params & params, int value) {

@@ -220,6 +220,34 @@ static void test_adaptive() {
     GGML_ASSERT(propose(spec.get(), prompt, 42).size() == 8);
 }
 
+static void test_hyperword_limits() {
+    const llama_tokens prompt(64, 42);
+    common_params_speculative params;
+    params.types = { COMMON_SPECULATIVE_TYPE_HYPERWORD };
+    params.draft.n_max = 2;
+    common_speculative_ptr inherited(common_speculative_init(params, 1));
+    GGML_ASSERT(params.hyperword_n_max == -1 && params.hyperword_n_min == 1);
+    GGML_ASSERT(common_speculative_n_max(&params) == 2 && common_speculative_n_max(inherited.get()) == 2);
+    GGML_ASSERT(propose(inherited.get(), prompt, 42) == llama_tokens(2, 42));
+
+    params.hyperword_n_max = 8;
+    params.hyperword_n_min = 3;
+    common_speculative_ptr spec(common_speculative_init(params, 1));
+    GGML_ASSERT(common_speculative_n_max(spec.get()) == 8);
+    GGML_ASSERT(propose(spec.get(), prompt, 42) == llama_tokens(8, 42));
+    GGML_ASSERT(propose(spec.get(), prompt, 42, 3) == llama_tokens(3, 42));
+    GGML_ASSERT(propose(spec.get(), prompt, 42, 2).empty());
+    GGML_ASSERT(propose(spec.get(), llama_tokens(5, 42), 42).empty());
+
+    for (auto type : { COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH }) {
+        params.types = { COMMON_SPECULATIVE_TYPE_HYPERWORD, type };
+        params.hyperword_n_max = 8;
+        GGML_ASSERT(common_speculative_n_max(&params) == 8);
+        params.hyperword_n_max = 0;
+        GGML_ASSERT(common_speculative_n_max(&params) == 2);
+    }
+}
+
 static void test_packing() {
     common_hyperword_prompt saved;
     std::mt19937 rng(173);
@@ -820,6 +848,12 @@ static void test_warmup(llama_context * ctx) {
         GGML_ASSERT(propose(warm.get(), llama_tokens(32, a), a, 4) == llama_tokens(4, a));
         GGML_ASSERT(llama_memory_seq_pos_max(llama_get_memory(ctx), 0) == before);
     }
+    params.hyperword_n_min = 3;
+    common_speculative_ptr gated(common_speculative_init(params, 1));
+    GGML_ASSERT(propose(gated.get(), {a, a, a}, a, 2).empty());
+    GGML_ASSERT(propose(gated.get(), {a, a, a}, a, 3) == llama_tokens(tokens.begin() + 4, tokens.end()));
+    params.hyperword_n_min = 1;
+
     // Oversized text contributes its prefix. Binary files consume the separate scan budget.
     std::ofstream(file, std::ios::binary) << source << std::string(5*1024*1024, 'x');
     params.hyperword_corpus = file.string();
@@ -881,12 +915,31 @@ static void test_target(common_speculative * spec, const char * path) {
         GGML_ASSERT(actual == llama_tokens(accept + 1, 42));
         common_speculative_accept(spec, 0, static_cast<uint16_t>(actual.size() - 1));
     }
+
+    // Exercise real neural fallback with the CPU fixture. Five repeated tokens yield a two-token live match.
+    llama_context_ptr dft(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(dft);
+    common_params_speculative params;
+    params.types = { COMMON_SPECULATIVE_TYPE_HYPERWORD, COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE };
+    params.draft.ctx_tgt = ctx.get();
+    params.draft.ctx_dft = dft.get();
+    params.draft.p_min = 0.0f;
+    params.hyperword_n_max = 8;
+    params.hyperword_n_min = 3;
+    for (int limit : {0, 2}) {
+        params.draft.n_max = limit;
+        common_speculative_ptr chain(common_speculative_init(params, 1));
+        GGML_ASSERT(common_speculative_n_max(chain.get()) == 8);
+        GGML_ASSERT(propose(chain.get(), llama_tokens(64, 42), 42) == llama_tokens(8, 42));
+        GGML_ASSERT(propose(chain.get(), llama_tokens(5, 42), 42, 8).size() == (size_t) limit);
+    }
 }
 
 int main(int argc, char ** argv) {
     GGML_ASSERT(argc == 2);
     auto spec = make_drafter(8);
     const bool coq = strcmp(argv[1], "--coq") == 0;
+    test_hyperword_limits();
     test_packing();
     test_corpus();
     test_corpus_random();
