@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <random>
 #include <utility>
@@ -321,6 +322,105 @@ static void test_corpus_random() {
     }
 }
 
+static void test_cache() {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / ("test-hyperword-cache-" + std::to_string(std::random_device{}()));
+    GGML_ASSERT(fs::create_directory(dir));
+    const auto path = (dir / "index.bin").string();
+    constexpr uint64_t hash = 0x0123456789abcdefULL;
+    common_hyperword_corpus corpus, loaded;
+    GGML_ASSERT(corpus.save_to_file(path, hash));
+    GGML_ASSERT(loaded.load_from_file(path, hash) && loaded.empty());
+
+    for (int i = 0; i < 32; ++i) {
+        corpus.add_document({i, 40, 41, 42, 43, 44, i, 45});
+    }
+    corpus.build();
+    GGML_ASSERT(corpus.save_to_file(path, hash));
+    GGML_ASSERT(loaded.load_from_file(path, hash));
+    GGML_ASSERT(loaded.size() == corpus.size() && loaded.documents() == corpus.documents());
+    GGML_ASSERT(loaded.entries3() == corpus.entries3() && loaded.entries4() == corpus.entries4());
+    GGML_ASSERT(loaded.entries3() && loaded.entries4());
+
+    std::mt19937 rng(173);
+    int hits = 0;
+    for (int i = 0; i < 1000; ++i) {
+        const llama_token id = rng()%32;
+        const llama_tokens doc = {id, 40, 41, 42, 43, 44, id, 45};
+        const size_t end = 2 + rng()%6;
+        const size_t width = std::min<size_t>(end, 2 + rng()%3);
+        llama_tokens prompt(doc.begin() + (end - width), doc.begin() + end);
+        const int budget = rng()%9;
+        llama_tokens expected, actual;
+        corpus.draft(prompt, doc[end], budget, expected);
+        loaded.draft(prompt, doc[end], budget, actual);
+        GGML_ASSERT(actual == expected);
+        hits += !actual.empty();
+    }
+    GGML_ASSERT(hits > 0 && hits < 1000);
+    GGML_ASSERT(!loaded.load_from_file(path, hash + 1));
+    GGML_ASSERT(!loaded.load_from_file(path, hash, 45)); // id 45 is outside this vocabulary
+    GGML_ASSERT(!corpus.save_to_file(dir.string(), hash));
+
+    std::ifstream in(path, std::ios::binary);
+    const std::string good((std::istreambuf_iterator<char>(in)), {});
+    in.close();
+    constexpr size_t header = 80;
+    GGML_ASSERT(good.size() > header && good.compare(0, 8, "LLHWIDX1") == 0);
+    auto put = [](std::string & bytes, size_t offset, uint64_t value, size_t n = 8) {
+        for (size_t j = 0; j < n; ++j) {
+            bytes.at(offset + j) = char(value >> (8*j));
+        }
+    };
+    auto reject = [&](std::string bytes, bool repair_checksum = false) {
+        if (repair_checksum) {
+            uint64_t checksum = 14695981039346656037ULL;
+            for (size_t j = header; j < bytes.size(); ++j) {
+                checksum = (checksum ^ uint8_t(bytes[j])) * 1099511628211ULL;
+            }
+            put(bytes, 72, checksum);
+        }
+        fs_write_atomic(path, bytes);
+        GGML_ASSERT(!loaded.load_from_file(path, hash));
+        llama_tokens result;
+        loaded.draft({1, 40, 41}, 42, 8, result);
+        GGML_ASSERT(result == llama_tokens({43, 44})); // failed loads leave the previous corpus intact
+    };
+    reject(good.substr(0, header - 1));
+    reject(good.substr(0, good.size() - 1));
+    reject(good + "x");
+    for (size_t offset : {size_t(0), size_t(8), size_t(12), size_t(24), size_t(48), header}) {
+        auto bad = good;
+        bad[offset] ^= 1;
+        reject(bad);
+    }
+    for (size_t offset : {32, 40, 48, 56, 64}) {
+        auto bad = good;
+        put(bad, offset, UINT64_MAX);
+        reject(bad);
+    }
+
+    const size_t n_tokens = corpus.size() + corpus.documents() - 1;
+    const size_t quads = header + 4*n_tokens;
+    size_t slot = quads;
+    while (good.compare(slot, 4, "\0\0\0\0", 4) == 0) {
+        slot += 4;
+    }
+    for (uint32_t pos : {1u, uint32_t(n_tokens), 8u, 9u}) { // underflow, overflow, separator, key across separator
+        auto bad = good;
+        put(bad, slot, pos, 4);
+        reject(bad, true);
+    }
+    auto bad = good;
+    put(bad, header + 4*4, uint32_t(-2), 4); // negative successor of [0,40,41,42]
+    reject(bad, true);
+    bad = good;
+    put(bad, 40, uint8_t(good[40]) + 1); // non-power-of-two slot count with matching file length
+    bad.insert(quads, 4, '\0');
+    reject(bad, true);
+    fs::remove_all(dir);
+}
+
 static void test_warmup(llama_context * ctx) {
     namespace fs = std::filesystem;
     const auto dir = fs::temp_directory_path() / ("test-hyperword-" + std::to_string(std::random_device{}()));
@@ -353,6 +453,24 @@ static void test_warmup(llama_context * ctx) {
         GGML_ASSERT(propose(warm.get(), llama_tokens(32, a), a, 4) == llama_tokens(4, a));
         GGML_ASSERT(llama_memory_seq_pos_max(llama_get_memory(ctx), 0) == before);
     }
+    params.hyperword_cache = (dir / ".index").string();
+    params.hyperword_corpus = file.string();
+    common_speculative_ptr built(common_speculative_init(params, 1));
+    GGML_ASSERT(built && fs::is_regular_file(params.hyperword_cache));
+    const auto expected = propose(built.get(), {a, a, a}, a);
+    GGML_ASSERT(expected == llama_tokens(tokens.begin() + 4, tokens.end()));
+    params.hyperword_corpus.clear();
+    common_speculative_ptr cached(common_speculative_init(params, 1));
+    GGML_ASSERT(cached && propose(cached.get(), {a, a, a}, a) == expected);
+    GGML_ASSERT(llama_memory_seq_pos_max(llama_get_memory(ctx), 0) == before);
+
+    params.hyperword_corpus = file.string();
+    fs_write_atomic(params.hyperword_cache, "truncated");
+    common_speculative_ptr rebuilt(common_speculative_init(params, 1));
+    GGML_ASSERT(rebuilt && propose(rebuilt.get(), {a, a, a}, a) == expected);
+    GGML_ASSERT(fs::file_size(params.hyperword_cache) > 80);
+    params.hyperword_cache.clear();
+
     params.hyperword_n_min = 3;
     common_speculative_ptr gated(common_speculative_init(params, 1));
     GGML_ASSERT(propose(gated.get(), {a, a, a}, a, 2).empty());
@@ -448,6 +566,7 @@ int main(int argc, char ** argv) {
     test_packing();
     test_corpus();
     test_corpus_random();
+    test_cache();
     test_prompts(spec.get(), coq);
     if (coq) {
         return 0;

@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <string_view>
 #include <stdexcept>
 #include <utility>
 
@@ -275,6 +278,171 @@ void common_hyperword_corpus::build() {
     }
     triples = std::move(next3);
     quads   = std::move(next4);
+}
+
+namespace {
+
+constexpr size_t cache_header_size = 80;
+constexpr uint64_t max_cache_bytes = 128*1024*1024;
+constexpr uint64_t max_cache_tokens = 8*1024*1024;
+
+// Encode fields individually so the format is independent of host byte order and struct padding.
+static void put_le(char * dst, uint64_t value, size_t width = 8) {
+    for (size_t i = 0; i < width; ++i) {
+        dst[i] = char(value & 0xff);
+        value >>= 8;
+    }
+}
+
+static uint64_t get_le(const char * src, size_t width = 8) {
+    uint64_t value = 0;
+    for (size_t i = 0; i < width; ++i) {
+        value |= uint64_t(uint8_t(src[i])) << (8*i);
+    }
+    return value;
+}
+
+static uint64_t payload_checksum(std::string_view bytes) {
+    uint64_t hash = 14695981039346656037ULL;
+    for (unsigned char byte : bytes) {
+        hash = (hash ^ byte) * 1099511628211ULL;
+    }
+    return hash;
+}
+
+static bool valid_table_size(uint64_t slots, uint64_t used) {
+    return slots <= max_cache_bytes / 4 && (slots & (slots - 1)) == 0 && used <= slots / 2;
+}
+
+} // namespace
+
+bool common_hyperword_corpus::save_to_file(const std::string & path, uint64_t vocab_hash) const try {
+    if (path.empty() || data.size() > max_cache_tokens ||
+            !valid_table_size(quads.slots.size(), quads.used) || !valid_table_size(triples.slots.size(), triples.used)) {
+        return false;
+    }
+    const size_t bytes = cache_header_size + 4*(data.size() + quads.slots.size() + triples.slots.size());
+    if (bytes > max_cache_bytes || (data.size() >= 5 && quads.slots.empty())) {
+        return false;
+    }
+
+    std::string file(bytes, '\0');
+    file.replace(0, 8, "LLHWIDX1");
+    put_le(file.data() + 8, 1, 4); // version, followed by four reserved zero bytes
+    put_le(file.data() + 16, vocab_hash);
+    put_le(file.data() + 24, docs);
+    put_le(file.data() + 32, data.size()); // includes document separators
+    put_le(file.data() + 40, quads.slots.size());
+    put_le(file.data() + 48, quads.used);
+    put_le(file.data() + 56, triples.slots.size());
+    put_le(file.data() + 64, triples.used);
+
+    char * out = file.data() + cache_header_size;
+    auto write = [&](const auto & values) {
+        for (auto v : values) {
+            put_le(out, uint32_t(v), 4);
+            out += 4;
+        }
+    };
+    write(data);
+    write(quads.slots);
+    write(triples.slots);
+    put_le(file.data() + 72, payload_checksum(std::string_view(file).substr(cache_header_size)));
+    fs_write_atomic(path, file);
+    return true;
+} catch (const std::exception &) {
+    return false;
+}
+
+bool common_hyperword_corpus::load_from_file(const std::string & path, uint64_t vocab_hash) {
+    return load_from_file(path, vocab_hash, UINT32_MAX);
+}
+
+bool common_hyperword_corpus::load_from_file(const std::string & path, uint64_t vocab_hash, uint32_t n_vocab) try {
+    if (!std::filesystem::is_regular_file(path)) {
+        return false;
+    }
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    const std::streamoff bytes = in.tellg();
+    char header[cache_header_size];
+    if (bytes < std::streamoff(cache_header_size) || bytes > std::streamoff(max_cache_bytes) ||
+            !in.seekg(0) || !in.read(header, sizeof(header)) ||
+            std::string_view(header, 8) != "LLHWIDX1" || get_le(header + 8, 4) != 1 ||
+            get_le(header + 12, 4) != 0 || get_le(header + 16) != vocab_hash) {
+        return false;
+    }
+    const uint64_t n_docs   = get_le(header + 24);
+    const uint64_t n_tokens = get_le(header + 32);
+    const uint64_t slots4   = get_le(header + 40);
+    const uint64_t used4    = get_le(header + 48);
+    const uint64_t slots3   = get_le(header + 56);
+    const uint64_t used3    = get_le(header + 64);
+    if (n_tokens > max_cache_tokens || n_docs > n_tokens ||
+            !valid_table_size(slots4, used4) || !valid_table_size(slots3, used3) ||
+            cache_header_size + 4*(n_tokens + slots4 + slots3) != uint64_t(bytes)) {
+        return false;
+    }
+
+    std::string payload(size_t(bytes) - cache_header_size, '\0');
+    if (!in.read(payload.data(), payload.size()) || in.peek() != EOF ||
+            payload_checksum(payload) != get_le(header + 72)) {
+        return false;
+    }
+
+    common_hyperword_corpus loaded;
+    const char * cursor = payload.data();
+    auto read = [&]() {
+        const uint32_t value = uint32_t(get_le(cursor, 4));
+        cursor += 4;
+        return value;
+    };
+    loaded.data.resize(n_tokens);
+    bool boundary = true;
+    for (auto & token : loaded.data) {
+        const uint32_t value = read();
+        if (value == uint32_t(LLAMA_TOKEN_NULL)) {
+            if (boundary) {
+                return false;
+            }
+            boundary = true;
+            token = LLAMA_TOKEN_NULL;
+        } else {
+            if (value > INT32_MAX || value >= n_vocab) {
+                return false;
+            }
+            loaded.docs += boundary;
+            boundary = false;
+            token = llama_token(value);
+        }
+    }
+    if (loaded.docs != n_docs || (boundary && n_tokens)) {
+        return false;
+    }
+
+    auto load_index = [&](index & table, size_t n, size_t slots, size_t used) {
+        table.slots.resize(slots);
+        for (uint32_t & pos : table.slots) {
+            pos = read();
+            if (!pos) {
+                continue;
+            }
+            if (pos < n || pos >= n_tokens || loaded.data[pos] < 0 ||
+                    std::any_of(loaded.data.begin() + (pos - n), loaded.data.begin() + pos,
+                                [](llama_token t) { return t < 0; })) {
+                return false;
+            }
+            ++table.used;
+        }
+        // A forged occupancy count could otherwise leave find_slot without an empty slot.
+        return table.used == used;
+    };
+    if (!load_index(loaded.quads, 4, slots4, used4) || !load_index(loaded.triples, 3, slots3, used3)) {
+        return false;
+    }
+    *this = std::move(loaded);
+    return true;
+} catch (const std::exception &) {
+    return false;
 }
 
 void common_hyperword_corpus::draft(

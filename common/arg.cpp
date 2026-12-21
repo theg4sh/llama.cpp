@@ -4488,6 +4488,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_HYPERWORD_CORPUS"));
     add_opt(common_arg(
+        {"--spec-hyperword-cache"}, "PATH",
+        "load a Hyperword index or build it from --spec-hyperword-corpus on a cache miss (delete to refresh)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.hyperword_cache = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_HYPERWORD_CACHE"));
+    add_opt(common_arg(
         {"--spec-hyperword-n-max"}, "N",
         string_format("maximum Hyperword draft length (negative uses --spec-draft-n-max, default: %d)", params.speculative.hyperword_n_max),
         [](common_params & params, int value) {
