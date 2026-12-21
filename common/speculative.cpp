@@ -16,6 +16,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -2513,6 +2514,64 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 };
 
+static void load_hyperword_corpus(common_hyperword_corpus & corpus, const llama_vocab * vocab, const std::string & path) {
+    namespace fs = std::filesystem;
+    const int64_t start = llama_time_us();
+    constexpr size_t max_files = 4096;
+    constexpr size_t max_scan_bytes = 16*1024*1024;
+    const fs::path root(path);
+    std::error_code ec;
+    std::vector<fs::path> files;
+    if (fs::is_regular_file(root, ec)) {
+        files.push_back(root);
+    } else if (fs::is_directory(root, ec)) {
+        fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+        size_t visited = 0;
+        for (; it != end; it.increment(ec)) {
+            const auto name = it->path().filename().string();
+            if (name[0] == '.' || name == "node_modules" || name == "build" || name == "dist" ||
+                    name == "target" || name == "vendor" || name == "__pycache__" || name == "venv" ||
+                    name.find("cmake-build-") == 0) {
+                it.disable_recursion_pending();
+            } else if (fs::is_regular_file(it->symlink_status(ec))) {
+                files.push_back(it->path());
+            }
+            if (++visited == max_files) {
+                break;
+            }
+        }
+        std::sort(files.begin(), files.end());
+    } else {
+        SPC_WRN("cannot read hyperword corpus '%s'\n", path.c_str());
+        return;
+    }
+
+    size_t scan_left = max_scan_bytes;
+    size_t remaining = 4*1024*1024;
+    for (const auto & file : files) {
+        if (!remaining || !scan_left) {
+            break;
+        }
+        const auto size = fs::file_size(file, ec);
+        if (ec || size == 0) {
+            continue;
+        }
+        std::ifstream in(file, std::ios::binary);
+        const size_t limit = std::min<uintmax_t>(size, std::min(remaining, scan_left));
+        std::string text(limit, '\0');
+        in.read(text.data(), limit);
+        scan_left -= in.gcount(); // binary files and short reads also consume the scan budget
+        if (!in || text.find('\0') != std::string::npos) {
+            continue;
+        }
+        remaining -= limit;
+        corpus.add_document(common_tokenize(vocab, text, false, false));
+    }
+    corpus.build();
+    SPC_INF("hyperword corpus: %zu files, %zu tokens, %zu 4-grams, %zu 3-grams, %.2f ms\n",
+            corpus.documents(), corpus.size(), corpus.entries4(), corpus.entries3(), (llama_time_us() - start) / 1000.0);
+}
+
 // Rebuild from committed history so rollback, slot reuse and prompt edits cannot leak rules.
 // See tests/Hyperword.v for the push, selection and verification semantics.
 struct common_speculative_impl_hyperword : public common_speculative_impl {
@@ -2522,8 +2581,26 @@ struct common_speculative_impl_hyperword : public common_speculative_impl {
         return std::clamp(n, 0, window);
     }
 
+    common_hyperword_corpus corpus;
+
     common_speculative_impl_hyperword(const common_params_speculative & params, uint32_t n_seq)
-        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_HYPERWORD, n_seq, limit(params.draft.n_max)) {}
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_HYPERWORD, n_seq, limit(params.draft.n_max)) {
+        if (params.hyperword_corpus.empty()) {
+            return;
+        }
+        const auto * ctx = params.draft.ctx_tgt;
+        const auto * vocab = ctx ? llama_model_get_vocab(llama_get_model(ctx)) : nullptr;
+        if (!vocab || llama_vocab_type(vocab) == LLAMA_VOCAB_TYPE_NONE) {
+            SPC_WRN("%s", "hyperword corpus requires the target vocabulary, using live history only\n");
+            return;
+        }
+        try {
+            load_hyperword_corpus(corpus, vocab, params.hyperword_corpus);
+        } catch (const std::exception & e) {
+            corpus.clear();
+            SPC_WRN("failed to load hyperword corpus, using live history only: %s\n", e.what());
+        }
+    }
 
     void begin(llama_seq_id, const llama_tokens &) override {}
     bool process(const common_batch &) override { return true; }
@@ -2534,6 +2611,9 @@ struct common_speculative_impl_hyperword : public common_speculative_impl {
             if (dp.drafting) {
                 const int32_t budget = dp.n_max < 0 ? n_max : std::min(n_max, dp.n_max);
                 common_hyperword_prompt::draft(*dp.prompt, dp.id_last, budget, *dp.result);
+                if (dp.result->empty() && !corpus.empty()) {
+                    corpus.draft(*dp.prompt, dp.id_last, budget, *dp.result);
+                }
             }
         }
     }

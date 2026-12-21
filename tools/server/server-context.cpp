@@ -644,7 +644,7 @@ struct server_slot {
         generated_token_probs.push_back(token);
     }
 
-    int get_n_draft_max() const {
+    int get_n_draft_max(int batch_tokens_per_slot) const {
         GGML_ASSERT(task);
 
         if (!can_speculate()) {
@@ -654,7 +654,8 @@ struct server_slot {
         // determine the max draft that fits the current slot state
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
-        int n_draft_max = n_ctx - prompt.n_tokens() - 2;
+        // Each slot also needs one batch position for the sampled token.
+        int n_draft_max = std::min(n_ctx - prompt.n_tokens() - 2, batch_tokens_per_slot - 1);
 
         if (n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
@@ -1463,6 +1464,7 @@ private:
         n_ctx = llama_n_ctx(ctx_tgt);
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
+        params_base.speculative.draft.ctx_tgt = ctx_tgt;
 
         if (has_spec) {
             // spec_mtp doesn't use load a model internally, so we report 0.0 and 1.0 manually
@@ -1490,7 +1492,6 @@ private:
                     return false;
                 }
 
-                params_base.speculative.draft.ctx_tgt = ctx_tgt;
                 params_base.speculative.draft.ctx_dft = ctx_dft;
             }
 
@@ -4178,7 +4179,7 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                const int n_draft_max = slot.get_n_draft_max(batch.n_tokens_alloc / params_base.n_parallel);
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -4204,6 +4205,9 @@ private:
                         }
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        if (!params_base.speculative.hyperword_corpus.empty()) {
+                            slot.spec_draft.reserve(std::min(n_draft_max, common_hyperword_prompt::window));
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
