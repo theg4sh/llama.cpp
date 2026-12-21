@@ -212,3 +212,74 @@ Print Assumptions act_exact.
 Print Assumptions round_trip.
 Print Assumptions draft_safe.
 Print Assumptions verify_exact.
+
+(* A terminal word names an earlier equal span. Back references may overlap. *)
+Module Packed.
+Inductive item := Literal (t : nat) | Back (distance width : nat).
+
+Fixpoint copy (out : list nat) d n :=
+  match n with
+  | 0 => out
+  | S k => copy (out ++ [nth (length out - d) out 0]) d k
+  end.
+
+Definition expand out w :=
+  match w with
+  | Literal t => out ++ [t]
+  | Back d n => copy out d n
+  end.
+
+Lemma next_prefix (xs : list nat) p :
+  p < length xs -> firstn (S p) xs = firstn p xs ++ [nth p xs 0].
+Proof.
+  revert p. induction xs as [|x xs IH]; intros [|p] H; simpl in *; try lia; auto.
+  rewrite IH by lia. reflexivity.
+Qed.
+
+Lemma earlier (xs : list nat) p i :
+  i < p -> nth i (firstn p xs) 0 = nth i xs 0.
+Proof.
+  revert p i. induction xs as [|x xs IH]; intros [|p] [|i] H; simpl in *; try lia; auto.
+  apply IH. lia.
+Qed.
+
+Lemma back_exact (xs : list nat) n p d :
+  0 < d <= p -> p + n <= length xs ->
+  (forall i, p <= i < p + n -> nth (i - d) xs 0 = nth i xs 0) ->
+  copy (firstn p xs) d n = firstn (p + n) xs.
+Proof.
+  revert p. induction n as [|n IH]; intros p D B E.
+  - rewrite Nat.add_0_r. reflexivity.
+  - cbn [copy]. rewrite firstn_length, Nat.min_l by lia.
+    rewrite earlier by lia. rewrite E by lia. rewrite <- next_prefix by lia.
+    replace (p + S n) with (S p + n) by lia.
+    apply IH; try lia. intros i H. apply E. lia.
+Qed.
+
+Inductive encoded (xs : list nat) : list item -> nat -> Prop :=
+| empty : encoded xs [] 0
+| atom ws p :
+    encoded xs ws p -> p < length xs ->
+    encoded xs (ws ++ [Literal (nth p xs 0)]) (S p)
+| join ws p d n :
+    encoded xs ws p -> 0 < d <= p -> 2 <= n -> p + n <= length xs ->
+    (forall i, p <= i < p + n -> nth (i - d) xs 0 = nth i xs 0) ->
+    encoded xs (ws ++ [Back d n]) (p + n).
+
+Theorem prefix_exact xs ws p :
+  encoded xs ws p -> fold_left expand ws [] = firstn p xs /\ length ws <= p.
+Proof.
+  intro H. induction H as [|ws p H [IH L] B|ws p d n H [IH L] D N B E].
+  - simpl. auto.
+  - rewrite fold_left_app, IH, app_length. simpl. split; [symmetry; apply next_prefix; assumption|lia].
+  - rewrite fold_left_app, IH, app_length. simpl. split; [apply back_exact; assumption|lia].
+Qed.
+
+Theorem prompt_exact xs ws :
+  encoded xs ws (length xs) ->
+  fold_left expand ws [] = xs /\ length ws <= length xs.
+Proof.
+  intro H. apply prefix_exact in H. rewrite firstn_all in H. exact H.
+Qed.
+End Packed.
+Print Assumptions Packed.prompt_exact.
