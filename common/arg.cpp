@@ -4561,6 +4561,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_HYPERWORD_ADAPTIVE"));
     add_opt(common_arg(
+        {"--spec-hyperword-corpus"}, "PATH",
+        "warm up --spec-type hyperword from a text file or project directory (up to 4 MiB, no prompt or KV usage)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.hyperword_corpus = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_HYPERWORD_CORPUS"));
+    add_opt(common_arg(
         {"--spec-ngram-mod-n-min"}, "N",
         string_format("minimum number of ngram tokens to use for ngram-based speculative decoding (default: %d)", params.speculative.ngram_mod.n_min),
         [](common_params & params, int value) {

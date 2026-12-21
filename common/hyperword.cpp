@@ -515,3 +515,169 @@ void common_hyperword_dictionary::draft(const llama_tokens & prompt, llama_token
     const auto source = d.proposal();
     result.insert(result.end(), source, source + d.sent.width);
 }
+
+namespace {
+
+// Slots store the offset immediately after the key. Zero therefore denotes an empty slot.
+using offsets = std::vector<uint32_t>;
+
+static size_t table_size(size_t count) {
+    size_t cap = 1;
+    while (cap / 2 < count) {
+        if (cap > offsets().max_size() / 2) {
+            throw std::length_error("hyperword corpus index too large");
+        }
+        cap *= 2;
+    }
+    return cap;
+}
+
+static size_t find_slot(const offsets & slots, const llama_tokens & data, const llama_token * key, size_t n) {
+    uint64_t hash = 0;
+    for (size_t j = 0; j < n; ++j) {
+        hash = (hash ^ uint32_t(key[j])) * 0x9e3779b97f4a7c15ULL;
+        hash ^= hash >> 32;
+    }
+    const size_t mask = slots.size() - 1;
+    size_t slot = hash & mask;
+    while (slots[slot] && !std::equal(key, key + n, data.data() + (slots[slot] - n))) {
+        slot = (slot + 1) & mask;
+    }
+    return slot;
+}
+
+} // namespace
+
+common_hyperword_corpus::common_hyperword_corpus(common_hyperword_corpus && other) noexcept {
+    *this = std::move(other);
+}
+
+common_hyperword_corpus & common_hyperword_corpus::operator=(common_hyperword_corpus && other) noexcept {
+    data    = std::exchange(other.data, {});
+    docs    = std::exchange(other.docs, 0);
+    triples = std::exchange(other.triples, {});
+    quads   = std::exchange(other.quads, {});
+    return *this;
+}
+
+void common_hyperword_corpus::clear() {
+    *this = {};
+}
+
+void common_hyperword_corpus::add_document(const llama_tokens & tokens) {
+    if (tokens.empty() || std::any_of(tokens.begin(), tokens.end(), [](llama_token t) { return t < 0; })) {
+        return;
+    }
+    if (tokens.size() >= UINT32_MAX - data.size()) {
+        throw std::length_error("hyperword corpus too large");
+    }
+    triples = {};
+    quads = {};
+    if (docs) {
+        data.push_back(LLAMA_TOKEN_NULL);
+    }
+    data.insert(data.end(), tokens.begin(), tokens.end());
+    ++docs;
+}
+
+void common_hyperword_corpus::build() {
+    if (data.size() < 5) {
+        return;
+    }
+
+    // Intern exact keys by their first end offset. A quad is both a triple's
+    // extension and a context, but only occurrences with a successor vote.
+    struct position {
+        uint32_t triple, quad, quint;
+        uint32_t after_triple, after_quad;
+        uint32_t quads, quints;
+    };
+    std::vector<position> stats(data.size() + 1);
+    size_t repeated3 = 0, distinct4 = 0;
+    {
+        const size_t cap = table_size(data.size());
+        offsets keys3(cap), keys4(cap), keys5(cap);
+        size_t run = 0;
+        for (size_t i = 1; i <= data.size(); ++i) {
+            run = data[i - 1] < 0 ? 0 : run + 1;
+            auto intern = [&](offsets & slots, size_t n) {
+                uint32_t & end = slots[find_slot(slots, data, data.data() + (i - n), n)];
+                if (!end) {
+                    end = uint32_t(i);
+                }
+                return end;
+            };
+            auto & cur = stats[i];
+            const auto & prev = stats[i - 1];
+            if (run >= 3) {
+                cur.triple = intern(keys3, 3);
+            }
+            if (run >= 4) {
+                cur.quad = intern(keys4, 4);
+                ++stats[cur.quad].quads;
+                if (++stats[prev.triple].after_triple == 2) {
+                    ++repeated3;
+                }
+            }
+            if (run >= 5) {
+                cur.quint = intern(keys5, 5);
+                ++stats[cur.quint].quints;
+                if (++stats[prev.quad].after_quad == 1) {
+                    ++distinct4;
+                }
+            }
+        }
+    }
+
+    // Check each extension at its first occurrence. Both gates require a strict
+    // majority, so at most one next token can qualify per context.
+    index next3, next4;
+    next3.slots.resize(table_size(repeated3));
+    next4.slots.resize(table_size(distinct4));
+    for (size_t i = 4; i <= data.size(); ++i) {
+        const auto & cur = stats[i];
+        const auto & prev = stats[i - 1];
+        auto select = [&](index & table, size_t n) {
+            const llama_token * key = data.data() + (i - 1 - n);
+            uint32_t & pos = table.slots[find_slot(table.slots, data, key, n)];
+            if (!pos) {
+                pos = uint32_t(i - 1);
+                ++table.used;
+            }
+        };
+        if (cur.quint == i && 3ULL*cur.quints >= 2ULL*stats[prev.quad].after_quad) {
+            select(next4, 4);
+        }
+        if (cur.quad == i && cur.quads >= 2 && 4ULL*cur.quads >= 3ULL*stats[prev.triple].after_triple) {
+            select(next3, 3);
+        }
+    }
+    triples = std::move(next3);
+    quads   = std::move(next4);
+}
+
+void common_hyperword_corpus::draft(
+        const llama_tokens & prompt, llama_token last, int32_t budget, llama_tokens & result) const {
+    const size_t n = prompt.size();
+    if (budget <= 0 || last < 0 || n < 2 || prompt[n - 2] < 0 || prompt[n - 1] < 0 || !result.empty()) {
+        return;
+    }
+    llama_token key[] = { n >= 3 ? prompt[n - 3] : LLAMA_TOKEN_NULL, prompt[n - 2], prompt[n - 1], last };
+    for (int32_t step = 0; step < budget; ++step) {
+        uint32_t pos = 0;
+        if (key[0] >= 0 && quads.used) {
+            pos = quads.slots[find_slot(quads.slots, data, key, 4)];
+        }
+        if (!pos && triples.used) {
+            pos = triples.slots[find_slot(triples.slots, data, key + 1, 3)];
+        }
+        if (!pos || data[pos] < 0) {
+            break;
+        }
+        result.push_back(data[pos]);
+        key[0] = key[1];
+        key[1] = key[2];
+        key[2] = key[3];
+        key[3] = data[pos];
+    }
+}

@@ -38,3 +38,37 @@ private:
     struct state;
     std::unique_ptr<state> dict;
 };
+
+// Immutable between build() and the next document. Token offsets survive vector reallocations.
+class common_hyperword_corpus {
+public:
+    common_hyperword_corpus() = default;
+    common_hyperword_corpus(const common_hyperword_corpus &) = default;
+    common_hyperword_corpus & operator=(const common_hyperword_corpus &) = default;
+    common_hyperword_corpus(common_hyperword_corpus && other) noexcept;
+    common_hyperword_corpus & operator=(common_hyperword_corpus && other) noexcept;
+
+    void clear();
+    void add_document(const llama_tokens & tokens);
+    void build();
+
+    // Reserve budget tokens in the caller's output for allocation-free drafting.
+    void draft(const llama_tokens & prompt, llama_token last, int32_t budget, llama_tokens & result) const;
+
+    bool empty() const { return data.empty(); }
+    size_t size() const { return data.size() - (docs ? docs - 1 : 0); }
+    size_t documents() const { return docs; }
+    size_t entries3() const { return triples.used; }
+    size_t entries4() const { return quads.used; }
+
+private:
+    struct index {
+        std::vector<uint32_t> slots;
+        size_t used = 0;
+    };
+
+    llama_tokens data;
+    size_t docs = 0;
+    index triples;
+    index quads;
+};

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <random>
 #include <utility>
 
@@ -619,6 +620,224 @@ static void test_prompts(common_speculative * spec, bool coq) {
     fprintf(stderr, "%d drafts over %d binary cases\n", hits, cases);
 }
 
+static void test_corpus() {
+    common_hyperword_corpus corpus;
+    auto draft = [&](const llama_tokens & prompt, llama_token last, int32_t budget = 8) {
+        llama_tokens result;
+        result.reserve(512);
+        corpus.draft(prompt, last, budget, result);
+        return result;
+    };
+
+    corpus.build();
+    GGML_ASSERT(corpus.empty() && draft({1, 2}, 3).empty());
+    corpus.add_document({});
+    corpus.add_document({1, 2, LLAMA_TOKEN_NULL, 3, 4});
+    GGML_ASSERT(corpus.empty());
+    corpus.add_document({1, 2});
+    corpus.add_document({3, 4, 5});
+    corpus.build();
+    GGML_ASSERT(corpus.entries3() == 0 && corpus.entries4() == 0);
+    GGML_ASSERT(draft({1, 2, 3}, 4).empty());
+
+    corpus.clear();
+    corpus.add_document({1, 2, 3, 4, 5, 6, 7});
+    corpus.add_document({8, 9, 10, 11});
+    corpus.build();
+    GGML_ASSERT(corpus.size() == 11 && corpus.documents() == 2);
+    GGML_ASSERT(corpus.entries4() == 3 && corpus.entries3() == 0);
+    GGML_ASSERT(draft({2, 3}, 4).empty()); // singleton triple
+    GGML_ASSERT(draft({0, 1, 2, 3}, 4) == llama_tokens({5, 6, 7}));
+    GGML_ASSERT(draft({1, 2, 3}, 4, 2) == llama_tokens({5, 6}));
+    GGML_ASSERT(draft({1, 2, 3}, 4, 0).empty() && draft({1, 2, 3}, 4, -1).empty());
+    GGML_ASSERT(draft({3, 4, 5}, 6, INT32_MAX) == llama_tokens{7});
+    GGML_ASSERT(draft({4, 5, 6}, 7).empty() && draft({5, 6, 7}, 8).empty());
+    GGML_ASSERT(draft({}, 3).empty() && draft({2}, 3).empty());
+    GGML_ASSERT(draft({1, 2, -1}, 4).empty() && draft({1, -1, 3}, 4).empty() && draft({1, 2, 3}, -1).empty());
+
+    // Both contexts become ambiguous at the third prediction.
+    corpus.clear();
+    corpus.add_document({1, 2, 3, 4, 5, 6, 7, 8});
+    corpus.add_document({9, 2, 3, 4, 5, 6, 8, 7});
+    corpus.build();
+    GGML_ASSERT(draft({1, 2, 3}, 4) == llama_tokens({5, 6}));
+    GGML_ASSERT(draft({2, 3}, 4) == llama_tokens({5, 6})); // start with a repeated triple
+    GGML_ASSERT(draft({3, 4, 5}, 6).empty());
+    GGML_ASSERT(draft({3}, 4).empty()); // even a deterministic pair is insufficient
+
+    corpus.clear();
+    corpus.add_document({1, 2, 3, 4, 5});
+    corpus.add_document({1, 2, 3, 4, 6});
+    corpus.build();
+    GGML_ASSERT(draft({1, 2, 3}, 4).empty());
+    corpus.add_document({1, 2, 3, 4, 5});
+    corpus.build();
+    GGML_ASSERT(draft({1, 2, 3}, 4) == llama_tokens{5}); // 2/3 qualifies only for the quad
+    GGML_ASSERT(draft({2, 3}, 4).empty());
+    corpus.add_document({7, 2, 3, 4, 5});
+    corpus.build();
+    GGML_ASSERT(draft({9, 2, 3}, 4) == llama_tokens{5}); // exactly 3/4
+    corpus.add_document({8, 2, 3, 4, 6});
+    for (int i = 0; i < 3; ++i) {
+        corpus.add_document({7, 2, 3, 4, 5});
+    }
+    corpus.build();
+    GGML_ASSERT(draft({2, 3}, 4) == llama_tokens{5});
+    GGML_ASSERT(draft({8, 2, 3}, 4) == llama_tokens{6}); // quad overrides triple
+    GGML_ASSERT(draft({10, 11, 12}, 13).empty());
+
+    common_hyperword_corpus moved(std::move(corpus));
+    GGML_ASSERT(corpus.empty() && corpus.size() == 0 && corpus.documents() == 0);
+    GGML_ASSERT(corpus.entries3() == 0 && corpus.entries4() == 0 && draft({8, 2, 3}, 4).empty());
+    corpus = std::move(moved);
+    GGML_ASSERT(moved.empty() && !moved.entries3() && !moved.entries4());
+    GGML_ASSERT(draft({8, 2, 3}, 4) == llama_tokens{6});
+
+    // A common pair with a deterministic successor and singleton triples is still noise.
+    corpus.clear();
+    for (int i = 10; i < 110; ++i) {
+        corpus.add_document({i, 1, 2, 3});
+    }
+    corpus.build();
+    for (int i = 10; i < 110; ++i) {
+        GGML_ASSERT(draft({999, i, 1}, 2).empty());
+    }
+
+    corpus.clear();
+    corpus.add_document(llama_tokens(6, 0));
+    corpus.build();
+    GGML_ASSERT(draft({0, 0, 0}, 0, 512) == llama_tokens(512, 0));
+
+    corpus.clear();
+    llama_tokens large(50000);
+    for (size_t i = 0; i < large.size(); ++i) {
+        large[i] = INT32_MAX - int32_t(i);
+    }
+    corpus.add_document(large);
+    corpus.build();
+    GGML_ASSERT(corpus.entries4() == large.size() - 4 && corpus.entries3() == 0);
+    for (size_t i = 4; i < large.size(); i += 97) {
+        GGML_ASSERT(draft({large[i-4], large[i-3], large[i-2]}, large[i-1], 1) == llama_tokens{large[i]});
+    }
+    GGML_ASSERT(draft({large[0], large[1], large[2]}, large[3], 512) == llama_tokens(large.begin() + 4, large.begin() + 516));
+}
+
+// Independent reference: count successors directly in each document, without hashing or sentinels.
+static llama_tokens reference_draft(const std::vector<llama_tokens> & docs, llama_tokens history, int budget) {
+    const size_t start = history.size();
+    for (int step = 0; step < budget; ++step) {
+        llama_token next = LLAMA_TOKEN_NULL;
+        for (size_t n : {4, 3}) {
+            if (history.size() < n) {
+                continue;
+            }
+            std::map<llama_token, int> counts;
+            int total = 0, best = 0;
+            llama_token candidate = LLAMA_TOKEN_NULL;
+            for (const auto & doc : docs) {
+                for (size_t i = n; i < doc.size(); ++i) {
+                    if (std::equal(history.end() - n, history.end(), doc.begin() + (i - n))) {
+                        ++total;
+                        if (++counts[doc[i]] > best) {
+                            best = counts[doc[i]];
+                            candidate = doc[i];
+                        }
+                    }
+                }
+            }
+            if (total && (n == 4 ? 3*best >= 2*total : best >= 2 && 4*best >= 3*total)) {
+                next = candidate;
+                break;
+            }
+        }
+        if (next < 0) {
+            break;
+        }
+        history.push_back(next);
+    }
+    return llama_tokens(history.begin() + start, history.end());
+}
+
+static void test_corpus_random() {
+    std::mt19937 rng(173);
+    for (int trial = 0; trial < 100; ++trial) {
+        common_hyperword_corpus corpus;
+        std::vector<llama_tokens> docs(1 + rng()%8);
+        const int alphabet = 2 + rng()%5;
+        for (auto & doc : docs) {
+            doc.resize(rng()%24);
+            for (auto & t : doc) {
+                t = rng()%alphabet;
+            }
+            corpus.add_document(doc);
+        }
+        corpus.build();
+        for (int q = 0; q < 100; ++q) {
+            llama_tokens prompt(1 + rng()%5);
+            for (auto & t : prompt) {
+                t = rng()%alphabet;
+            }
+            const auto last = llama_token(rng()%alphabet);
+            const int budget = rng()%17;
+            llama_tokens result;
+            result.reserve(budget);
+            corpus.draft(prompt, last, budget, result);
+            prompt.push_back(last);
+            GGML_ASSERT(result == reference_draft(docs, prompt, budget));
+        }
+    }
+}
+
+static void test_warmup(llama_context * ctx) {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / ("test-hyperword-" + std::to_string(std::random_device{}()));
+    GGML_ASSERT(fs::create_directory(dir));
+    GGML_ASSERT(fs::create_directory(dir / "src"));
+    GGML_ASSERT(fs::create_directory(dir / "build"));
+    // The test vocabulary hashes five bytes per token. First four tokens are identical.
+    const std::string source = "aaaaaaaaaaaaaaaaaaaabbbbbcccccddddd";
+    const auto tokens = common_tokenize(ctx, source, false, false);
+    GGML_ASSERT(tokens.size() == 7 && tokens[0] != tokens[4]);
+    const auto file = dir / "src" / "example.cpp";
+    std::ofstream(file) << source;
+    std::ofstream(dir / "build" / "ignored.cpp") << std::string(100, 'a');
+    std::ofstream(dir / "binary", std::ios::binary) << std::string(100, 'a') << '\0';
+
+    common_params_speculative params;
+    params.types = { COMMON_SPECULATIVE_TYPE_HYPERWORD };
+    params.draft.ctx_tgt = ctx;
+    params.draft.n_max = 64;
+    const llama_token a = tokens[0];
+    const auto before = llama_memory_seq_pos_max(llama_get_memory(ctx), 0);
+    for (const auto & path : {file, dir}) {
+        params.hyperword_corpus = path.string();
+        common_speculative_ptr warm(common_speculative_init(params, 1));
+        GGML_ASSERT(warm && common_speculative_n_max(warm.get()) == 64);
+        GGML_ASSERT(propose(warm.get(), {a, a, a}, a) == llama_tokens(tokens.begin() + 4, tokens.end()));
+        GGML_ASSERT(propose(warm.get(), {a, a, a}, a, 1) == llama_tokens{tokens[4]});
+        GGML_ASSERT(propose(warm.get(), {a, a, a}, a, 0).empty());
+        GGML_ASSERT(propose(warm.get(), {a, a, a}, INT32_MAX).empty());
+        GGML_ASSERT(propose(warm.get(), llama_tokens(32, a), a, 4) == llama_tokens(4, a));
+        GGML_ASSERT(llama_memory_seq_pos_max(llama_get_memory(ctx), 0) == before);
+    }
+    // Oversized text contributes its prefix. Binary files consume the separate scan budget.
+    std::ofstream(file, std::ios::binary) << source << std::string(5*1024*1024, 'x');
+    params.hyperword_corpus = file.string();
+    common_speculative_ptr prefix(common_speculative_init(params, 1));
+    GGML_ASSERT(propose(prefix.get(), {a, a, a}, a, 1) == llama_tokens{tokens[4]});
+    for (int i = 0; i < 4; ++i) {
+        std::ofstream binary(dir / std::to_string(i), std::ios::binary);
+        binary.seekp(4*1024*1024 - 1);
+        binary.put('\0');
+        GGML_ASSERT(binary.good());
+    }
+    params.hyperword_corpus = dir.string();
+    common_speculative_ptr limited(common_speculative_init(params, 1));
+    GGML_ASSERT(limited && propose(limited.get(), {a, a, a}, a).empty());
+    GGML_ASSERT(propose(limited.get(), llama_tokens(32, a), a, 4) == llama_tokens(4, a));
+    fs::remove_all(dir);
+}
+
 static void test_target(common_speculative * spec, const char * path) {
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
@@ -628,6 +847,7 @@ static void test_target(common_speculative * spec, const char * path) {
     cp.n_ctx = 128;
     llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
     GGML_ASSERT(ctx);
+    test_warmup(ctx.get());
 
     // Force full, partial and zero matches on the tiny random fixture.
     common_hyperword_prompt saved;
@@ -668,6 +888,8 @@ int main(int argc, char ** argv) {
     auto spec = make_drafter(8);
     const bool coq = strcmp(argv[1], "--coq") == 0;
     test_packing();
+    test_corpus();
+    test_corpus_random();
     test_prompts(spec.get(), coq);
     test_fields(coq);
     test_sources(coq);
