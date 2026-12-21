@@ -189,6 +189,10 @@ Given the last prompt token and the newly sampled token, the drafter selects the
 
 Only ordinary vocabulary IDs reach the target. It can verify multiple positions in one batch. The graph lives in the drafter and leaves GGUF weights, vocabulary and KV positions unchanged. Low acceptance or graph construction costs can make this slower than serial decoding.
 
+When the unified KV cache fills, the server can pause a text request and retain the prompt for recomputation. In hyperword mode it packs that replay buffer in blocks of at most 512 IDs. Each final stack entry is one 32-bit literal or a backward distance and length. The earlier phrase already occurs in the decoded prefix, so the buffer needs no separate dictionary. Blocks with no repeated pair use one literal per token. Invalid IDs cause a raw fallback for the whole prompt.
+
+The scheduler always counts original positions. Resumption expands the buffer once before ordinary decoding, including copies that overlap their source. This saves host storage while paused. It does not reduce the active KV allocation. During generation the same scan uses a fixed table with exact pair comparison and copies a selected word directly from its occurrence.
+
 #### Checking the hyperword implementation
 
 Run from the repository root. The [test](../tests/test-hyperword.cpp) uses a locally generated two-layer fixture. Coq is optional for building and running llama.cpp.
@@ -209,6 +213,8 @@ cp tests/Hyperword.v build/proof/
 build/bin/test-hyperword --coq > build/proof/Cases.v
 (cd build/proof && coqc -q Hyperword.v && coqc -q Cases.v && coqchk -silent -o Hyperword Cases)
 ```
+
+[Hyperword.smt2](../tests/Hyperword.smt2) checks reference and probe arithmetic, copy indices, stack coverage, clipping, target progress and in-place compaction. Run the file in Z3 and Bitwuzla. Each solver should give seven alternating sat and unsat pairs. The Rocq theorem `Packed.prompt_exact` assumes each reference names an equal, earlier span. The native tests cover collisions, overlapping repeats, incompressible prompts, negative IDs, block boundaries, slot reuse and double expansion.
 
 The equations cover all nonempty binary prompts up to length nine with either next token, plus four clipping cases. This is a finite comparison with the C++ program. The universal proofs apply to the Coq definitions.
 

@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "hyperword.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -2515,7 +2516,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 // Rebuild from committed history so rollback, slot reuse and prompt edits cannot leak rules.
 // See tests/Hyperword.v for the push, selection and verification semantics.
 struct common_speculative_impl_hyperword : public common_speculative_impl {
-    static constexpr int32_t window = 512;
+    static constexpr int32_t window = common_hyperword_prompt::window;
 
     static int32_t limit(int32_t n) {
         return std::clamp(n, 0, window);
@@ -2528,77 +2529,11 @@ struct common_speculative_impl_hyperword : public common_speculative_impl {
     bool process(const common_batch &) override { return true; }
     void accept(llama_seq_id, uint16_t, bool) override {}
 
-    static void propose(const llama_tokens & prompt, llama_token last, int32_t budget, llama_tokens & result) {
-        if (budget <= 0 || last < 0 || prompt.size() < 4) {
-            return;
-        }
-
-        // Atoms use their token ID. Negative IDs are private references to earlier joins.
-        struct node {
-            int32_t left, right;
-            size_t length;
-        };
-        std::vector<node> nodes;
-        std::vector<int32_t> stack;
-        std::map<std::pair<int32_t, int32_t>, int32_t> seen;
-        auto width = [&](int32_t id) -> size_t {
-            return id < 0 ? nodes[-id - 1].length : 1;
-        };
-
-        const size_t start = prompt.size() - std::min<size_t>(prompt.size(), window);
-        int32_t best = 0;
-        for (size_t i = start; i < prompt.size(); ++i) {
-            int32_t w = prompt[i];
-            if (w < 0) {
-                return;
-            }
-            while (!stack.empty()) {
-                const int32_t a = stack.back();
-                auto entry = seen.try_emplace(std::make_pair(a, w), 0);
-                if (entry.second) {
-                    break;
-                }
-                stack.pop_back();
-                int32_t & id = entry.first->second;
-                if (id == 0) {
-                    nodes.push_back({ a, w, width(a) + width(w) });
-                    id = -static_cast<int32_t>(nodes.size());
-                }
-                w = id;
-
-                // The stack partitions the window through i. Match the two tokens before the join.
-                const size_t pos = i + 1 - width(w);
-                if (pos >= start + 2 && prompt[pos - 2] == prompt.back() && prompt[pos - 1] == last &&
-                        width(w) >= width(best)) {
-                    best = w;
-                }
-            }
-            stack.push_back(w);
-        }
-
-        if (best == 0) {
-            return;
-        }
-        stack.clear();
-        stack.push_back(best);
-        while (!stack.empty() && result.size() < size_t(budget)) {
-            const int32_t id = stack.back();
-            stack.pop_back();
-            if (id >= 0) {
-                result.push_back(id);
-            } else {
-                const node & n = nodes[-id - 1];
-                stack.push_back(n.right);
-                stack.push_back(n.left);
-            }
-        }
-    }
-
     void draft(common_speculative_draft_params_vec & dparams) override {
         for (auto & dp : dparams) {
             if (dp.drafting) {
                 const int32_t budget = dp.n_max < 0 ? n_max : std::min(n_max, dp.n_max);
-                propose(*dp.prompt, dp.id_last, budget, *dp.result);
+                common_hyperword_prompt::draft(*dp.prompt, dp.id_last, budget, *dp.result);
             }
         }
     }
