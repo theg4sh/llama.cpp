@@ -738,6 +738,24 @@ Proof.
   unfold retain in *. split; [lia |]. intros. repeat split; auto; lia.
 Qed.
 
+(* A failed draft clears the window. Only an explicit warmup can restore a known boundary. *)
+Definition step (primed warmup valid : bool) (available kept : nat) :=
+  (primed || warmup || valid,
+   if valid then if warmup || negb primed then available else kept else 0).
+
+Theorem no_promotion (valid : bool) available kept count :
+  kept <= count ->
+  let '(known, n) := step true false valid available kept in known = true /\ n <= count.
+Proof. unfold step. destruct valid; simpl; auto with arith. Qed.
+
+Theorem invalid_reset primed warmup available kept :
+  step primed warmup false available kept = (primed || warmup, 0).
+Proof. unfold step. now rewrite Bool.orb_false_r. Qed.
+
+Theorem first_prompt warmup available kept :
+  step false warmup true available kept = (true, available).
+Proof. destruct warmup; reflexivity. Qed.
+
 End Prompt.
 
 Print Assumptions Prompt.eligible.
@@ -746,3 +764,6 @@ Print Assumptions Prompt.evictions.
 Print Assumptions Prompt.compared.
 Print Assumptions Prompt.carried.
 Print Assumptions Prompt.advanced.
+Print Assumptions Prompt.no_promotion.
+Print Assumptions Prompt.invalid_reset.
+Print Assumptions Prompt.first_prompt.
