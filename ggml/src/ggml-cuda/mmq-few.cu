@@ -1342,7 +1342,7 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
 
     if constexpr (!short_k && type == GGML_TYPE_Q6_K && ncg == 1 && nmt == 1 && !has_ids) {
         // With two K units per warp the third ring slot stays empty.
-        if (nunits == 2*MMQ_FEW_NWARPS && ne1 == 5 && ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_ADA_LOVELACE) {
+        if (nunits == 2*MMQ_FEW_NWARPS && (ne1 == 4 || ne1 == 5) && ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_ADA_LOVELACE) {
             launch_mul_mat_q_few<type, ncg, nmt, has_ids, fp4, true>(src0, src1, dst, src1_q, y_scale, x_scale, stream, pairs, npairs_max);
             return;
         }
