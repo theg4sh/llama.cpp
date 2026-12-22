@@ -3115,3 +3115,33 @@ Use `copies(root, wiki)` from the research branch with the exact source revision
 | Qwen2.5 | 62.09 | 101.48 | 101.38 | 101.12 | 8/8 | 1/4 |
 
 Rates pool generation time over two repeats of the four requests. The last column counts distinct tasks. C to source reduced total time including the prompts from 138.95 to 88.48 seconds on Qwen4 and from 42.78 to 28.79 seconds on Qwen2.5. Qwen2.5 failed to apply requested edits and normalized punctuation in the article. Its faster generation of those answers does not make them correct. The more complex edit rules added little to this pilot.
+
+### Live column pilot
+
+Use the first four raw prompts from `records()` at `e6f1701` on `poc-branch`, plus both numbered code lengths. Run code 512, idtable, alphabet, week, event and code 3072. Rotate through C, column and stride in that order. Restart all three servers for the short Qwen4 code timing because the initial pilot overlapped a proof check. Each other case ran once. All three policies returned the same 5632 IDs per model. The replay with checkpoint restoration for Qwen4 and direct removal for Qwen2.5 reproduced the acceptance and proposal counters for all 36 responses.
+
+| Model | C | Column | Stride | Seconds C / column / stride | Correct |
+|---|---:|---:|---:|---|---:|
+| Qwen4 | 38.01 | 39.07 | 38.66 | 163.37 / 159.29 / 160.90 | 6/6 |
+| Qwen2.5 | 108.46 | 112.41 | 110.01 | 55.95 / 54.17 / 55.24 | 5/6 |
+
+For a changed column, look for the two preceding values at the same offset in earlier rows. Only an unambiguous successor can supply a value. A conflict in the current record stops substitution. The largest gain was on the alphabet pattern, 37.17 to 45.07 tokens/s on Qwen4 and 117.77 to 150.80 on Qwen2.5. Short Qwen4 code changed from 38.99 to 38.95. All three Qwen2.5 modes departed from the requested weekday schedule. The unit-stride alternative assumes neighboring token IDs predict useful transitions. That assumption depends on the tokenizer.
+
+### Confirmation protocol
+
+Use the last nine `copies()` requests and last eleven `records()` prompts. These use separate input material from their pilots. For copies rotate C, source and rename. For records rotate C, source and source with columns. Reverse both orders for the second run. Keep both timings for a prompt only if the two compared policies give identical IDs across both repeats and the other llama processes average at most 0.05 of one core on each request. Evaluate all answers, including the mismatches. Repeats count once for accuracy. For records compare the full text to the reference prefix, including whitespace, and require all 512 IDs. For chat use the scored EOS and exact-answer rule.
+
+Pooled generation rates exclude the first token of each request. Wall time includes prefill. Where given, descriptive 95% resampling intervals use 10000 draws with replacement of *whole prompts*, retaining both paired repeats, with NumPy `default_rng(20261222)`. Each draw recomputes the pooled change in rate. These purpose-built requests cannot establish performance on a population of arbitrary chat prompts.
+
+### Held-out copies and edits
+
+| Model | Equal output and quiet | C / source tokens/s | Change (resampling interval) | Request seconds C / source | Strict passes C / source |
+|---|---:|---:|---:|---:|---:|
+| Qwen4 | 9/9 | 21.16 / 33.48 | +58.20% (+26.87 to +91.12%) | 436.87 / 303.05 | 7 / 7 |
+| Qwen2.5 | 7/9 | 71.65 / 103.18 | +44.01% (+15.98 to +69.20%) | 65.11 / 50.28 | 0 / 0 |
+
+All 7708 Qwen4 IDs matched over two runs. Accepted / proposed rose from 3000 / 3322 to 5870 / 6392. Each request ran faster. On the seven correct answers alone (6360 IDs), the rate went from 21.32 to 36.37 tokens/s (+70.58%, interval +33.64 to +105.30%) and request time from 357.57 to 234.30 seconds. All modes changed the initial capitalized "The" in the case-sensitive article edit and left an occurrence of `idxs` inside a longer identifier in the batch edit.
+
+Qwen2.5 finished all nine with EOS but none matched the reference, even allowing a code fence. Its answers differed between C and source in `edit.topic` and `copy.source`. For the latter, both versions copied the entire requested text and then appended different code. Neither result qualifies as a correct copy. The timing for this model covers only the other seven requests. The shorter extraction test below checks performance on a different set of prompts.
+
+The additional rename rule changed no Qwen4 answer. Compared with source alone, it raised the pooled rate by 4.23% over the nine requests. Three requests gained. On correct answers the gain was 2.90% (interval -0.17 to +8.30%), concentrated in `edit.queue` and `edit.options`. This motivated a separate comparison on new code before deciding whether to pay for edit detection or substitution.
