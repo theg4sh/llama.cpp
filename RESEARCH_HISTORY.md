@@ -3258,3 +3258,44 @@ Record the first unforced target decision at every position in a separate run. C
 For the second edit, S and C both sampled row zero at position 259. Their earlier batches had differed. The winning margins over the other choice were 0.916 and 1.405 respectively. Checking the current row index or a small top-two margin alone would have missed the discrepancy. In these two cases, matching serial decoding reproduces the model's mistake.
 
 Select E for the next comparisons. On the fresh diagnostic it matched W and the serial tokens exactly on Qwen4 and improved on W by 10.70% for the 19 correct edits. W had one additional correct answer on the earlier Python comparison. E preserved C's 22 earlier Python outputs but lost one correct answer relative to C on the 31 new edits. Results are specific to these model files and batching settings.
+
+### Decision on recurring columns
+
+Run the 12 new schedules above in two passes with E, then compare the same rule with the optimized recurring-column retry. Each model matched all 24576 IDs across modes. Check each completion against the beginning of the generated reference. Qwen4 passed all 12 and Qwen2.5 passed eight with either mode.
+
+| Model | E tokens/s | With retry | Pooled change (95% interval) | Elapsed request seconds |
+|---|---:|---:|---:|---:|
+| Qwen4 | 40.40 | 40.32 | -0.20% (-2.20 to +1.11%) | 709.83 to 711.09 |
+| Qwen2.5 | 129.54 | 130.01 | +0.36% (-0.44 to +1.35%) | 217.72 to 216.97 |
+
+On Qwen4 the retry improved ten of twelve timings, but `cycle.planets` slowed by 9.77%. There were 26 fewer accepted IDs despite 18 more proposed IDs on that task. Even the eight correctly followed Qwen2.5 schedules only gained 0.81% (interval -0.25 to +2.16%). The extra lookup failed to replicate the earlier targeted benefit. Keep the cycle, stride, abstention and recurrent rollback experiments on `poc-branch`. The runtime uses E alone.
+
+## Prompt copy implementation and validation, 2026-12-22
+
+The runtime in this branch uses E. Commit `9642ab2` contains the [proofs](docs/speculative.md#experimental-graph-words-hyperword) and `2bbd10f` contains the native code and tests. The change is confined to the existing opt-in hyperword drafter. It needs no extra parameters, model files, classifier or cache of arbitrary requests. Use the same `--spec-type hyperword` command as before.
+
+### Evidence and limitations
+
+Rocq proves properties of the executable specification given the indexed starts. A winning source comes from the visited set and has the required score advantage. An edit needs an actual matching fragment of the required length. A new copy preserves every prior draft ID and cannot exceed its budget. For fixed target IDs, one such verification preserves the previously matching prefix. Future batch boundaries and acceptance counts may still change.
+
+An initial experimental build counted the entire current context as a fresh prompt after rewinding. This could promote generated text to source material. On rebuild the final version retains only a matching suffix of the old warm prompt after the window advances. If the context instead rewinds or changes in place, the new rule abstains until warmup. The earlier prototypes failed the new native regression test. A shift by 65536 tokens also checks that eviction precedes narrowing to 16 bits.
+
+- Both Z3 and Bitwuzla passed 118 sat/unsat pairs in the main tree and 21 in the research directory. Rocq checked all six main modules and the generated hyperword equations without added axioms. The 2078 equations include six new score and preservation examples and nine combinations of edit lengths. The unbounded results concern the definitions. The generated equations compare particular native executions.
+- All 81 release tests passed. The separate PoC directory passed 81 Python tests with the native library built. Run `CHECK_SMT=1 ./check-proof.sh /absolute/path/to/test-hyperword` from that directory with its own build, Z3, Bitwuzla's Python bindings, Rocq and Stdlib.
+- In a separate ASan and UBSan check, use a raw scan for the eight most recent matching pairs, rank by suffix and recency, try gap positions directly, and compare the entire proposal with C plus this independent extension. Among 150000 randomized cases (seed 30629), 7622 extended C. These extensions included 2175 nonempty drafts. Before checking agreement with the previous draft, 1461 candidates matched across short edits. The cases include clipped histories, changed prefixes, rewinds, missing warmup and partial prompt continuations.
+- C++ and the Python reference agreed on the candidate's proposal digests and replay counts across 29 traces totaling 230397 output IDs. The integrated library reproduced the candidate at (ceiling, history) pairs (3, 512), (8, 4096), (15, 4096), (32, 2048), (128, 4096) and (512, 32768). A separate check against the live acceptance and proposal counters covered 1615 responses across experimental policies. Of these, 1176 ended at EOS.
+
+### CPU work in the dictionary
+
+Pin a single replay thread to CPU 10 on the same EPYC host. Use the first C response for each Qwen4 request and a separate dictionary per trace, with history 4096 and cap eight. Set the limit to the recorded length, including any EOS. Warm the prompt, then alternate draft, fixed-trace comparison, acceptance, and append of committed IDs. This uses the checkpoint path for mismatches. Include allocation, warmup, prefix copying, checksums and feedback in timing. This excludes the target model and server. An early EOS under the original request limit can give different verification counts.
+
+Use C, E, E, C and then the reverse order. Time four rounds with three repetitions per trace, discarding the first repetition per invocation. In two separate rounds read two pinned user-space [perf event groups](https://man7.org/linux/man-pages/man2/perf_event_open.2.html) with the same repetition scheme. Check that running time equals enabled time. Report the median of 16 time samples and eight hardware samples per mode. Within each sample weight the trace values by generated ID count.
+
+| Fixed Qwen4 outputs | IDs | ns/ID C / E | Cycles/ID | Instructions/ID | Branch misses/ID | L1D read misses/ID |
+|---|---:|---:|---:|---:|---:|---:|
+| Nine copy and edit requests | 3854 | 572 / 241 | 1664 / 711 | 6494 / 2401 | 9.94 / 4.03 | 18.59 / 17.93 |
+| Eleven record requests | 5632 | 142 / 133 | 416 / 396 | 1192 / 1214 | 1.54 / 1.52 | 13.27 / 13.23 |
+| 22 Python substitutions | 4480 | 753 / 328 | 2260 / 978 | 6679 / 3325 | 10.69 / 4.88 | 26.24 / 25.78 |
+| 65528-ID C++ continuation | 65528 | 1105 / 977 | 3288 / 2920 | 8879 / 9132 | 23.32 / 23.59 | 193.80 / 195.45 |
+
+The large copy improvements coincide with fewer lookups and instructions. On the C++ continuation the proposals were unchanged and the new build retired more instructions, despite fewer cycles. Code generation and layout can affect this small measurement. The [Linux AMD mapping](https://github.com/torvalds/linux/blob/master/arch/x86/events/amd/core.c) uses a processor-specific event for L1D misses. These counts do not measure DRAM traffic. A microsecond or less of dictionary work per token cannot explain millisecond-scale generation gains by itself.
