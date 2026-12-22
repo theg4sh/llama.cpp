@@ -3241,3 +3241,20 @@ Use the 21 completely matched requests on each model, two passes apiece. Timings
 Qwen4 gained 28.10% with W and 40.26% with E over C on matching correct answers. E improved on W for 19 of 21 requests, with a pooled gain of 9.50% (interval +6.84 to +12.46%). Including the incorrect answer shared by C and E gives a gain of 39.50% over C on all 22. Qwen2.5 gained 43.77% over C on the 21 matching outputs. Only one was correct.
 
 In a separate single pass, C, W and E matched all 16 Qwen4 outputs from the nine copy and edit prompts, the five original short prompts, the 1536-token story and the 3072-token code sequence. On Qwen2.5 they matched 14 of 16. The same two incorrect copying responses as before changed. Both new policies recovered all original story and code IDs on both models. This resolves the specific story regression above under these settings.
+
+### Similar names and the choice of copy rule
+
+To follow up the `keys` edit, run `plural_edits(root)` from `poc-branch` at 37b9c69 on the same source revision with Python 3.14. Select functions with repeated uses of both the singular and plural variable and a request to change only the plural name. Exclude prior requests and duplicate functions. Rotate S, C, W and E for one pass. Repeat the original case separately.
+
+On the 31 new Qwen4 requests, W and E matched the serial IDs on all 31 and passed 19 strict checks. C passed 20. Six C answers contained too many instances of the replacement, compared with seven for each other mode. On the 19 correct answers shared by all four modes (4609 IDs), rates were 19.69 tokens/s with C, 30.49 with W and 33.75 with E. Their elapsed times were 281.89, 199.37 and 185.01 seconds. On Qwen2.5 the two candidates also agreed on all 31. They matched 29 serial replies. None of the four modes passed even after allowing a code fence.
+
+Record the first unforced target decision at every position in a separate run. Check the complete generated IDs against the earlier runs. At the first disagreement, compare the full vocabulary on the still identical prefix. The following KL values describe single decisions, not corpus means.
+
+| Qwen4 case | First differing position | Choices | KL in nats |
+|---|---:|---|---:|
+| `tensor_mapping.py`, requested `keys` | 82 | C also changed `key`. W preserved it. S and E agreed with C. | C to W 0.16981 |
+| `test_metrics.py`, requested `chunks` | 259 | C preserved `chunk`. S, W and E changed it. | C to E 0.40289 |
+
+For the second edit, S and C both sampled row zero at position 259. Their earlier batches had differed. The winning margins over the other choice were 0.916 and 1.405 respectively. Checking the current row index or a small top-two margin alone would have missed the discrepancy. In these two cases, matching serial decoding reproduces the model's mistake.
+
+Select E for the next comparisons. On the fresh diagnostic it matched W and the serial tokens exactly on Qwen4 and improved on W by 10.70% for the 19 correct edits. W had one additional correct answer on the earlier Python comparison. E preserved C's 22 earlier Python outputs but lost one correct answer relative to C on the 31 new edits. Results are specific to these model files and batching settings.
