@@ -510,3 +510,239 @@ End Fields.
 Print Assumptions Fields.unique.
 Print Assumptions Fields.preserves.
 Print Assumptions Fields.accepted_prefix.
+
+(* A source is a start position and its matching suffix length. *)
+Module Ranking.
+
+Definition source := (nat * nat)%type.
+Definition score (x : source) := snd x.
+Definition ranking := (source * source)%type.
+
+Definition insert (r : ranking) (x : source) :=
+  if score (fst r) <? score x then (x, fst r)
+  else if score (snd r) <? score x then (fst r, x)
+  else r.
+
+Definition valid (xs : list source) (r : ranking) :=
+  score (snd r) <= score (fst r) /\
+  (0 < score (fst r) -> In (fst r) xs) /\
+  (forall y, In y xs -> y = fst r \/ score y <= score (snd r)).
+
+Lemma insert_valid xs r x :
+  valid xs r -> valid (xs ++ [x]) (insert r x).
+Proof.
+  intros [H [Hin Hu]]. unfold insert.
+  destruct (score (fst r) <? score x) eqn:E.
+  - apply Nat.ltb_lt in E. unfold valid. cbn [fst snd].
+    split; [lia |]. split.
+    + intros _. apply in_or_app. right. now left.
+    + intros y Hy. apply in_app_or in Hy. destruct Hy as [Hy | [<- | []]].
+      * destruct (Hu y Hy) as [-> | Hs]; right; lia.
+      * now left.
+  - apply Nat.ltb_ge in E. destruct (score (snd r) <? score x) eqn:F.
+    + apply Nat.ltb_lt in F. unfold valid. cbn [fst snd]. split; [lia |]. split.
+      * intros Hs. apply in_or_app. left. now apply Hin.
+      * intros y Hy. apply in_app_or in Hy. destruct Hy as [Hy | [<- | []]].
+        -- destruct (Hu y Hy) as [-> | Hs]; [now left | right; lia].
+        -- right. lia.
+    + apply Nat.ltb_ge in F. split; [exact H |]. split.
+      * intros Hs. apply in_or_app. left. now apply Hin.
+      * intros y Hy. apply in_app_or in Hy. destruct Hy as [Hy | [<- | []]].
+        -- now apply Hu.
+        -- now right.
+Qed.
+
+Lemma scan_valid xs ys r :
+  valid xs r -> valid (xs ++ ys) (fold_left insert ys r).
+Proof.
+  revert xs r. induction ys as [|y ys IH]; intros xs r H.
+  - now rewrite app_nil_r.
+  - change (valid (xs ++ [y] ++ ys) (fold_left insert ys (insert r y))).
+    rewrite app_assoc. apply IH. now apply insert_valid.
+Qed.
+
+Definition rank (xs : list source) := fold_left insert xs ((0,0),(0,0)).
+
+Theorem winner xs margin :
+  0 < margin ->
+  score (snd (rank xs)) + margin <= score (fst (rank xs)) ->
+  In (fst (rank xs)) xs /\
+  (forall y, In y xs -> y <> fst (rank xs) -> score y + margin <= score (fst (rank xs))).
+Proof.
+  assert (Hv : valid xs (rank xs)).
+  { apply (scan_valid [] xs ((0,0),(0,0))). unfold valid, score. simpl. intuition lia. }
+  destruct Hv as [H [Hin Hu]]. intros Hm Hs. split.
+  - apply Hin. lia.
+  - intros y Hy Hy'. destruct (Hu y Hy) as [He | Hl]; [contradiction | lia].
+Qed.
+
+Definition evidence (ids : list nat) (sample pos : nat) :=
+  (pos, length (Consensus.agree 32 (rev (firstn pos ids)) (sample :: rev ids))).
+
+Definition fragment (ids : list nat) last := firstn 12 (skipn (last - 12) ids).
+
+Definition aligned (ids : list nat) cap (x : source) :=
+  let left := fst x - score x in
+  let right := length ids + 1 - score x in
+  (fst x + cap + 15 <=? right) &&
+    existsb (fun a =>
+      (a + 12 <=? left) && existsb (fun b =>
+        if list_eq_dec Nat.eq_dec (fragment ids (left - a)) (fragment ids (right - b))
+        then true else false) [1;2;3]) [1;2;3].
+
+Lemma support ids cap pos s :
+  aligned ids cap (pos,s) = true ->
+  exists a b,
+    1 <= a <= 3 /\ 1 <= b <= 3 /\ s + a + 12 <= pos /\
+    pos + cap + s + b + 12 <= length ids + 1 /\
+    length (fragment ids (pos - s - a)) = 12 /\
+    fragment ids (pos - s - a) = fragment ids (length ids + 1 - s - b).
+Proof.
+  unfold aligned, score. cbv zeta. cbn [fst snd].
+  rewrite Bool.andb_true_iff. intros [Hright H].
+  apply Nat.leb_le in Hright. apply existsb_exists in H as [a [Ha H]].
+  apply Bool.andb_true_iff in H as [Hleft H]. apply Nat.leb_le in Hleft.
+  apply existsb_exists in H as [b [Hb H]].
+  destruct (list_eq_dec Nat.eq_dec (fragment ids (pos - s - a)) (fragment ids (length ids + 1 - s - b))) as [E | E]; [|discriminate].
+  exists a, b. simpl in Ha, Hb. repeat split; try lia; try exact E.
+  unfold fragment. rewrite firstn_length, skipn_length. lia.
+Qed.
+
+Definition lead x := if 16 <=? score x then 4 else 2.
+
+Definition select ids cap (xs : list source) :=
+  let '(best, second) := rank xs in
+  if ((16 <=? score best) || ((4 <=? score best) && aligned ids cap best)) &&
+     (score second + lead best <=? score best) then Some best else None.
+
+Theorem qualified ids cap xs best :
+  select ids cap xs = Some best ->
+  In best xs /\ (16 <= score best \/ (4 <= score best /\ aligned ids cap best = true)) /\
+  (forall y, In y xs -> y <> best -> score y + lead best <= score best).
+Proof.
+  unfold select. destruct (rank xs) as [a b] eqn:E.
+  destruct (((16 <=? score a) || ((4 <=? score a) && aligned ids cap a)) &&
+            (score b + lead a <=? score a)) eqn:B; [|discriminate].
+  apply Bool.andb_true_iff in B as [H G]. apply Nat.leb_le in G.
+  intros He. inversion He; subst best.
+  assert (positive : 0 < lead a) by (unfold lead; destruct (16 <=? score a); lia).
+  pose proof (winner xs _ positive) as W. rewrite E in W. cbn [fst snd] in W.
+  destruct (W G) as [Hin Hgap]. split; [exact Hin|]. split; [|exact Hgap].
+  now rewrite Bool.orb_true_iff, Bool.andb_true_iff, !Nat.leb_le in H.
+Qed.
+
+Definition draft ids sample positions n_prompt cap budget prior :=
+  let xs := map (evidence ids sample) positions in
+  let next := match select ids cap xs with
+              | Some (pos, _) => if pos + cap <=? n_prompt then firstn budget (skipn pos ids) else []
+              | None => []
+              end in
+  Fields.extend budget prior next.
+
+Theorem safe ids sample positions n_prompt cap budget prior target :
+  length prior <= budget ->
+  let d := draft ids sample positions n_prompt cap budget prior in
+  length d <= budget /\ Consensus.prefix prior d /\
+    Consensus.prefix (Consensus.agree budget prior target) (Consensus.agree budget d target).
+Proof.
+  intros H. unfold draft. cbv zeta.
+  split; [apply Fields.preserves; exact H |].
+  split; [apply Fields.preserves | apply Fields.accepted_prefix]; exact H.
+Qed.
+
+Theorem fills ids sample positions n_prompt cap budget prior pos s :
+  n_prompt <= length ids -> budget <= cap -> pos + cap <= n_prompt ->
+  select ids cap (map (evidence ids sample) positions) = Some (pos,s) ->
+  length prior < budget ->
+  prior = firstn (length prior) (skipn pos ids) ->
+  let d := draft ids sample positions n_prompt cap budget prior in
+  d = firstn budget (skipn pos ids) /\ length d = budget.
+Proof.
+  intros bound limit eligible choice shorter matches.
+  assert (size : length (firstn budget (skipn pos ids)) = budget).
+  { rewrite firstn_length, skipn_length. lia. }
+  unfold draft. rewrite choice, (proj2 (Nat.leb_le _ _) eligible). cbv zeta. unfold Fields.extend.
+  rewrite size, Nat.leb_refl, (proj2 (Nat.ltb_lt _ _) shorter).
+  rewrite firstn_firstn, Nat.min_l by lia.
+  destruct (list_eq_dec Nat.eq_dec prior (firstn (length prior) (skipn pos ids))).
+  - split; [reflexivity | exact size].
+  - contradiction.
+Qed.
+
+End Ranking.
+
+Print Assumptions Ranking.support.
+Print Assumptions Ranking.qualified.
+Print Assumptions Ranking.safe.
+Print Assumptions Ranking.fills.
+
+Module Prompt.
+
+Definition retain (previous next count : nat) := count - (next - previous).
+
+(* The prefix is stored relative to the retained window. *)
+Theorem eligible previous next count n pos cap :
+  previous <= next -> previous + count <= next + n -> 0 < cap ->
+  retain previous next count <= n /\
+  (pos + cap <= retain previous next count <-> next + pos + cap <= previous + count).
+Proof. unfold retain. lia. Qed.
+
+Theorem prompt_only previous next count pos cap i :
+  previous <= next -> i < cap -> pos + cap <= retain previous next count ->
+  previous <= next + pos + i < previous + count.
+Proof. unfold retain. lia. Qed.
+
+Theorem evictions first second third count :
+  first <= second -> second <= third ->
+  retain second third (retain first second count) = retain first third count.
+Proof. unfold retain. lia. Qed.
+
+(* A rebuild can reuse prompt evidence only when the retained prefix still matches. *)
+Definition carry (previous next count : nat) (old now : list nat) :=
+  let n := retain previous next count in
+  if previous <? next then
+    if list_eq_dec Nat.eq_dec (firstn n now) (skipn (next - previous) (firstn count old))
+    then n else 0
+  else 0.
+
+Theorem advanced size history stride k :
+  0 < stride ->
+  k * stride < ((size - history + stride - 1) / stride) * stride ->
+  k * stride + history < size.
+Proof.
+  intros positive moved. destruct (le_lt_dec size (k * stride + history)); [| assumption].
+  assert (bound : (size - history + stride - 1) / stride < S k).
+  { apply Nat.div_lt_upper_bound; nia. }
+  assert (small : (size - history + stride - 1) / stride * stride <= k * stride).
+  { apply Nat.mul_le_mono_r. lia. }
+  lia.
+Qed.
+
+Theorem compared previous next count history size i :
+  previous < next -> count <= history -> previous + history < next + size ->
+  i < retain previous next count -> i < size /\ next - previous + i < count.
+Proof. unfold retain. lia. Qed.
+
+Theorem carried previous next count old now :
+  count <= length old ->
+  let n := carry previous next count old now in
+  n <= length now /\ (0 < n ->
+    previous < next /\ next + n = previous + count /\
+    firstn n now = skipn (next - previous) (firstn count old)).
+Proof.
+  intros bound. unfold carry. cbv zeta.
+  destruct (previous <? next) eqn:later; [apply Nat.ltb_lt in later | lia].
+  destruct (list_eq_dec Nat.eq_dec _ _) as [match_ids | mismatch]; [| lia].
+  pose proof (f_equal (@length nat) match_ids) as len.
+  rewrite skipn_length, !firstn_length in len.
+  unfold retain in *. split; [lia |]. intros. repeat split; auto; lia.
+Qed.
+
+End Prompt.
+
+Print Assumptions Prompt.eligible.
+Print Assumptions Prompt.prompt_only.
+Print Assumptions Prompt.evictions.
+Print Assumptions Prompt.compared.
+Print Assumptions Prompt.carried.
+Print Assumptions Prompt.advanced.
