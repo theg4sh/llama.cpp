@@ -3145,3 +3145,20 @@ All 7708 Qwen4 IDs matched over two runs. Accepted / proposed rose from 3000 / 3
 Qwen2.5 finished all nine with EOS but none matched the reference, even allowing a code fence. Its answers differed between C and source in `edit.topic` and `copy.source`. For the latter, both versions copied the entire requested text and then appended different code. Neither result qualifies as a correct copy. The timing for this model covers only the other seven requests. The shorter extraction test below checks performance on a different set of prompts.
 
 The additional rename rule changed no Qwen4 answer. Compared with source alone, it raised the pooled rate by 4.23% over the nine requests. Three requests gained. On correct answers the gain was 2.90% (interval -0.17 to +8.30%), concentrated in `edit.queue` and `edit.options`. This motivated a separate comparison on new code before deciding whether to pay for edit detection or substitution.
+
+### Held-out records
+
+The three policies matched all 11264 IDs on each model. Qwen4 followed all 11 schedules. Qwen2.5 failed the day schedule on all three. No matched pair exceeded 0.003 of another llama core.
+
+| Model | C | Source | Source with columns | Increment from columns (resampling interval) |
+|---|---:|---:|---:|---:|
+| Qwen4 | 42.15 | 42.43 | 42.66 | +0.56% (-0.70 to +2.29%) |
+| Qwen2.5 | 142.12 | 144.04 | 145.67 | +1.13% (-0.65 to +3.27%) |
+
+Adding the column rule took hexadecimal records from 42.09 to 45.35 tokens/s and from 141.17 to 153.31, respectively. On CSV the rates fell from 32.28 to 31.45 and from 111.32 to 108.73. On the hourly schedule the two Qwen4 completions gained 20 accepted tokens for 52 extra proposals and ran 0.86% slower. More accepted tokens did not reliably improve throughput. Keep these column predictors on the research branch.
+
+### Did the copy rule help outside copying?
+
+In a separate single-pass diagnostic, generate 192 and 1536 tokens of the original story and repeat the cycle, JSON, route and 3072-token code prompts. Compare C, abstention, source and source with columns. Abstention suppresses a joined word with just one indexed occurrence and a score below four, unless the template extended it. An earlier form also suppressed very short prompts and another lost valid overlapping repeats. The C++ regression tests ruled those out.
+
+Both C stories reproduced the earlier control. At 1536 forced tokens, the first differences with source occurred at position 865 on Qwen4 and 174 on Qwen2.5. The share of distinct four-word sequences on Qwen4 fell from 79.22% to 61.63%. Abstention gave 35.75%. On Qwen2.5 the three shares were 6.64%, 6.89% and 9.84%. The long requests ignore EOS. They measure susceptibility to repetition in this one continuation. No speed comparison is justified when the answers differ. This finding motivated limiting the new copy rule to a continuation that was already present when the prompt was evaluated.
