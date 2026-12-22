@@ -3017,3 +3017,51 @@ The first two columns of rates show both repeats where available, separated by a
 | Qwen4 code 3072 | 29.24 | 36.73 | 29.24 to 36.73 | +25.61% | 106.27 to 84.84 | 2125/2338 to 2542/2635 |
 
 All 21 final pairs matched across 9216 generated token positions. Short runs also matched the pilot outputs and draft counts. Both long answers matched the earlier serial trace. Other llama processes were resident and averaged at most 0.0083 of one CPU core on any measured request. These measurements compare two hyperword policies on one CPU. They support using extensions on recurring layouts. Neither the short prose runs nor the C++ trace justify a general speed claim. The launcher presets are unchanged.
+
+## Hyperword quality audit, 2026-12-22
+
+The previous 21 pairs compared two hyperword policies. To check the actual answers, rerun with three modes. S uses `--spec-type none`. A is disjoint agreement from `57e492e`. C is the published field extension at `e5511a4`. Reuse the [EPYC CPU configuration](#matched-cpu-measurements) and [routes prompt](#cpu-validation-of-template-drafts). Use the same tokenized prompt, one request at a time, cache disabled, seed 42, temperature zero, 16 warmup tokens and a separate Unix socket on tmpfs per mode. Check each loaded common library in the server process map. A replaces just `common/hyperword.cpp` in the Release build. S and C use the same binary and library.
+
+### Fixed-length generation
+
+The five short requests per model total 1536 positions each. Add a 1536-token story on both models and a 3072-token Qwen4 code run. A and C matched at all 9216 positions across the 13 requests. C and S matched in 10 of 13 requests. The short and long stories use the same prompt, so their early tokens are repeated observations.
+
+| Check | Qwen4 | Qwen2.5 |
+|---|---:|---:|
+| Complete unit tests in 512 generated IDs | 17 | 18 |
+| Complete JSON records in 320 IDs | 12 | 13 |
+| Complete routes in 320 IDs | 15 | 16 |
+| Correct repetitions of the requested cycle in 192 IDs | 32 | 0 |
+| First change from S in long prose, one-based | 165 | 333 |
+
+The counts agree across S, A and C. Check entire records against the expected incrementing keys and matching values. Check that the trailing fragment is a prefix of the next record. Parse completed Python functions with `ast.parse` and compare the assertion trees without executing them. Close the JSON array after the final complete object and parse it. The long Qwen4 run completed tests 3 through 101, then stopped partway through test 102. Qwen2.5 counted integers instead of following the cycle in every mode.
+
+For 1536 forced-length story tokens, the fraction of different four-word sequences (lowercase, regex `\w+`) was 61.6% in S and 79.2% in A and C on Qwen4. On Qwen2.5 the fractions were 6.5% and 6.6%. This measures repetition only. Ignoring EOS can produce long loops.
+
+### Why verified output can differ
+
+A diagnostic build recorded the full unfiltered target logits at each sampling decision on the five short requests per model. The probe tracked generated positions across sampler clones and restores, used the first evaluation of each position and checked that token IDs and proposal counts matched the uninstrumented server. Compare distributions only through the first different decision, inclusive. Use float64 log-softmax over the entire vocabulary and average KL in nats over positions. These are model-generated prefixes. They do not measure held-out accuracy.
+
+| Model | Pair | Positions | Mean KL | Peak KL | Different argmax |
+|---|---|---:|---:|---:|---:|
+| Qwen4 | S to C | 1509 | 0.00011735 | 0.017354 | 1 |
+| Qwen4 | A to C | 1536 | 0.00009000 | 0.015429 | 0 |
+| Qwen2.5 | S to C | 1536 | 0.00045283 | 0.048587 | 0 |
+| Qwen2.5 | A to C | 1536 | 0.00003825 | 0.004870 | 0 |
+
+At Qwen4 story position 165, S preferred " showed" over " was" by 0.069 logits. Both hyperword runs favored " was" by 0.299. The prefixes were still identical. The [verification proof](docs/speculative.md#experimental-graph-words-hyperword) assumes identical target decisions on identical prefixes, consistent with the idealized [speculative sampling argument](https://proceedings.mlr.press/v202/leviathan23a.html). Different batch shapes can change floating-point results on this CPU. Even a small average KL leaves room for a different answer. Lossless prompt expansion and token-for-token reproducibility of inference are separate properties.
+
+### Scored questions
+
+The `poc-branch` fixtures in `pocs/hyperwords/quality_cases.py` at `922f26f` provide prompts, limits and answer keys. Use all 64 cases from `structured()` for each model. These cover exceptions in JSON and code, a one-record edit, UTF-8 copying, nullable values, lookup, sorting and a deliberate break from a repeated pattern. Render one user message with `/apply-template` and `enable_thinking=false`, then tokenize with both special-token options enabled. Request `/completion` with `return_tokens=true`, `ignore_eos=false` and the case limit. Cycle through all six permutations of S, A and C in order.
+
+Count a pass only when the server reports EOS and the reference matches. Trim outside whitespace. Parse JSON, preserving value types and rejecting duplicate keys. The second score also accepts one enclosing Markdown fence. The EOS requirement treats a truncated or rambling answer as a failure even if its first line is correct.
+
+| Model | Strict S / A / C | Allow a fence S / A / C | Same IDs S vs C | Same IDs A vs C |
+|---|---:|---:|---:|---:|
+| Qwen4 | 45 / 45 / 45 | 56 / 56 / 56 | 62/64 | 64/64 |
+| Qwen2.5 | 18 / 19 / 19 | 36 / 34 / 34 | 56/64 | 64/64 |
+
+On Qwen4, allowing fences exposed a gain on `order.4` and a loss on `order.6`. The failing run in each case kept the integer it was asked to remove and ran into the token limit. On Qwen2.5 both hyperword modes fixed `break.4` but retained a removed number in `order.0`, dropped another number in `order.1` and placed a null on the wrong row in `nullable.7`. These differences versus S predate the template change. Strict scores alone miss them.
+
+Across the same 64 matched answers, A to C went from 20.41 to 21.04 generated tokens/s on Qwen4 (4765 IDs) and 76.30 to 80.03 on Qwen2.5 (5205 IDs). Divide total IDs by summed server generation time. Summed request time including prefill fell from 345.01 to 337.45 s and 97.98 to 94.88 s respectively. Each case ran once. Other llama processes used at most 0.008 of one core per timed request. The gains were smaller here than in the repeated-record tests.
