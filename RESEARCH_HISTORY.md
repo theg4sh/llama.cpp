@@ -3219,3 +3219,25 @@ Compare the source candidate with and without this implementation of recurring c
 | Qwen2.5 | 121.33 | 127.81 | 104.97 to 100.23 | +28.04% | +8.92% | +2.86% |
 
 To test transfer beyond these prompts, fix twelve more inputs before running the predictor again. Use `schedules()` at `48d4912` on `poc-branch`. It includes four code sequences with increasing indices, four fixed cycles and four patterns in which an ordered pair has several successors. For each, compare 1024 greedy IDs with the reference prefix as well as with the other mode.
+
+### Prompt-restricted Python edits
+
+Call the prompt-only source rule W and its variable gap extension E. Run `python_edits(root)` from `poc-branch` against `gguf-py/gguf` and `scripts` at 50283ac using Python 3.14. One function per eligible file gives 22 requests independent of the C++ comparison. Each asks for all literal occurrences of one name to become `item_value` while keeping the rest of the text. Require EOS within 650 tokens and an exact match after trimming surrounding whitespace. As secondary checks, allow one Markdown fence and compare nonempty Python ASTs using `ast.parse` and `ast.dump`. No replies are executed.
+
+| Model | Strict C / W / E | AST match C / W / E | Same IDs all three | Correct among identical |
+|---|---:|---:|---:|---:|
+| Qwen4 | 21 / 22 / 21 | 21 / 22 / 21 | 21/22 | 21 |
+| Qwen2.5 | 1 / 1 / 1 | 1 / 2 / 2 | 21/22 | 1 |
+
+All replies parsed. On Qwen2.5 every mode omitted the replacement entirely in 20 answers. In `server-test-model.py` both new rules produced the required edit inside a code fence. On Qwen4 only W preserved the singular `key` when asked to change the plural `keys` in `tensor_mapping.py`. C and E gave the same unintended substitution, including `for item_value in item_value:`.
+
+Use the 21 completely matched requests on each model, two passes apiece. Timings include only matching outputs across all three modes. For each rate divide the number of decode steps by the sum of prediction times. The wall times include prompt processing and the server request.
+
+| Model | Total IDs | C tokens/s | W tokens/s | E tokens/s | Seconds C / W / E |
+|---|---:|---:|---:|---:|---:|
+| Qwen4 | 8506 | 20.21 | 25.89 | 28.35 | 514.61 / 421.98 / 393.55 |
+| Qwen2.5 | 7868 | 61.05 | 83.50 | 87.78 | 154.56 / 120.14 / 115.54 |
+
+Qwen4 gained 28.10% with W and 40.26% with E over C on matching correct answers. E improved on W for 19 of 21 requests, with a pooled gain of 9.50% (interval +6.84 to +12.46%). Including the incorrect answer shared by C and E gives a gain of 39.50% over C on all 22. Qwen2.5 gained 43.77% over C on the 21 matching outputs. Only one was correct.
+
+In a separate single pass, C, W and E matched all 16 Qwen4 outputs from the nine copy and edit prompts, the five original short prompts, the 1536-token story and the 3072-token code sequence. On Qwen2.5 they matched 14 of 16. The same two incorrect copying responses as before changed. Both new policies recovered all original story and code IDs on both models. This resolves the specific story regression above under these settings.
