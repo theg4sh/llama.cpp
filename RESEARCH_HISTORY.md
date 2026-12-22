@@ -3303,3 +3303,56 @@ Use C, E, E, C and then the reverse order. Time four rounds with three repetitio
 | 65528-ID C++ continuation | 65528 | 1105 / 977 | 3288 / 2920 | 8879 / 9132 | 23.32 / 23.59 | 193.80 / 195.45 |
 
 The large copy improvements coincide with fewer lookups and instructions. On the C++ continuation the proposals were unchanged and the new build retired more instructions, despite fewer cycles. Code generation and layout can affect this small measurement. The [Linux AMD mapping](https://github.com/torvalds/linux/blob/master/arch/x86/events/amd/core.c) uses a processor-specific event for L1D misses. These counts do not measure DRAM traffic. A microsecond or less of dictionary work per token cannot explain millisecond-scale generation gains by itself.
+
+### Comparing target distributions on identical prefixes
+
+[Understanding and Mitigating Numerical Sources of Nondeterminism in LLM Inference](https://arxiv.org/abs/2506.09501) discusses how early differences can change later generation. [LLM-42](https://arxiv.org/abs/2601.17768) studies scheduling for deterministic verification. [MarginGate](https://arxiv.org/abs/2605.30218) uses small margins to decide when to verify on a GPU. Here both logit arrays are available offline. The following certificates explain some stable decisions after measurement. They cannot decide whether to skip target verification at runtime.
+
+For logit vectors A and B on the same prefix, let w be the winner in A. Let g be its lead over the strongest competitor, and let d = B - A. For any competitor j,
+
+```text
+B[w] - B[j] = A[w] - A[j] - (d[j] - d[w])
+            >= g - (max(d) - d[w])
+            >= g - 2 max(abs(d)).
+```
+
+A positive lower bound proves a strict win in B. Equality permits a tie. The first bound also handles a uniform shift. The proofs in `pocs/hyperwords/Margins.v` and `Margins.smt2` on `poc-branch` treat the inequalities over integers. A finite binary32 number multiplied by 2^149 is an integer of magnitude below 2^277. Both solvers check difference ranges and signs of the resulting sums in 282 signed bits. In the numerical check, round the supplied gap down and the error bound up to the adjacent float64 values, including the two differences in the relative bound. Check every positive certificate against the observed argmax. An inconclusive bound need not signal an error.
+
+Replay the same reference IDs on serial decoding (S), published hyperword (C) and the prompt copy rule at `2bbd10f` (E). Each request has a valid warmup and no reset during generation. Use a diagnostic copy of the common library, separate from all speed tests. At each sampling step, before accepting the selected ID, record the position, row, raw target logits from `llama_get_logits_ith` and the unforced decision. Substitute the next reference ID for the decision returned to the sampling loop. Increment the position only for generated IDs and reset, clone or copy it with the sampler. Use one slot, greedy sampling, no grammar, no EOS stop and a generation limit equal to the reference length. Check that the generated IDs exactly equal the reference. Keep the first decision for any replayed position. Forcing a reference changes later proposal boundaries, so these results describe only the specified prefixes.
+
+Compute stable log-softmax in float64 over the entire vocabulary, without top-k filtering. For each token, measure KL(A || B) in nats, total variation and the negative log probability of the reference ID. Pool by token. For the relative change in conditional perplexity, exponentiate the mean change in negative log probability. A small mean can coexist with a large local change, so include tails and different greedy choices.
+
+- Chat uses the same 64 structured inputs. Force the reference text or compact JSON encoded without escaping non-ASCII characters.
+- Code uses the 164 [HumanEval](https://github.com/openai/human-eval) prompts with the corresponding canonical solutions as targets. The compressed data file has SHA-256 `b796127e635a67f93fb35c04f4cb03cf06f38c8072ee7cee8833d7bee06979ef`. Tokenize each prompt with special tokens and its solution separately without adding special tokens. Check both by detokenization. This measures the likelihood of known solutions. It does not evaluate [functional correctness](https://arxiv.org/abs/2107.03374) or execute model output.
+- Prose uses the same WikiText-2 test file as the copy tasks. Take every fourth article starting at zero, advancing to the next article if shorter than 4000 characters. This gives indices 0, 4, 8, 12, 16, 20, 24, 30, 32, 36, 40, 44, 48, 52, 56 and 60. Strip surrounding whitespace, tokenize up to the first 12000 characters with special tokens and check exact detokenization. Use the first 128 IDs as the prompt and the next 256 as targets. These are article samples with explicit boundaries.
+- Edits use the 32 fixed [Can It Edit?](https://arxiv.org/abs/2312.12450) inputs from the independent edit comparison. Force the provided updated programs after trimming surrounding whitespace. The prompts contain the original programs and descriptive instructions only. The test compares likelihoods without executing the programs.
+
+Use the prompt and answer lists from `pocs/hyperwords/quality_cases.py` and the [research branch instructions](#how-the-candidates-were-screened). The 32 edits are specified in the "Independent Python editing tasks" section of `pocs/hyperwords/README.md` at `465dd0e` on `poc-branch`. Check the first evaluations in groups of up to eight rows with `logit_metrics.compare_logits`. Resample complete examples with replacement 10000 times using NumPy's default generator with seed 20261222. For each draw divide sums by the total number of target IDs before exponentiating. The intervals are the 2.5th and 97.5th percentiles across draws. They describe the mix of examples tested here.
+
+| Model, 276 examples | Pair | IDs | Mean KL | Peak KL | Mean total variation | Conditional perplexity | Change (95% interval) | Changed argmax |
+|---|---|---:|---:|---:|---:|---:|---|---:|
+| Qwen4 | S to C | 30669 | 0.00265939 | 0.91121 | 0.007659 | 1.480282 to 1.480925 | +0.0434% (-0.0610 to +0.1488%) | 233 |
+| Qwen4 | S to E | 30669 | 0.00266416 | 0.91121 | 0.007731 | 1.480282 to 1.480754 | +0.0319% (-0.0681 to +0.1311%) | 235 |
+| Qwen4 | C to E | 30669 | 0.00024982 | 0.26991 | 0.000835 | 1.480925 to 1.480754 | -0.0115% (-0.0558 to +0.0272%) | 17 |
+| Qwen2.5 | S to C | 29047 | 0.00109166 | 0.13158 | 0.005336 | 1.704898 to 1.704863 | -0.0020% (-0.0552 to +0.0539%) | 153 |
+| Qwen2.5 | S to E | 29047 | 0.00110532 | 0.20407 | 0.005385 | 1.704898 to 1.705186 | +0.0169% (-0.0348 to +0.0682%) | 153 |
+| Qwen2.5 | C to E | 29047 | 0.00025849 | 0.08976 | 0.001248 | 1.704863 to 1.705186 | +0.0189% (-0.0108 to +0.0464%) | 30 |
+
+The diagnostic returned the reference IDs on every request. Independent Python replay matched every proposed and accepted count for both drafters on all 552 cases. The unforced greedy ID differed from the raw argmax only where the server suppressed an end-of-generation ID. This happened at the same two Qwen4 positions and one Qwen2.5 position in all three modes. The table uses the raw vocabulary, including those IDs.
+
+| C to E | IDs | Requests with different counts | Accepted / proposed C | Accepted / proposed E | Mean KL | Perplexity change | Changed argmax |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen4 structured | 4210 | 16/64 | 1798/2594 | 2138/2877 | 0.00000043 | -0.00005% | 0 |
+| Qwen4 HumanEval | 9562 | 1/164 | 647/1685 | 657/1695 | 0.00000007 | -0.00032% | 0 |
+| Qwen4 WikiText | 4096 | 0/16 | 130/277 | 130/277 | 0 | 0% | 0 |
+| Qwen4 edits | 12801 | 29/32 | 5556/6794 | 8480/9855 | 0.00059833 | -0.02741% | 17 |
+| Qwen2.5 structured | 4218 | 16/64 | 1908/2763 | 2226/2996 | 0.00003165 | -0.01026% | 0 |
+| Qwen2.5 HumanEval | 8872 | 1/164 | 532/1186 | 542/1196 | 0.00000045 | -0.00080% | 0 |
+| Qwen2.5 WikiText | 4096 | 0/16 | 133/279 | 133/279 | 0 | 0% | 0 |
+| Qwen2.5 edits | 11861 | 29/32 | 4888/6023 | 7828/9120 | 0.00062143 | +0.05063% | 30 |
+
+The two implementations changed counts on just one HumanEval problem, number 50. On the edits the top choice changed on nine Qwen4 requests and 16 Qwen2.5 requests. Five Qwen4 choices gained a reference hit, five lost one and seven missed with either choice. The corresponding Qwen2.5 counts were ten, 14 and six. This compares individual choices against the specified reference on an identical history. It cannot measure whole-program success.
+
+On Qwen4, 15 of the 17 changed choices had the same row index, including ten with row zero in both runs. At position 106 of `50_syllable_count`, C's winner led E's preferred ID by 1.753 logits before losing in E. On Qwen2.5, 26 of 30 changes had the same row index. Looking at the current row alone misses the effects of earlier evaluations. The uniform and relative bounds certified 30169 and 30459 of the 30669 Qwen4 choices, respectively. On Qwen2.5 the counts were 28542 and 28810 of 29047. None of the certificates covered a changed argmax.
+
+On WikiText, C and E produced identical raw logits on both models. Compared with S, both changed 156 of 4096 top choices on Qwen4 and 105 on Qwen2.5. Mean KL from S was 0.01498 on Qwen4 and 0.00436 on Qwen2.5. Small changes in mean perplexity, +0.019% and +0.104%, therefore coexist with substantial local differences. Use the serial comparison when reproducibility matters.
