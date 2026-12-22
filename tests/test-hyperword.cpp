@@ -259,6 +259,203 @@ static void print_list(const llama_tokens & tokens) {
     printf("]");
 }
 
+static void test_sources(bool coq) {
+    auto spec = make_drafter(4);
+    llama_tokens key;
+    for (int id = 100; id <= 115; ++id) {
+        key.push_back(id);
+    }
+    const llama_tokens word = {400, 401, 402, 403};
+
+    // The older example matches 16 IDs including the sample. Ties and a lead below four must abstain.
+    for (const int runner : {0, 12, 13, 16}) {
+        llama_tokens prompt = key;
+        prompt.insert(prompt.end(), {400, 401, 402, 403, 999});
+        llama_tokens positions = {16};
+        if (runner) {
+            prompt.insert(prompt.end(), key.end() - runner, key.end());
+            positions.insert(positions.begin(), llama_token(prompt.size()));
+            prompt.insert(prompt.end(), {41, 42, 43, 44, 998});
+        }
+        prompt.insert(prompt.end(), key.begin(), key.end() - 1);
+        common_speculative_begin(spec.get(), 0, prompt);
+        const auto result = propose(spec.get(), prompt, key.back());
+        GGML_ASSERT(result == (runner <= 12 ? word : llama_tokens{}));
+        if (coq) {
+            printf("Example source%d : Ranking.draft ", runner);
+            print_list(prompt);
+            printf(" 115 ");
+            print_list(positions);
+            printf(" %zu 4 4 [] = ", prompt.size());
+            print_list(result);
+            printf(". Proof. vm_compute. reflexivity. Qed.\n");
+        }
+        if (!runner) {
+            GGML_ASSERT(propose(spec.get(), prompt, key.back(), 2) == llama_tokens({400, 401}));
+            prompt[0] = 999;
+            common_speculative_begin(spec.get(), 0, prompt);
+            GGML_ASSERT(propose(spec.get(), prompt, key.back()).empty());
+        }
+    }
+
+    // An aligned pattern supplies 1, 2. A source must agree with both before adding IDs.
+    for (bool agrees : {false, true}) {
+        llama_tokens prompt = key;
+        prompt.insert(prompt.end(), {1, agrees ? 2 : 5, 402, 403, 999, 1, 2, 398, 4});
+        prompt.insert(prompt.end(), key.begin(), key.end() - 1);
+        prompt.insert(prompt.end(), {209, 1, 2, 3, 4});
+        prompt.insert(prompt.end(), key.begin(), key.end() - 1);
+        prompt.insert(prompt.end(), {299, 1, 2, 399, 4});
+        prompt.insert(prompt.end(), key.begin(), key.end() - 1);
+        common_speculative_begin(spec.get(), 0, prompt);
+        const auto result = propose(spec.get(), prompt, key.back());
+        GGML_ASSERT(result == (agrees ? llama_tokens{1, 2, 402, 403} : llama_tokens{1, 2}));
+        if (coq) {
+            printf("Example prefix%d : Ranking.draft ", int(agrees));
+            print_list(prompt);
+            printf(" 115 [16] %zu 4 4 [1;2] = ", prompt.size());
+            print_list(result);
+            printf(". Proof. vm_compute. reflexivity. Qed.\n");
+        }
+    }
+}
+
+static void test_prompt_sources() {
+    common_params_speculative_hyperword params;
+    params.history = 64;
+    const llama_tokens key = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const llama_tokens word = {71, 72, 73, 74};
+
+    // Adding the new suffix evicts the first 16 IDs in the padded case.
+    for (int pad : {0, 40}) {
+        llama_tokens prompt(pad, 90);
+        prompt.insert(prompt.end(), key.begin(), key.end());
+        prompt.insert(prompt.end(), word.begin(), word.end());
+        common_hyperword_dictionary dict(params, 4);
+        dict.warmup(llama_tokens(prompt.begin(), prompt.end() - 1));
+        prompt.insert(prompt.end(), key.begin(), key.end() - 1);
+        llama_tokens result;
+        dict.draft(prompt, key.back(), 2, result);
+        GGML_ASSERT(result.empty());
+
+        // The last source ID was generated. A new warmup makes the entire word eligible.
+        dict.warmup(prompt);
+        dict.draft(prompt, key.back(), 4, result);
+        GGML_ASSERT(result == word);
+    }
+
+    // Neither a rewind nor an edit to a retained ID starts a new warm prompt.
+    for (int pad : {0, 40}) {
+        llama_tokens prefix(pad, 90);
+        prefix.insert(prefix.end(), key.begin(), key.end());
+        prefix.insert(prefix.end(), word.begin(), word.end());
+        auto prompt = prefix;
+        prompt.insert(prompt.end(), key.begin(), key.end() - 1);
+
+        common_hyperword_dictionary dict(params, 4);
+        llama_tokens result;
+        dict.draft(prompt, key.back(), 4, result);
+        GGML_ASSERT(result == word);
+        result.clear();
+
+        auto longer = prompt;
+        longer.push_back(90);
+        dict.warmup(longer);
+        dict.draft(prompt, key.back(), 4, result);
+        GGML_ASSERT(result.empty());
+
+        prefix.back() = 90;
+        dict.warmup(prefix);
+        dict.draft(prompt, key.back(), 4, result);
+        GGML_ASSERT(result.empty());
+
+        prefix.back() = word.back();
+        dict.warmup(prefix);
+        dict.draft(prompt, key.back(), 4, result);
+        GGML_ASSERT(result == word);
+    }
+
+    // A window shift larger than UINT16_MAX must remove all earlier prompt IDs.
+    common_hyperword_dictionary dict(params, 4);
+    llama_tokens prompt(64, 90);
+    dict.warmup(prompt);
+    prompt.resize(65536 + 29, 90);
+    prompt.insert(prompt.end(), key.begin(), key.end());
+    prompt.insert(prompt.end(), word.begin(), word.end());
+    prompt.insert(prompt.end(), key.begin(), key.end() - 1);
+    llama_tokens result;
+    dict.draft(prompt, key.back(), 4, result);
+    GGML_ASSERT(result.empty());
+}
+
+static void test_source_feedback() {
+    common_hyperword_dictionary dict({512, true}, 4);
+    llama_tokens prompt;
+    auto key = [&](int id) {
+        for (int j = 0; j < 14; ++j) {
+            prompt.push_back(100*id + 10 + j);
+        }
+        prompt.push_back(1);
+    };
+    for (int id = 0; id < 3; ++id) {
+        key(id);
+        prompt.insert(prompt.end(), {2, 500 + id, 601, 602, 603});
+    }
+
+    llama_tokens result;
+    key(0);
+    dict.warmup(prompt);
+    dict.draft(prompt, 2, 4, result);
+    GGML_ASSERT(result == llama_tokens({500, 601, 602, 603}));
+
+    // A correction can count as one accepted token. Skip once and halve the limit for the shared pair.
+    dict.accept(1);
+    prompt.insert(prompt.end(), {2, 999});
+    key(1);
+    result.clear();
+    dict.draft(prompt, 2, 4, result);
+    GGML_ASSERT(result.empty());
+    prompt.insert(prompt.end(), {2, 998});
+    key(2);
+    dict.draft(prompt, 2, 4, result);
+    GGML_ASSERT(result == llama_tokens({502, 601}));
+}
+
+static void test_edits(bool coq) {
+    auto spec = make_drafter(4);
+    const llama_tokens word = {71, 72, 73, 74};
+    const llama_tokens before = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    for (int a : {1, 3, 4}) {
+        for (int b : {1, 3, 4}) {
+            llama_tokens prompt = before;
+            prompt.insert(prompt.end(), a, 55);
+            prompt.insert(prompt.end(), {61, 62, 63, 64});
+            const int pos = int(prompt.size());
+            prompt.insert(prompt.end(), word.begin(), word.end());
+            prompt.insert(prompt.end(), {91, 92});
+            prompt.insert(prompt.end(), before.begin(), before.end());
+            prompt.insert(prompt.end(), b, 56);
+            prompt.insert(prompt.end(), {61, 62, 63});
+            common_speculative_begin(spec.get(), 0, prompt);
+            const auto result = propose(spec.get(), prompt, 64);
+            GGML_ASSERT(result == (a <= 3 && b <= 3 ? word : llama_tokens{}));
+            if (coq) {
+                printf("Example edit%d%d : Ranking.draft ", a, b);
+                print_list(prompt);
+                printf(" 64 [%d] %zu 4 4 [] = ", pos, prompt.size());
+                print_list(result);
+                printf(". Proof. vm_compute. reflexivity. Qed.\n");
+            }
+            if (!result.empty()) {
+                GGML_ASSERT(propose(spec.get(), prompt, 64, 2) == llama_tokens({71, 72}));
+                prompt[0] = 900;
+                common_speculative_begin(spec.get(), 0, prompt);
+                GGML_ASSERT(propose(spec.get(), prompt, 64).empty());
+            }
+        }
+    }
+}
+
 static void test_fields(bool coq) {
     auto spec = make_drafter(3);
     llama_tokens history;
@@ -442,9 +639,13 @@ int main(int argc, char ** argv) {
     test_packing();
     test_prompts(spec.get(), coq);
     test_fields(coq);
+    test_sources(coq);
+    test_prompt_sources();
+    test_edits(coq);
     if (coq) {
         return 0;
     }
+    test_source_feedback();
     test_field_feedback();
     test_consensus();
     test_incremental();

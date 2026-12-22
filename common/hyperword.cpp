@@ -167,6 +167,7 @@ struct common_hyperword_dictionary::state {
     };
 
     uint32_t history;
+    uint16_t n_prompt = 0;
     bool adaptive;
     int32_t ceiling;
 
@@ -256,14 +257,35 @@ struct common_hyperword_dictionary::state {
         depth = s.depth;
     }
 
-    void select(match & draft, uint16_t budget) const {
+    bool aligned_edit(int pos, int score) const {
+        constexpr int max_gap = 3;
+        constexpr int span = 12;
+        const int left  = pos - score;
+        const int right = int(tokens.size()) + 1 - score;
+
+        // Leave the entire older continuation before the current fragment.
+        if (right - max_gap - span < pos + ceiling) {
+            return false;
+        }
+        for (int a = 1; a <= max_gap && left - a >= span; ++a) {
+            const auto older = tokens.data() + left - a - span;
+            for (int b = 1; b <= max_gap; ++b) {
+                if (std::equal(older, older + span, tokens.data() + right - b - span)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    void select(uint16_t budget) {
         // Rank recent occurrences by matching left context. The sampled ID is outside tokens.
         struct source {
             uint16_t pos = 0;
             uint16_t score = 0;
         };
         source best, second;
-        uint16_t pos = draft.latest;
+        uint16_t pos = sent.latest;
         for (int i = 0; i < 8 && pos; ++i) {
             uint16_t score = 2;
             while (score < 32 && score < pos && tokens[pos - score - 1] == tokens[tokens.size() - score]) {
@@ -280,15 +302,29 @@ struct common_hyperword_dictionary::state {
 
         // Overlapping copies of a run do not give two independent examples.
         if (!second.pos || std::abs(int(best.pos) - int(second.pos)) < ceiling) {
-            draft.width = std::min(draft.width, budget);
+            sent.width = std::min(sent.width, budget);
+        } else {
+            // A shared prefix can cross join boundaries. Stop at the first disagreement.
+            sent.start = best.pos;
+            sent.width = 0;
+            while (sent.width < budget && tokens[best.pos + sent.width] == tokens[second.pos + sent.width]) {
+                ++sent.width;
+            }
+        }
+
+        extend(budget);
+
+        if (sent.width == budget || best.pos + ceiling > n_prompt) {
             return;
         }
 
-        // A shared prefix can cross join boundaries. Stop at the first disagreement.
-        draft.start = best.pos;
-        draft.width = 0;
-        while (draft.width < budget && tokens[best.pos + draft.width] == tokens[second.pos + draft.width]) {
-            ++draft.width;
+        // A distinctive suffix can resume a copy after a short replacement.
+        const bool exact = best.score >= 16 && best.score >= second.score + 4;
+        const bool edit  = best.score >= 4 && best.score < 16 && best.score >= second.score + 2 && aligned_edit(best.pos, best.score);
+        const auto prior = proposal();
+        if ((exact || edit) && std::equal(prior, prior + sent.width, tokens.data() + best.pos)) {
+            sent.start = best.pos;
+            sent.width = budget;
         }
     }
 
@@ -404,6 +440,19 @@ struct common_hyperword_dictionary::state {
             return 0;
         }
 
+        // A rewind or rewrite can move generated IDs into the old prompt range.
+        if (warmup || tokens.empty()) {
+            n_prompt = uint16_t(prompt.size() - start);
+        } else if (!reuse) {
+            const size_t dropped = start - std::min(start, origin);
+            if (dropped > 0 && dropped < n_prompt &&
+                    std::equal(tokens.begin() + dropped, tokens.begin() + n_prompt, prompt.begin() + start)) {
+                n_prompt = uint16_t(n_prompt - dropped);
+            } else {
+                n_prompt = 0;
+            }
+        }
+
         if (!reuse) {
             rebuild(start);
         } else if (!warmup) {
@@ -458,8 +507,7 @@ void common_hyperword_dictionary::draft(const llama_tokens & prompt, llama_token
     }
     const uint16_t limit = uint16_t(std::min<int32_t>(d.sent.limit, budget));
     d.sampled = last;
-    d.select(d.sent, limit);
-    d.extend(limit);
+    d.select(limit);
     const auto source = d.proposal();
     result.insert(result.end(), source, source + d.sent.width);
 }
