@@ -669,12 +669,49 @@ Proof.
   - contradiction.
 Qed.
 
+(* A changed draft comes from a warm source with the claimed suffix. *)
+Theorem origin ids sample positions n_prompt cap budget prior :
+  n_prompt <= length ids -> budget <= cap ->
+  let d := draft ids sample positions n_prompt cap budget prior in
+  d <> prior ->
+  exists pos suffix,
+    In pos positions /\ pos + cap <= n_prompt /\
+    select ids cap (map (evidence ids sample) positions) = Some (pos, length suffix) /\
+    length suffix <= 32 /\
+    (exists before, firstn pos ids = before ++ suffix) /\
+    (exists before, ids ++ [sample] = before ++ suffix) /\
+    length d = budget /\ d = firstn budget (skipn pos (firstn n_prompt ids)).
+Proof.
+  intros bound limit.
+  assert (empty : Fields.extend budget prior [] = prior).
+  { unfold Fields.extend. cbn [length]. rewrite (proj2 (Nat.ltb_ge _ _) (Nat.le_0_l (length prior))). reflexivity. }
+  unfold draft. cbv zeta.
+  destruct (select ids cap (map (evidence ids sample) positions)) as [[pos s]|] eqn:E; [|contradiction].
+  destruct (pos + cap <=? n_prompt) eqn:B; [|contradiction].
+  apply Nat.leb_le in B.
+  set (next := firstn budget (skipn pos ids)).
+  intros changed. assert (copied : Fields.extend budget prior next = next).
+  { unfold Fields.extend in changed |- *. destruct ((length prior <? length next) && (length next <=? budget) && _); [reflexivity|contradiction]. }
+  rewrite copied. destruct (qualified _ _ _ _ E) as [Hin _].
+  apply in_map_iff in Hin as [p [Ev Hp]]. unfold evidence in Ev.
+  injection Ev as P S. subst p s.
+  pose proof (Consensus.safe 32 (rev (firstn pos ids)) (sample :: rev ids)) as [Hlen [[u Hu] [v Hv]]].
+  exists pos, (rev (Consensus.agree 32 (rev (firstn pos ids)) (sample :: rev ids))).
+  rewrite rev_length. repeat split; try assumption.
+  - exists (rev u). apply (f_equal (@rev nat)) in Hu. now rewrite rev_involutive, rev_app_distr in Hu.
+  - exists (rev v). apply (f_equal (@rev nat)) in Hv. rewrite rev_app_distr in Hv.
+    rewrite <- (rev_involutive (ids ++ [sample])). rewrite rev_app_distr. exact Hv.
+  - unfold next. rewrite firstn_length, skipn_length. lia.
+  - rewrite skipn_firstn_comm, firstn_firstn, Nat.min_l by lia. reflexivity.
+Qed.
+
 End Ranking.
 
 Print Assumptions Ranking.support.
 Print Assumptions Ranking.qualified.
 Print Assumptions Ranking.safe.
 Print Assumptions Ranking.fills.
+Print Assumptions Ranking.origin.
 
 Module Prompt.
 
