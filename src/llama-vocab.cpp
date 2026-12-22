@@ -2539,6 +2539,13 @@ struct llama_vocab::impl {
 
     uint8_t token_to_byte(llama_token id) const;
 
+    template <typename Key>
+    llama_token find_token(const Key & text) const {
+        GGML_ASSERT(type != LLAMA_VOCAB_TYPE_NONE);
+        const auto it = token_to_id.find(text);
+        return it == token_to_id.end() ? LLAMA_TOKEN_NULL : it->second;
+    }
+
     llama_token_attr token_get_attr(llama_token id) const;
 
     void init_tokenizer(enum llama_vocab_type type);
@@ -4818,16 +4825,15 @@ llama_token llama_vocab::byte_to_token(uint8_t ch) const {
 }
 
 llama_token llama_vocab::text_to_token(const std::string & text) const {
-    return text_to_token(std::string_view(text));
+    return pimpl->find_token(text);
 }
 
 llama_token llama_vocab::text_to_token(std::string_view text) const {
-    GGML_ASSERT(pimpl->type != LLAMA_VOCAB_TYPE_NONE);
-    auto it = pimpl->token_to_id.find(text);
-    if (it != pimpl->token_to_id.end()) {
-        return (*it).second;
-    }
-    return LLAMA_TOKEN_NULL;
+#if defined(__cpp_lib_generic_unordered_lookup)
+    return pimpl->find_token(text);
+#else
+    return text_to_token(std::string(text));
+#endif
 }
 
 const llama_vocab::token_data & llama_vocab::get_token_data(llama_token id) const {
