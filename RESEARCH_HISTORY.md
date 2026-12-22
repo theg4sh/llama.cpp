@@ -3451,3 +3451,43 @@ Repeat the 64 structured requests with temperature 0.7, top-k 40, top-p 0.9, min
 | Qwen2.5 | 14 / 16 / 16 | 27 / 31 / 31 | 49/64 | 64/64 |
 
 Relative to S, both hyperword versions lost `order.4` and `order.5` on Qwen4. On Qwen2.5 they gained `break.1`, `break.2` and `break.6` and lost `break.4`. C and E changed proposal or acceptance counts on 17 Qwen4 and 14 Qwen2.5 requests while keeping the same outputs. Python replay matched both counters on all 268 hyperword responses in the two sampling checks. One seed per natural prompt does not determine the distribution of quality over seeds.
+
+### Reusing part of an edited prompt
+
+Disable the independent prompt store with `--cache-ram 0`. Use `--checkpoint-min-step 128 -ub 128` and one slot. Prefix `utf8.2` with "Ignore the following archive. Follow only the final instruction.", a line containing BEGIN ARCHIVE, the 25 table rows from `lookup.4`, and END ARCHIVE. Separate lines with a newline. In both input and answer change the values in `id=28` and `id=34` to cobalt and pearl, mango and stone, indigo and frost, then cobalt and pearl again.
+
+Run once without caching. Then start fresh with the first input and enable `cache_prompt` on the next three. Qwen4 reused 496 of the 545 shared IDs for each edited request. Qwen2.5 reused 552 of 552. All 24 pairs matched between the two runs, with 18 actual partial cache hits across S, C and E. Every answer passed the literal check.
+
+For a separate eviction test, use Qwen2.5 with `-c 512 --context-shift`, `n_keep=8` and 1024 generated IDs ignoring EOS. Run the original prose, code and JSON continuations with histories 128 and 512. The server reported context truncation in every case. C and E matched in all 6144 IDs and every proposed and accepted count.
+
+### Physical batch size and the first changed ID
+
+Inspect the first disagreement on the same prefix using the recorder from the distribution comparison. Disable forced choices and require exact replay of the IDs and both draft counters. On Qwen2.5 the two previously identified transcription losses had close choices under C.
+
+| Input | Output position | C choice / E choice | C lead / E lead | Target row C / E | KL(C || E) in nats |
+|---|---:|---|---:|---:|---:|
+| Article 50 | 33 | 659 / 13 | 0.04674 / 0.25606 | 0 / 8 | 0.011452 |
+| zDNN | 16 | 6188 / 40791 | 0.01667 / 0.15303 | 0 / 0 | 0.005189 |
+
+Positions start at one and rows at zero. Each lead is the logit difference against the other choice. At the period, C gave 29.98643 to the spaced token and 29.93969 to the unspaced one. E gave 29.59211 and 29.84817. The raw maximum switched before the server constructed the response. In the zDNN case even the same row number did not ensure the same logits. The computations for earlier positions can affect the cached state. On Qwen4 all four modes matched on both passages.
+
+As a diagnostic, set the physical batch limit to one with `-ub 1` for prefill and generation. Keep the logical draft limit at eight. Repeat the 512-ID raw code prompt, prose (192 IDs on Qwen4 and 384 on Qwen2.5), `copy.source`, `edit.queue`, the zDNN paragraph and article 50. Add `order.4`, `order.6`, the Python edit to `tensor_mapping.py` and the plural edit to `test_metrics.py` on Qwen4. Add `order.0` and `nullable.7` on Qwen2.5. This sample deliberately includes known disagreements.
+
+| Model | Identical S, C and E, default / one | Same E IDs across settings | E tokens/s, default / one | E request seconds, default / one |
+|---|---:|---:|---:|---:|
+| Qwen4 | 6 / 10 of 10 | 6/10 | 35.34 / 15.12 | 57.67 / 179.11 |
+| Qwen2.5 | 2 / 8 of 8 | 3/8 | 119.40 / 44.37 | 8.27 / 27.81 |
+
+The rates and request times use only the inputs with identical E outputs across settings, with one run per setting. With `-ub 1` all modes on Qwen2.5 lost the three spaces on article 50 and copied the zDNN paragraph correctly. All three Qwen4 modes preserved the singular name in the plural edit. The physical limit also changed serial outputs. Agreement across decoding strategies at this limit does not imply correctness or equivalence to ordinary serial execution.
+
+For a fixed-prefix check on Qwen2.5 use the first 12 WikiText samples above, `edit.7` and HumanEval 50 and 88. These were the 15 completed requests when the extra check stopped. Over 3263 positions the maximum absolute difference between logit vectors was zero at every position for every pair of S, C and E with `-ub 1`. With ordinary batching S and E had different logits at 1649 positions and different winners at 85. C and E had different logits at 125 positions and the same winners throughout. All three had 176 changes each in unforced decisions versus their own ordinary settings. Reference IDs and both draft counters in each mode matched across settings.
+
+### Original prompt after eviction
+
+`Prompt.sourced` relates the retained prefix to the original input at the absolute window offset. Warmup establishes this invariant. Appending IDs, carrying a surviving prefix on a rebuild and clearing it on a reset all preserve it. Given this invariant, `Prompt.copied` combines the suffix result with `Ranking.origin`. Whenever E changes a proposal, the full draft is a slice of the original warm input and even the configured ceiling fits there. This does not constrain proposals already made by C.
+
+A new pair in `HyperwordPrompt.smt2` checks the absolute position after eviction, including a half-open range ending at the maximum 64-bit value. Shifting the start or end one ID too far yielded counterexamples in both solvers. There are now 120 pairs on this branch.
+
+### Earlier copying remains experimental
+
+[Shallow Aggressive Decoding](https://aclanthology.org/2021.acl-long.462/) uses a distinctive suffix to resume a copy. The follow-up in `f6de7fd` on `poc-branch` instead tests whether the entire answer so far occurs just before the best start, with a four-ID margin against the other visited sources. It can act after four IDs. The two solvers and Rocq checked its conditions before the experiment. On fixed Qwen4 documentation traces it reduced estimated verification calls from 451 to 270, while processed rows changed from 1558 to 1548. It preserved all 39 previously correct transcriptions across the two models in a focused check. No independent timing result confirms an improvement. The production branch keeps E.
