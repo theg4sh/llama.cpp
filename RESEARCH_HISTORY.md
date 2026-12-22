@@ -3064,4 +3064,54 @@ Count a pass only when the server reports EOS and the reference matches. Trim ou
 
 On Qwen4, allowing fences exposed a gain on `order.4` and a loss on `order.6`. The failing run in each case kept the integer it was asked to remove and ran into the token limit. On Qwen2.5 both hyperword modes fixed `break.4` but retained a removed number in `order.0`, dropped another number in `order.1` and placed a null on the wrong row in `nullable.7`. These differences versus S predate the template change. Strict scores alone miss them.
 
-Across the same 64 matched answers, A to C went from 20.41 to 21.04 generated tokens/s on Qwen4 (4765 IDs) and 76.30 to 80.03 on Qwen2.5 (5205 IDs). Divide total IDs by summed server generation time. Summed request time including prefill fell from 345.01 to 337.45 s and 97.98 to 94.88 s respectively. Each case ran once. Other llama processes used at most 0.008 of one core per timed request. The gains were smaller here than in the repeated-record tests.
+Across the same 64 matched answers, A to C went from 20.13 to 20.76 generated tokens/s on Qwen4 (4765 IDs) and 75.36 to 79.05 on Qwen2.5 (5205 IDs). For pooled rates divide the sum of `predicted_n - 1` by summed server generation time in seconds. The first token of each request comes from prefill. Summed request time including prefill fell from 345.01 to 337.45 s and 97.98 to 94.88 s respectively. Each case ran once. Other llama processes used at most 0.008 of one core per timed request. The gains were smaller here than in the repeated-record tests.
+
+## Hyperword source and column experiments, 2026-12-22
+
+### Research questions
+
+A request to copy a paragraph often provides only one earlier example. Agreement between two earlier continuations cannot help at many such positions. Repeated records pose a different problem. Fixed text can surround a field that changes every time, with no example earlier in the current record.
+
+| Question | Prior evidence and local experiment |
+|---|---|
+| When is one earlier example enough? | [CopySpec](https://aclanthology.org/2025.emnlp-main.1337/) reuses text following a match. [SAM Decoding](https://aclanthology.org/2025.acl-long.595/) uses suffix matches and [SuffixDecoding](https://arxiv.org/abs/2411.04975) ranks continuations in suffix trees. Test a long winning suffix using the eight starts that the current dictionary already visits. |
+| How can an ambiguous copy be avoided? | [AdaPLD](https://arxiv.org/abs/2606.05742) considers alternative continuations. [SwitchSD](https://arxiv.org/abs/2609.20186) identifies accidental overlap as a source of slowdowns. Require a gap over the runner-up and keep the complete template proposal. The gap is a local heuristic. It gives no probability of acceptance. |
+| Can a draft resume after an edit? | [EfficientEdit](https://arxiv.org/abs/2506.02780) exploits local changes in code. [Baker](https://www.sciencedirect.com/science/article/pii/S0022000096900033) studies matching with renaming. Test skipping one changed ID between two exact spans. Separately test substituting that changed ID in the continuation. This is a more limited operation than general parameterized matching. |
+| Can a variable column predict its next value? | [Sazeides and Smith](https://jes.ece.wisc.edu/papers/micro97.yanos.pdf) compare stride with prediction from recent values. [Cleary and Teahan](https://www.cs.ucf.edu/courses/cap5015/Cleary.pdf) study contexts with only one observed successor. Test an ordered pair in earlier rows of the same column, requiring all observed successors to agree. After two equal unit steps, the alternative predicts a third step only if its result occurs among the last 512 committed IDs. |
+| Is extra coverage worth the work? | [SpecDec++](https://arxiv.org/abs/2405.19715) and [dynamic speculation lookahead](https://arxiv.org/abs/2405.04304) study stopping decisions. [SSSD](https://aclanthology.org/2026.acl-long.1530/) models hardware costs. Count target calls and rows separately. Test skipping weak proposals and measure the actual CPU time. |
+
+The fork uses per-slot committed IDs and the existing verifier. No external datastore, model layer, logits classifier or training is needed. The comparisons use the existing hyperword implementation at `e5511a4` (C), with no launcher changes. Related llama.cpp work on [adaptive suffix drafting](https://github.com/ggml-org/llama.cpp/pull/33352) and [checkpoint costs](https://github.com/ggml-org/llama.cpp/issues/35291) concerns other paths. The experiments here leave those paths alone.
+
+### How the candidates were screened
+
+The Python reference, proofs and fixtures live under `pocs/hyperwords` on `poc-branch`. Checkpoints `e2abadd`, `08e9650` and `a9e98fc` preceded the respective source/column, edit and abstention prototypes. Both Z3 and Bitwuzla checked reachable boundaries and the absence of counterexamples for the bit-vector obligations. Both found counterexamples in six intentionally damaged variants of the first suite. Rocq checked the ranking and cost theorems with no extra axioms. The solver obligations cover the stated models and bounds. They are separate from tests of compiled code and floating-point inference.
+
+For a fixed trace of N output IDs with A accepted proposals, count N - A target steps including the first token. A rejected draft of length D with j matches on the Qwen4 checkpoint path needs a second call covering the accepted prefix and correction. This adds D + 1 target rows. With direct removal on Qwen2.5 it adds D - j rows. In a simple cost model F per call plus R per row, a full match saves D F. A partial checkpoint match saves j F - (D + 1) R. This explains why accepting more IDs can still cost time. The ledger ignores kernel choices, checkpoint overhead, early EOS and changes to later target choices.
+
+Screen thresholds using `replay(..., policy="source", work=True)` with a 4096-ID history and eight-token maximum. The score is a suffix length including the sampled token, capped at 32. The gap is relative to the second of up to eight complete, indexed continuations. A single candidate has runner-up score zero. Preserve every ID of the current proposal. A change to the verification boundary can still affect later lookups.
+
+| Minimum score / gap | Copy and edit, 5332 IDs | Open text and code, 13760 IDs | Repeated records, 18498 IDs |
+|---|---:|---:|---:|
+| C, existing fields | 2930 / 5532 / 50 | 11445 / 16802 / 767 | 3235 / 20015 / 260 |
+| 8 / 2 | 879 / 5763 / 60 | 11237 / 17499 / 828 | 3202 / 20031 / 256 |
+| 12 / 4 | 947 / 5739 / 61 | 11331 / 17042 / 789 | 3207 / 20014 / 256 |
+| 16 / 4 | 1021 / 5715 / 56 | 11380 / 16929 / 778 | 3235 / 20033 / 261 |
+| 20 / 8 | 1075 / 5655 / 48 | 11410 / 16849 / 771 | 3235 / 20024 / 261 |
+| C plus same-column pairs | 2930 / 5532 / 50 | 11445 / 16802 / 767 | 2987 / 19849 / 214 |
+| C plus unit stride | 2930 / 5532 / 50 | 11445 / 16802 / 767 | 3013 / 19702 / 223 |
+| Same-column pairs then 16 / 4 | 1021 / 5715 / 56 | 11380 / 16929 / 778 | 2966 / 19856 / 214 |
+
+Cells give estimated target steps / rows / drafts with a rejection. The 16 / 4 rule retained most of the copy savings with 11 extra corrections on open material, compared with 61 extra for 8 / 2. This was the working choice for live tests. The thresholds are empirical. The proof of a winning margin applies to the candidates actually visited. It cannot exclude conflicting continuations outside that set.
+
+For context, the full 65528-ID C++ continuation went from 50197 steps and 86923 rows to 49355 and 88149 with 16 / 4. The same-column policy alone left that trace unchanged and reduced the long numbered trace from 10844 to 9932 steps, with 117 more rows. Python and native replays agreed on proposal checksums and counters for C, the source, both column variants and the combination across 29 traces totaling 230397 output IDs per policy. These are replay checks, independent of server timings.
+
+### Live source pilot
+
+Use `copies(root, wiki)` from the research branch with the exact source revision and [WikiText-2](https://arxiv.org/abs/1609.07843) file specified there. Use the first four cases in order. Rotate C, source, bridge and rename by the request index. Repeat in reverse prompt and policy order. Use the scored chat settings above. The bridge alternative accepts a suffix of 4 to 15 IDs with a lead of two if the twelve IDs just before a single mismatch agree. Rename also replaces the old ID with the changed ID in that continuation when the complete prior proposal still matches.
+
+| Model | C | Source 16 / 4 | Bridge | Rename | All IDs match | Strict passes |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen4 | 21.20 | 38.09 | 38.26 | 38.75 | 8/8 | 4/4 |
+| Qwen2.5 | 62.09 | 101.48 | 101.38 | 101.12 | 8/8 | 1/4 |
+
+Rates pool generation time over two repeats of the four requests. The last column counts distinct tasks. C to source reduced total time including the prompts from 138.95 to 88.48 seconds on Qwen4 and from 42.78 to 28.79 seconds on Qwen2.5. Qwen2.5 failed to apply requested edits and normalized punctuation in the article. Its faster generation of those answers does not make them correct. The more complex edit rules added little to this pilot.
