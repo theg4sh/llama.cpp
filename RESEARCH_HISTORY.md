@@ -1350,7 +1350,7 @@ To repeat on a system with Python wheels for both solvers, use a tmpfs directory
     python3 -m venv "$work/venv"
     bin="$work/venv/bin"
     "$bin/python" -m pip install --no-cache-dir --only-binary=:all: z3-solver==4.16.0.0 bitwuzla==0.11.1
-    for spec in DecodeKernels:11 CpuSyscalls:5 CpuKernels:29 PageFaults:6 InferenceData:30 Hyperword:11 HyperwordVocab:9 HyperwordTemplate:9 Bf16Accumulator:1; do
+    for spec in DecodeKernels:11 CpuSyscalls:5 CpuKernels:29 PageFaults:6 InferenceData:30 Hyperword:11 HyperwordVocab:9 HyperwordTemplate:9 HyperwordSource:4 HyperwordPrompt:4 Bf16Accumulator:1; do
         proof=tests/${spec%:*}.smt2
         pairs=${spec#*:}
         timeout 135 "$bin/z3" "$proof" >"$work/z3"
@@ -1359,14 +1359,16 @@ To repeat on a system with Python wheels for both solvers, use a tmpfs directory
         diff -u "$work/expected" "$work/z3"
         diff -u "$work/expected" "$work/bitwuzla"
     done
-    cp tests/{CpuKernels,DecodeKernels,PageFaults,InferenceData}.v "$work/"
+    cp tests/{CpuKernels,DecodeKernels,PageFaults,InferenceData,ReasoningBudget,Hyperword}.v "$work/"
     (
         cd "$work"
         rocq compile -q CpuKernels.v
         rocq compile -q DecodeKernels.v
         rocq compile -q PageFaults.v
         rocq compile -q InferenceData.v
-        rocq check -silent -o CpuKernels DecodeKernels PageFaults InferenceData
+        rocq compile -q ReasoningBudget.v
+        rocq compile -q Hyperword.v
+        rocq check -silent -o CpuKernels DecodeKernels PageFaults InferenceData ReasoningBudget Hyperword
     )
 )
 ```
@@ -3280,7 +3282,9 @@ Rocq proves properties of the executable specification given the indexed starts.
 
 An initial experimental build counted the entire current context as a fresh prompt after rewinding. This could promote generated text to source material. On rebuild the final version retains only a matching suffix of the old warm prompt after the window advances. If the context instead rewinds or changes in place, the new rule abstains until warmup. The earlier prototypes failed the new native regression test. A shift by 65536 tokens also checks that eviction precedes narrowing to 16 bits.
 
-- Both Z3 and Bitwuzla passed 118 sat/unsat pairs in the main tree and 21 in the research directory. Rocq checked all six main modules and the generated hyperword equations without added axioms. The 2078 equations include six new score and preservation examples and nine combinations of edit lengths. The unbounded results concern the definitions. The generated equations compare particular native executions.
+A zero draft budget can clear the dictionary between two valid calls. At `2bbd10f`, the next draft treated the empty dictionary as a new request and could extend from generated text. An invalid prompt at warmup could do the same. In `d9dedb6`, both solvers and Rocq check that after initialization the prompt count cannot increase without an explicit warmup. Substituting an empty-window check for the initialization bit produced a counterexample in both solvers. The native regression failed at `2bbd10f`. The fix in `9eff3a7` preserves initialization through a reset and clears the count. It passed the regression and retained all 29 replay digests at all six settings below.
+
+- Both Z3 and Bitwuzla passed 119 sat/unsat pairs in the main tree and 21 in the research directory. Rocq checked all six main modules and the generated hyperword equations without added axioms. The 2078 equations include six new score and preservation examples and nine combinations of edit lengths. The unbounded results concern the definitions. The generated equations compare particular native executions.
 - All 81 release tests passed. The separate PoC directory passed 81 Python tests with the native library built. Run `CHECK_SMT=1 ./check-proof.sh /absolute/path/to/test-hyperword` from that directory with its own build, Z3, Bitwuzla's Python bindings, Rocq and Stdlib.
 - In a separate ASan and UBSan check, use a raw scan for the eight most recent matching pairs, rank by suffix and recency, try gap positions directly, and compare the entire proposal with C plus this independent extension. Among 150000 randomized cases (seed 30629), 7622 extended C. These extensions included 2175 nonempty drafts. Before checking agreement with the previous draft, 1461 candidates matched across short edits. The cases include clipped histories, changed prefixes, rewinds, missing warmup and partial prompt continuations.
 - C++ and the Python reference agreed on the candidate's proposal digests and replay counts across 29 traces totaling 230397 output IDs. The integrated library reproduced the candidate at (ceiling, history) pairs (3, 512), (8, 4096), (15, 4096), (32, 2048), (128, 4096) and (512, 32768). A separate check against the live acceptance and proposal counters covered 1615 responses across experimental policies. Of these, 1176 ended at EOS.
