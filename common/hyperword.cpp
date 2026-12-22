@@ -169,6 +169,7 @@ struct common_hyperword_dictionary::state {
     uint32_t history;
     uint16_t n_prompt = 0;
     bool adaptive;
+    bool primed = false;
     int32_t ceiling;
 
     size_t origin = 0;
@@ -423,6 +424,7 @@ struct common_hyperword_dictionary::state {
 
     void reset() {
         tokens.clear();
+        n_prompt = 0;
         sent = {};
         accepted = -1;
     }
@@ -436,12 +438,14 @@ struct common_hyperword_dictionary::state {
             std::equal(tokens.begin(), tokens.end(), prompt.begin() + origin);
         const size_t first = reuse ? end : start;
         if (!ceiling || prompt.empty() || std::any_of(prompt.begin() + first, prompt.end(), [](llama_token t) { return t < 0; })) {
+            primed = primed || warmup;
             reset();
             return 0;
         }
 
-        // A rewind or rewrite can move generated IDs into the old prompt range.
-        if (warmup || tokens.empty()) {
+        // A reset can clear the dictionary in the middle of generation. Allow only one implicit warmup.
+        if (warmup || !primed) {
+            primed = true;
             n_prompt = uint16_t(prompt.size() - start);
         } else if (!reuse) {
             const size_t dropped = start - std::min(start, origin);

@@ -326,6 +326,37 @@ static void test_prompt_sources() {
     const llama_tokens key = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     const llama_tokens word = {71, 72, 73, 74};
 
+    // Resetting after warmup must not promote the generated continuation to prompt text.
+    {
+        auto prompt = key;
+        prompt.insert(prompt.end(), word.begin(), word.end());
+        prompt.insert(prompt.end(), key.begin(), key.end() - 1);
+        common_hyperword_dictionary dict(params, 4);
+        llama_tokens result;
+        dict.draft(key, key.back(), 0, result);
+        dict.draft(prompt, key.back(), 4, result);
+        GGML_ASSERT(result == word);
+        result.clear();
+
+        dict.warmup(key);
+        dict.draft(key, key.back(), 0, result);
+        dict.draft(prompt, key.back(), 4, result);
+        GGML_ASSERT(result.empty());
+        dict.draft(prompt, LLAMA_TOKEN_NULL, 4, result);
+        dict.draft(prompt, key.back(), 4, result);
+        GGML_ASSERT(result.empty());
+
+        dict.warmup(prompt);
+        dict.draft(prompt, key.back(), 4, result);
+        GGML_ASSERT(result == word);
+
+        common_hyperword_dictionary invalid(params, 4);
+        result.clear();
+        GGML_ASSERT(invalid.warmup({LLAMA_TOKEN_NULL}) == 0);
+        invalid.draft(prompt, key.back(), 4, result);
+        GGML_ASSERT(result.empty());
+    }
+
     // Adding the new suffix evicts the first 16 IDs in the padded case.
     for (int pad : {0, 40}) {
         llama_tokens prompt(pad, 90);
