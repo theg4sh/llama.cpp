@@ -1,5 +1,8 @@
 #include "common.h"
 #include "hyperword.h"
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
+#include "gguf.h"
 #include "llama-cpp.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -54,6 +57,17 @@ static void test_hyperword_limits() {
     GGML_ASSERT(propose(spec.get(), prompt, 42, 3) == llama_tokens(3, 42));
     GGML_ASSERT(propose(spec.get(), prompt, 42, 2).empty());
     GGML_ASSERT(propose(spec.get(), llama_tokens(5, 42), 42).empty());
+
+    params.types = common_speculative_types_from_names({"draft-mtp"});
+    GGML_ASSERT(params.need_n_rs_seq() == 2 && common_speculative_n_max(&params) == 2);
+    params.types = common_speculative_types_from_names({"hyperword", "draft-mtp"});
+    GGML_ASSERT(params.need_n_rs_seq() == 8 && common_speculative_n_max(&params) == 8);
+    params.types = common_speculative_types_from_names({"draft-mtp", "hyperword"});
+    GGML_ASSERT(params.need_n_rs_seq() == 10 && common_speculative_n_max(&params) == 10);
+    params.hyperword_n_max = INT32_MAX;
+    GGML_ASSERT(params.need_n_rs_seq() == 16 && common_speculative_n_max(&params) == 16);
+    params.hyperword_n_max = -1;
+    GGML_ASSERT(params.need_n_rs_seq() == 4 && common_speculative_n_max(&params) == 4);
 
     for (auto type : { COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH }) {
         params.types = { COMMON_SPECULATIVE_TYPE_HYPERWORD, type };
@@ -495,6 +509,165 @@ static void test_warmup(llama_context * ctx) {
     fs::remove_all(dir);
 }
 
+static void test_mtp_tail(const char * path) {
+    // Reuse the test vocabulary with a small MTP head. Zero weights give repeatable greedy drafts.
+    gguf_context_ptr fixture(gguf_init_from_file(path, {true, nullptr}));
+    GGML_ASSERT(fixture);
+    gguf_context_ptr meta(gguf_init_empty());
+    gguf_set_kv(meta.get(), fixture.get());
+    gguf_set_val_str(meta.get(), "general.architecture", "qwen35");
+    gguf_set_val_u32(meta.get(), "qwen35.context_length", 256);
+    gguf_set_val_u32(meta.get(), "qwen35.embedding_length", 256);
+    gguf_set_val_u32(meta.get(), "qwen35.feed_forward_length", 384);
+    gguf_set_val_u32(meta.get(), "qwen35.block_count", 3);
+    gguf_set_val_u32(meta.get(), "qwen35.nextn_predict_layers", 1);
+    gguf_set_val_u32(meta.get(), "qwen35.attention.head_count", 2);
+    gguf_set_val_f32(meta.get(), "qwen35.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_u32(meta.get(), "qwen35.ssm.conv_kernel", 4);
+    gguf_set_val_u32(meta.get(), "qwen35.ssm.inner_size", 256);
+    gguf_set_val_u32(meta.get(), "qwen35.ssm.state_size", 128);
+    gguf_set_val_u32(meta.get(), "qwen35.ssm.time_step_rank", 2);
+    gguf_set_val_u32(meta.get(), "qwen35.ssm.group_count", 2);
+    gguf_set_val_u32(meta.get(), "qwen35.full_attention_interval", 2);
+    const uint32_t sections[] = {8, 12, 12, 0};
+    gguf_set_arr_data(meta.get(), "qwen35.rope.dimension_sections", GGUF_TYPE_UINT32, sections, 4);
+
+    auto mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    mp.load_mtp = true;
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), [](ggml_tensor * t, void *) {
+        ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+    }, nullptr, mp));
+    GGML_ASSERT(model);
+
+    common_params_speculative params;
+    params.types = common_speculative_types_from_names({"draft-mtp", "hyperword"});
+    params.draft.n_max = 2;
+    params.draft.p_min = 0.0f;
+    params.draft.backend_sampling = false;
+    params.hyperword_n_min = 3;
+    params.hyperword_n_max = 4;
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 512;
+    cp.n_seq_max = 2;
+    cp.n_threads = cp.n_threads_batch = 2;
+    cp.n_rs_seq = params.need_n_rs_seq();
+    llama_context_ptr tgt(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(tgt && llama_n_rs_seq(tgt.get()) == 6);
+    cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    cp.n_rs_seq = 0;
+    llama_context_ptr dft(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(dft);
+    params.draft.ctx_tgt = tgt.get();
+    params.draft.ctx_dft = dft.get();
+    common_speculative_ptr spec(common_speculative_init(params, 2));
+    GGML_ASSERT(spec && common_speculative_n_max(spec.get()) == 6);
+    const auto prefix = propose(spec.get(), {11, 12, 13}, 14);
+    GGML_ASSERT(prefix.size() == 2 && prefix[0] == prefix[1]);
+    const llama_token t = prefix.front();
+    const llama_tokens repeated(64, t);
+    auto run = [&](int32_t budget) {
+        llama_memory_clear(llama_get_memory(dft.get()), true);
+        return propose(spec.get(), repeated, t, budget);
+    };
+    GGML_ASSERT(run(-1) == llama_tokens(6, t));
+    GGML_ASSERT(run(5) == llama_tokens(5, t));
+    GGML_ASSERT(run(4) == prefix); // room for only two tail tokens
+    GGML_ASSERT(run(1) == llama_tokens{t});
+    GGML_ASSERT(run(0).empty());
+
+    // A repeated pair without the full four-token context cannot extend the prefix.
+    llama_memory_clear(llama_get_memory(dft.get()), true);
+    GGML_ASSERT(propose(spec.get(), repeated, t ^ 1) == prefix);
+
+    llama_memory_clear(llama_get_memory(dft.get()), true);
+    llama_tokens results[2];
+    for (int id = 0; id < 2; ++id) {
+        auto & dp = common_speculative_get_draft_params(spec.get(), id);
+        dp.drafting = true;
+        dp.prompt = &repeated;
+        dp.id_last = t;
+        dp.n_max = id == 0 ? 4 : 6;
+        dp.result = &results[id];
+    }
+    common_speculative_draft(spec.get());
+    GGML_ASSERT(results[0] == prefix && results[1] == llama_tokens(6, t));
+    spec.reset();
+
+    params.draft.n_min = 3;
+    spec.reset(common_speculative_init(params, 2));
+    GGML_ASSERT(run(-1).empty()); // no prefix, even with an exact live match
+    spec.reset();
+    params.draft.n_min = 0;
+
+    params.types = { COMMON_SPECULATIVE_TYPE_HYPERWORD, COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    spec.reset(common_speculative_init(params, 2));
+    GGML_ASSERT(common_speculative_n_max(spec.get()) == 4 && run(-1) == llama_tokens(4, t));
+    spec.reset();
+    params.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    spec.reset(common_speculative_init(params, 2));
+    GGML_ASSERT(common_speculative_n_max(spec.get()) == 2 && run(-1) == prefix);
+    spec.reset();
+
+    // Find a five-byte chunk that encodes the MTP token in the fixture vocabulary.
+    std::string piece;
+    for (int i = 10000; i < 20000; ++i) {
+        piece = std::to_string(i);
+        if (common_tokenize(tgt.get(), piece, false) == llama_tokens{t}) {
+            break;
+        }
+    }
+    const std::string text = "aaaaabbbbb" + piece + piece + "cccccdddddeeeee";
+    const auto tokens = common_tokenize(tgt.get(), text, false);
+    GGML_ASSERT(tokens.size() == 7 && tokens[2] == t && tokens[3] == t);
+    const auto file = std::filesystem::temp_directory_path() / ("test-mtp-tail-" + std::to_string(std::random_device{}()));
+    std::ofstream(file, std::ios::binary) << text;
+    params.types.push_back(COMMON_SPECULATIVE_TYPE_HYPERWORD);
+    params.hyperword_corpus = file.string();
+    params.draft.probabilistic = true;
+    spec.reset(common_speculative_init(params, 2));
+    std::filesystem::remove(file);
+
+    llama_memory_clear(llama_get_memory(dft.get()), true);
+    const llama_tokens prompt = {tokens[0]};
+    const llama_tokens expected(tokens.begin() + 2, tokens.end());
+    GGML_ASSERT(propose(spec.get(), prompt, tokens[1]) == expected);
+    llama_memory_clear(llama_get_memory(dft.get()), true);
+    GGML_ASSERT(propose(spec.get(), prompt, tokens[1] ^ 1) == prefix);
+
+    llama_memory_clear(llama_get_memory(dft.get()), true);
+    std::vector<std::vector<llama_token_data>> q;
+    llama_tokens result;
+    auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+    dp.drafting = true;
+    dp.prompt = &repeated;
+    dp.id_last = t;
+    dp.result = &result;
+    dp.result_q = &q;
+    dp.temp = 0.0f;
+    common_speculative_draft(spec.get());
+    GGML_ASSERT(result == llama_tokens(6, t) && q.size() == result.size());
+    for (size_t i = prefix.size(); i < q.size(); ++i) {
+        GGML_ASSERT(q[i].size() == 1 && q[i][0].id == t && q[i][0].p == 1.0f);
+    }
+
+    // Reject the whole proposal after the sampled token, using only recurrent replay.
+    llama_memory_clear(llama_get_memory(dft.get()), true);
+    common_batch verify(tgt.get());
+    verify.add(t, 0, 0, true);
+    for (auto id : result) {
+        verify.add(id, verify.size(), 0, true);
+    }
+    GGML_ASSERT(llama_process(tgt.get(), LLAMA_PROCESS_TYPE_DECODE, verify.get()) == 0);
+    GGML_ASSERT(common_speculative_process(spec.get(), verify));
+    common_speculative_accept(spec.get(), 0, 0);
+    GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(tgt.get()), 0, 1, -1));
+    GGML_ASSERT(llama_memory_seq_pos_max(llama_get_memory(tgt.get()), 0) == 0);
+    common_batch retry(tgt.get());
+    retry.add(t ^ 1, 1, 0, true);
+    GGML_ASSERT(llama_process(tgt.get(), LLAMA_PROCESS_TYPE_DECODE, retry.get()) == 0);
+}
+
 static void test_target(common_speculative * spec, const char * path) {
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
@@ -587,6 +760,7 @@ int main(int argc, char ** argv) {
 
     llama_backend_init();
     test_target(spec.get(), argv[1]);
+    test_mtp_tail(argv[1]);
     llama_backend_free();
     return 0;
 }

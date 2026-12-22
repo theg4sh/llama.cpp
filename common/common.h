@@ -433,9 +433,25 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
+    // Only the MTP-first order forms a single proposal. Bound it by the replay window.
+    int32_t mtp_hyperword_max() const {
+        const auto hw = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_HYPERWORD);
+        if (hw == types.end() || std::find(types.begin(), hw, COMMON_SPECULATIVE_TYPE_DRAFT_MTP) == hw) {
+            return -1;
+        }
+        const int32_t prefix = std::clamp(draft.n_max, 0, 16);
+        const int32_t tail = hyperword_n_max >= 0 ? hyperword_n_max : prefix;
+        return prefix > 0 ? prefix + std::min(tail, 16 - prefix) : 0;
+    }
+
     uint32_t need_n_rs_seq() const {
+        const int32_t chain = mtp_hyperword_max();
         uint32_t n = 0;
         for (const auto t : types) {
+            if (chain >= 0 && (t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_HYPERWORD)) {
+                n = std::max(n, (uint32_t) chain);
+                continue;
+            }
             if (t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
                 t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
                 t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||

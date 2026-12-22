@@ -2681,6 +2681,78 @@ struct common_speculative_impl_hyperword : public common_speculative_impl {
     }
 };
 
+// Keep MTP as the owner of the whole proposal so accept() selects the verified hidden row.
+struct common_speculative_impl_mtp_hyperword final : common_speculative_impl_draft_mtp {
+    common_speculative_impl_hyperword hw;
+    llama_tokens history;
+    llama_tokens tail;
+
+    common_speculative_impl_mtp_hyperword(const common_params_speculative & config, uint32_t n_seq, int32_t cap)
+        : common_speculative_impl_draft_mtp(config, n_seq), hw(config, n_seq) {
+        const uint32_t replay = llama_n_rs_seq(params.ctx_tgt);
+        n_max = replay ? (int32_t) std::min<uint32_t>(cap, replay) : cap;
+        params.n_max = std::min(params.n_max, n_max);
+        history.reserve(hw.window + n_max + 1);
+        tail.reserve(n_max);
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        common_speculative_impl_draft_mtp::draft(dparams);
+        const int32_t min_tail = std::max(1, hw.n_min);
+        for (auto & dp : dparams) {
+            if (!dp.drafting) {
+                continue;
+            }
+            auto & prefix = *dp.result;
+            if (prefix.empty()) {
+                if (dp.result_q) {
+                    dp.result_q->clear();
+                }
+                continue;
+            }
+            const int32_t cap = dp.n_max < 0 ? n_max : std::min(n_max, dp.n_max);
+            const int32_t budget = std::min(hw.n_max, cap - (int32_t) prefix.size());
+            if (budget < min_tail || dp.id_last < 0) {
+                continue;
+            }
+
+            // The sampled token is not in the prompt. The last MTP token becomes the lookup anchor.
+            const size_t keep = std::min(dp.prompt->size(), hw.window - prefix.size());
+            history.assign(dp.prompt->end() - keep, dp.prompt->end());
+            history.push_back(dp.id_last);
+            history.insert(history.end(), prefix.begin(), prefix.end() - 1);
+            tail.clear();
+            common_hyperword_prompt::draft(history, prefix.back(), budget, tail);
+
+            // A live pair alone is too weak here. Require the four-token key and tail in committed history.
+            if ((int32_t) tail.size() >= min_tail) {
+                const size_t n = history.size();
+                history.push_back(prefix.back());
+                history.insert(history.end(), tail.begin(), tail.end());
+                const auto end = history.begin() + keep + 1;
+                if (std::search(history.begin(), end, history.begin() + (n - 3), history.end()) == end) {
+                    tail.clear();
+                }
+                history.resize(n);
+            }
+            if ((int32_t) tail.size() < min_tail && !hw.corpus.empty()) {
+                tail.clear();
+                hw.corpus.draft(history, prefix.back(), budget, tail);
+            }
+            if ((int32_t) tail.size() < min_tail) {
+                continue;
+            }
+            prefix.insert(prefix.end(), tail.begin(), tail.end());
+            if (dp.result_q) {
+                // A deterministic tail has a point mass for each rejection-sampling step.
+                for (llama_token token : tail) {
+                    dp.result_q->push_back({{token, 0.0f, 1.0f}});
+                }
+            }
+        }
+    }
+};
+
 // state of self-speculation (simple implementation, not ngram-map)
 struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     common_params_speculative_ngram_map params;
@@ -3246,7 +3318,12 @@ static uint32_t common_get_enabled_speculative_configs(const std::vector<common_
 int32_t common_speculative_n_max(const common_params_speculative * spec) {
     int32_t n_max = 0;
 
+    const int32_t chain = spec->mtp_hyperword_max();
     for (const auto type : spec->types) {
+        if (chain >= 0 && (type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || type == COMMON_SPECULATIVE_TYPE_HYPERWORD)) {
+            n_max = std::max(n_max, chain);
+            continue;
+        }
         switch (type) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
             case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
@@ -3546,6 +3623,7 @@ common_speculative_output_limits common_speculative_get_output_limits(
 // initialization of the speculative decoding system
 //
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq) {
+    const int32_t chain = params.draft.ctx_dft ? params.mtp_hyperword_max() : -1;
     // Compute the implementations to use based on the config and their order of preference
     std::vector<common_speculative_config> configs = {}; // list of speculative configs to try
     {
@@ -3570,7 +3648,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
-        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_HYPERWORD);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_HYPERWORD, chain < 0);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
@@ -3601,7 +3679,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
-                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));
+                if (chain >= 0) {
+                    impls.push_back(std::make_unique<common_speculative_impl_mtp_hyperword>(config.params, n_seq, chain));
+                } else {
+                    impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));
+                }
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
