@@ -3162,3 +3162,34 @@ Adding the column rule took hexadecimal records from 42.09 to 45.35 tokens/s and
 In a separate single-pass diagnostic, generate 192 and 1536 tokens of the original story and repeat the cycle, JSON, route and 3072-token code prompts. Compare C, abstention, source and source with columns. Abstention suppresses a joined word with just one indexed occurrence and a score below four, unless the template extended it. An earlier form also suppressed very short prompts and another lost valid overlapping repeats. The C++ regression tests ruled those out.
 
 Both C stories reproduced the earlier control. At 1536 forced tokens, the first differences with source occurred at position 865 on Qwen4 and 174 on Qwen2.5. The share of distinct four-word sequences on Qwen4 fell from 79.22% to 61.63%. Abstention gave 35.75%. On Qwen2.5 the three shares were 6.64%, 6.89% and 9.84%. The long requests ignore EOS. They measure susceptibility to repetition in this one continuation. No speed comparison is justified when the answers differ. This finding motivated limiting the new copy rule to a continuation that was already present when the prompt was evaluated.
+
+### Is the checkpoint the main cost?
+
+The [discussion of recurrent checkpoint costs](https://github.com/ggml-org/llama.cpp/issues/35291) motivated a separate Qwen4 test. In an isolated build set `cparams.n_rs_seq = 8` just before `llama_init_from_model` and check that the resulting context actually supports eight steps. Restrict the test to `qwen4exp`, a single slot, hyperword with draft cap eight, and one unshared physical batch with room for nine tokens. The proofs in `Rollback.v` and `Rollback.smt2` on `poc-branch` cover position arithmetic and replay for a deterministic transition. They exclude numerical differences between batch shapes.
+
+Compare two passes of `copy.range`, `edit.lcs`, code (512), JSON (320), alphabet (512) and story (192), using the same paired protocol as above. Each row matched all 4352 output IDs across the two passes. Intervals resample the six prompts.
+
+| Drafter | Checkpoint tokens/s | Pending replay tokens/s | Change (95% interval) | Elapsed request seconds |
+|---|---:|---:|---:|---:|
+| C | 29.36 | 29.35 | -0.04% (-1.70 to +0.98%) | 177.92 to 178.38 |
+| Source | 34.38 | 34.73 | +1.01% (-1.24 to +3.13%) | 156.22 to 155.88 |
+
+With source, the edit gained 5.09% while the story lost 3.72%. Total request time changed by less than 0.3% for both drafters. Keep the existing context initialization.
+
+### Limiting copy evidence
+
+Require the entire indexed continuation, including the configured draft ceiling, to fit inside the prompt present at warmup. Keep all existing ways to learn from generation. The restriction applies only to extra copies. Continue to rank all eight recent starts. If the best one is outside the prompt, abstain from extending. Do not select an older, weaker match in its place.
+
+As a second candidate, let a suffix of 4 through 15 IDs beat the next score by at least two. Require a further 12 matching IDs immediately before a gap of one to three IDs on each side. The two gaps may have different lengths. The earlier continuation must end before the new fragment. This uses the aligned suffix to resume a copy after an edit. It does not attempt another replacement. [PAN-SD](https://arxiv.org/abs/2612.01605) uses positions for grammatical correction. Testing these small gaps avoids assuming a known offset inside a rendered conversation.
+
+On the first C responses of the nine held-out Qwen4 copy and edit requests, replay the fixed 3854 IDs, including early EOS, with the original request limits. Count the sampling step and any replay after a partial match. The counts estimate work on a fixed path.
+
+| Rule | Estimated target calls | Rows | Drafts needing correction |
+|---|---:|---:|---:|
+| C | 2358 | 4136 | 70 |
+| Source | 925 | 4311 | 71 |
+| Prompt source | 927 | 4284 | 68 |
+| Source with gaps | 815 | 4329 | 65 |
+| Prompt source with gaps | 818 | 4294 | 62 |
+
+Both prompt restrictions reproduced the C drafts on the three 65528-ID traces, which start with only eight prompt IDs. Test both against C on separate Python edits. Judge the extra gap rule against prompt source alone. Give priority to matched, correct answers, measured CPU time and changes to free generation.
