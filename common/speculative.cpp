@@ -2609,7 +2609,7 @@ struct common_speculative_impl_hyperword : public common_speculative_impl {
 
     common_speculative_impl_hyperword(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_HYPERWORD, n_seq, limit(params))
-        , n_min(std::max(0, params.hyperword_n_min)) {
+        , n_min(std::max(1, params.hyperword_n_min)) {
         dictionaries.reserve(n_seq);
         for (uint32_t i = 0; i < n_seq; ++i) {
             dictionaries.emplace_back(params.hyperword, n_max);
@@ -2684,13 +2684,12 @@ struct common_speculative_impl_hyperword : public common_speculative_impl {
             auto & dp = dparams[i];
             if (dp.drafting) {
                 const int32_t budget = dp.n_max < 0 ? n_max : std::min(n_max, dp.n_max);
-                dictionaries[i].draft(*dp.prompt, dp.id_last, budget, *dp.result);
-                if ((int32_t) dp.result->size() < n_min && !corpus.empty()) {
-                    dp.result->clear();
+                dictionaries[i].draft(*dp.prompt, dp.id_last, budget, *dp.result, n_min);
+                if (dp.result->empty() && !corpus.empty()) {
                     corpus.draft(*dp.prompt, dp.id_last, budget, *dp.result);
-                }
-                if ((int32_t) dp.result->size() < n_min) {
-                    dp.result->clear();
+                    if ((int32_t) dp.result->size() < n_min) {
+                        dp.result->clear();
+                    }
                 }
             }
         }
@@ -2714,7 +2713,7 @@ struct common_speculative_impl_mtp_hyperword final : common_speculative_impl_dra
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         common_speculative_impl_draft_mtp::draft(dparams);
-        const int32_t min_tail = std::max(1, hw.n_min);
+        const int32_t min_tail = hw.n_min;
         for (auto & dp : dparams) {
             if (!dp.drafting) {
                 continue;

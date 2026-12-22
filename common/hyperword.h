@@ -31,7 +31,7 @@ public:
 
     // Prime the dictionary before sampling and return the retained prompt length.
     size_t warmup(const llama_tokens & prompt);
-    void draft(const llama_tokens & prompt, llama_token last, int32_t budget, llama_tokens & result);
+    void draft(const llama_tokens & prompt, llama_token last, int32_t budget, llama_tokens & result, int32_t minimum = 1);
     void accept(uint16_t accepted);
 
 private:

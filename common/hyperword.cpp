@@ -493,7 +493,7 @@ void common_hyperword_dictionary::accept(uint16_t accepted) {
     dict->accepted = std::min(accepted, dict->sent.width);
 }
 
-void common_hyperword_dictionary::draft(const llama_tokens & prompt, llama_token last, int32_t budget, llama_tokens & result) {
+void common_hyperword_dictionary::draft(const llama_tokens & prompt, llama_token last, int32_t budget, llama_tokens & result, int32_t minimum) {
     state & d = *dict;
     if (budget <= 0 || last < 0 || prompt.size() < 4) {
         d.reset();
@@ -515,6 +515,11 @@ void common_hyperword_dictionary::draft(const llama_tokens & prompt, llama_token
     const uint16_t limit = uint16_t(std::min<int32_t>(d.sent.limit, budget));
     d.sampled = last;
     d.select(limit);
+    if (d.sent.width < minimum) {
+        // A corpus fallback can receive feedback for this step.
+        d.sent = {};
+        return;
+    }
     const auto source = d.proposal();
     result.insert(result.end(), source, source + d.sent.width);
 }

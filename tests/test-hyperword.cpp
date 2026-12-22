@@ -984,6 +984,20 @@ static void test_warmup(llama_context * ctx) {
     common_speculative_ptr gated(common_speculative_init(params, 1));
     GGML_ASSERT(propose(gated.get(), {a, a, a}, a, 2).empty());
     GGML_ASSERT(propose(gated.get(), {a, a, a}, a, 3) == llama_tokens(tokens.begin() + 4, tokens.end()));
+
+    // A two-token live draft yields to the corpus. Accepting the corpus must not penalize the live pair.
+    llama_tokens history(5, a);
+    common_speculative_begin(gated.get(), 0, history);
+    GGML_ASSERT(propose(gated.get(), history, a) == expected);
+    common_speculative_accept(gated.get(), 0, 3);
+    history.push_back(a);
+    history.insert(history.end(), expected.begin(), expected.end());
+    history.insert(history.end(), 64, a);
+    GGML_ASSERT(propose(gated.get(), history, a, 8) == llama_tokens(8, a));
+
+    params.hyperword_n_min = 0;
+    common_speculative_ptr ungated(common_speculative_init(params, 1));
+    GGML_ASSERT(propose(ungated.get(), {a, a, a}, a) == expected);
     params.hyperword_n_min = 1;
 
     // Oversized text contributes its prefix. Binary files consume the separate scan budget.
