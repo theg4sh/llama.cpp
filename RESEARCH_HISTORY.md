@@ -3297,10 +3297,12 @@ Use C, E, E, C and then the reverse order. Time four rounds with three repetitio
 
 | Fixed Qwen4 outputs | IDs | ns/ID C / E | Cycles/ID | Instructions/ID | Branch misses/ID | L1D read misses/ID |
 |---|---:|---:|---:|---:|---:|---:|
-| Nine copy and edit requests | 3854 | 572 / 241 | 1664 / 711 | 6494 / 2401 | 9.94 / 4.03 | 18.59 / 17.93 |
-| Eleven record requests | 5632 | 142 / 133 | 416 / 396 | 1192 / 1214 | 1.54 / 1.52 | 13.27 / 13.23 |
-| 22 Python substitutions | 4480 | 753 / 328 | 2260 / 978 | 6679 / 3325 | 10.69 / 4.88 | 26.24 / 25.78 |
-| 65528-ID C++ continuation | 65528 | 1105 / 977 | 3288 / 2920 | 8879 / 9132 | 23.32 / 23.59 | 193.80 / 195.45 |
+| Nine copy and edit requests | 3854 | 573 / 240 | 1659 / 707 | 6494 / 2399 | 9.91 / 4.02 | 14.07 / 13.73 |
+| Eleven record requests | 5632 | 140 / 130 | 415 / 389 | 1192 / 1210 | 1.53 / 1.57 | 9.83 / 9.87 |
+| 22 Python substitutions | 4480 | 755 / 327 | 2240 / 965 | 6679 / 3325 | 10.66 / 4.73 | 21.69 / 21.50 |
+| 65528-ID C++ continuation | 65528 | 1102 / 975 | 3283 / 2914 | 8879 / 9141 | 23.29 / 23.23 | 200.94 / 186.59 |
+
+These are the repeat measurements with the reset fix at `9eff3a7`. Before that fix, C and E took 572 and 241 ns per ID on the nine copy and edit requests. L1D read misses were then 18.59 and 17.93 per ID. The variation in the control alone exceeds the difference between policies. On the C++ continuation the sign of the L1D difference reversed.
 
 The large copy improvements coincide with fewer lookups and instructions. On the C++ continuation the proposals were unchanged and the new build retired more instructions, despite fewer cycles. Code generation and layout can affect this small measurement. The [Linux AMD mapping](https://github.com/torvalds/linux/blob/master/arch/x86/events/amd/core.c) uses a processor-specific event for L1D misses. These counts do not measure DRAM traffic. A microsecond or less of dictionary work per token cannot explain millisecond-scale generation gains by itself.
 
@@ -3356,3 +3358,54 @@ The two implementations changed counts on just one HumanEval problem, number 50.
 On Qwen4, 15 of the 17 changed choices had the same row index, including ten with row zero in both runs. At position 106 of `50_syllable_count`, C's winner led E's preferred ID by 1.753 logits before losing in E. On Qwen2.5, 26 of 30 changes had the same row index. Looking at the current row alone misses the effects of earlier evaluations. The uniform and relative bounds certified 30169 and 30459 of the 30669 Qwen4 choices, respectively. On Qwen2.5 the counts were 28542 and 28810 of 29047. None of the certificates covered a changed argmax.
 
 On WikiText, C and E produced identical raw logits on both models. Compared with S, both changed 156 of 4096 top choices on Qwen4 and 105 on Qwen2.5. Mean KL from S was 0.01498 on Qwen4 and 0.00436 on Qwen2.5. Small changes in mean perplexity, +0.019% and +0.104%, therefore coexist with substantial local differences. Use the serial comparison when reproducibility matters.
+
+### Repeating the server measurements after the reset fix
+
+Use the [EPYC 7D12 setup](#matched-cpu-measurements), the two Qwen files and the [quality checks](#hyperword-quality-audit-2026-12-22). E now uses the Release library at `9eff3a7`. C still uses `e5511a4`. S disables speculation. N uses the same server as C with the following replacement for the speculative arguments.
+
+```bash
+--spec-type ngram-map-k --spec-ngram-map-k-size-n 4 --spec-ngram-map-k-size-m 8 --spec-ngram-map-k-min-hits 1
+```
+
+Keep one request active at a time. Verify the library paths in the process maps. For the copy and record comparison, cycle through C, E, S, N by case. Reverse both case order and server order on the second pass. For the 64 structured cases, alternate C and E and swap the first server on pass two. Repeat the two passes with fresh servers started in the opposite order. The second pair of passes tests sensitivity to startup order and placement. These repeats test timing and reproducibility on the same examples. They add no independent questions.
+
+Grade all replies, including those with different IDs. For the strict speed comparison, keep a case only if all replies in the comparison passed, including both repetitions, and IDs, text, input and stop condition agreed. For the structured comparison also report the matched set irrespective of correctness. Exclude a case from timing if another llama process used more than 0.05 of one core on any request. Use the same filter for both modes. Background CPU use is sampled at request boundaries. Short-lived processes can be missed.
+
+Report the sum of generated IDs including the first token of each response. For tokens/s divide the sum of `predicted_n - 1` by the sum of `predicted_ms / 1000`. Total request seconds include prefill, generation and the local HTTP call. Resample cases with replacement 10000 times keeping all measurements of one case together (NumPy default generator, seed 20261222). Recompute the ratio of sums for each draw. Intervals are percentiles 2.5 and 97.5. They describe the selected cases on this host. See the protocol in `pocs/hyperwords/README.md` at `465dd0e` on `poc-branch`.
+
+#### Copying, editing and repeated records
+
+Use the last nine examples of `copies`, the last eleven of `records` and all 19 documentation paragraphs from `extracts`. For records, require an exact prefix of the expected output over the entire 512-token generation. For the other two sets, require the exact result after trimming outside whitespace and a stop at EOS. Rates here use only strict passes with matching IDs across S, N, C and E.
+
+| Model, workload | Cases kept / total | IDs | S tokens/s | N tokens/s | C tokens/s | E tokens/s | E vs C (95% interval) | Request seconds C / E |
+|---|---:|---:|---:|---:|---:|---:|---|---:|
+| Qwen4 copy and edit | 7/9 | 6360 | 16.09 | 34.65 | 21.26 | 37.73 | +77.51% (+42.64 to +108.66%) | 358.56 / 228.16 |
+| Qwen4 records | 11/11 | 11264 | 16.35 | 27.04 | 41.99 | 42.17 | +0.43% (+0.13 to +0.99%) | 332.50 / 331.35 |
+| Qwen4 documentation | 18/19 | 2594 | 16.82 | 37.33 | 17.56 | 31.44 | +78.99% (+70.81 to +86.04%) | 187.73 / 123.21 |
+| Qwen2.5 records | 10/11 | 10240 | 46.64 | 101.69 | 142.07 | 141.54 | -0.37% (-0.91 to +0.55%) | 88.54 / 88.79 |
+| Qwen2.5 documentation | 12/19 | 1750 | 48.20 | 143.48 | 50.64 | 107.73 | +112.75% (+99.84 to +123.67%) | 41.88 / 23.78 |
+
+- Both passes matched within every mode. On Qwen4 all four modes matched on all 39 requests, including the failed cases. The two incorrect edits were `edit.topic` and `edit.batch`. E gained 8.91% over N on the seven correct answers (+2.08 to +18.51%). Including the two failures, E gained 6.20% over N (-0.39 to +14.50%). On the 18 correct transcriptions E trailed N by 15.79%.
+- Qwen2.5 failed all nine copy and edit requests in all modes. C and E gave different answers on two. On the documentation requests S, N, C and E passed 13, 14, 13 and 12 respectively. C and E differed only on `docs/backend/zDNN.md`. At position 16, E and N paraphrased the original word "designed" as "tailored". S and C passed. N also corrected two other answers. On the twelve shared correct copies E was 24.91% slower than N.
+- As a check on a third model, use `gemma-4-12b-it-qat-q4_0.gguf` from the Google snapshot `29d097773436b69ff9feafd636ab4cf873786537`, without MTP. Use the Qwen2.5 settings with 32 batch threads. Compare C and E on `copy.range`, `copy.bio`, `copy.topic`, `edit.lcs`, `edit.queue`, the alphabet, months and CSV records, and the five original short continuations. All 13 matched in both passes. Only the five copy and edit requests passed. Of the rest, seven failed their literal continuation checks and prose was ungraded. The five passes gave 3268 IDs, 12.01 to 26.17 tokens/s (+117.83%, interval +82.67 to +166.89%) and 334.50 to 187.93 seconds.
+
+#### Draft limits and long continuations
+
+Repeat with ceilings three and fifteen on `copy.range`, `edit.batch`, `copy.topic`, the 512-token code, 320-token routes, 192-token prose and alphabet records. C and E matched on every request at each ceiling. Qwen4 passed five checks and Qwen2.5 four. On the strict matches with ceiling three, Qwen4 went from 27.60 to 33.26 tokens/s and Qwen2.5 from 103.52 to 113.97. With ceiling fifteen the rates were 34.35 to 51.15 and 141.60 to 177.45. All four intervals for the change include zero. The only correct copy on Qwen2.5 here was `copy.range`.
+
+At ceiling eight, the 3072-token code continuation matched in both passes across N, C and E. Qwen4 rates were 19.02, 36.77 and 36.67 tokens/s. Qwen2.5 rates were 58.55, 110.00 and 110.21. C and E also matched throughout both 1536-token stories on both models. N produced different stories. These comparisons show little change on the long runs over C.
+
+#### Four passes over the structured requests
+
+| Cases | Strict C and E | IDs | C tokens/s | E tokens/s | Change (95% interval) | Request seconds C / E |
+|---|---:|---:|---:|---:|---|---:|
+| Qwen4 all | 45/64 | 19060 | 21.01 | 22.75 | +8.28% (+4.29 to +12.85%) | 1311.86 / 1242.84 |
+| Qwen4 UTF-8 and edits | 16/16 | 6944 | 24.92 | 33.87 | +35.92% (+29.02 to +43.02%) | 369.29 / 296.16 |
+| Qwen4 other | 29/48 | 12116 | 19.26 | 19.12 | -0.72% (-0.74 to -0.71%) | 942.57 / 946.68 |
+| Qwen2.5 all | 19/64 | 20820 | 79.67 | 85.08 | +6.79% (+3.13 to +11.41%) | 376.52 / 360.00 |
+| Qwen2.5 UTF-8 and edits | 8/16 | 7168 | 94.33 | 122.03 | +29.36% (+18.85 to +42.19%) | 102.25 / 85.14 |
+| Qwen2.5 other | 11/48 | 13652 | 73.63 | 73.36 | -0.37% (-0.54 to -0.25%) | 274.27 / 274.85 |
+
+Every reply matched across C and E and across repetitions. Allowing one Markdown fence raises the scores to 56 and 34 of 64 respectively. On the strict passes alone E gained 12.05% on Qwen4 and 31.36% on Qwen2.5. The latter includes all eight UTF-8 copies and none of the eight edits. Another llama service remained resident. Its measured load and that of other llama processes together stayed below 0.016 of one core per timed request across the comparisons above.
+
+E sped up all 16 UTF-8 and edit tasks on both models. It was slower on all 48 other Qwen4 tasks despite identical proposal and acceptance counts. The median change across all 64 tasks was -0.70% on Qwen4 and -0.19% on Qwen2.5. A bootstrap interval computed across requests cannot capture systematic differences between two long-running server processes.
