@@ -3193,3 +3193,29 @@ On the first C responses of the nine held-out Qwen4 copy and edit requests, repl
 | Prompt source with gaps | 818 | 4294 | 62 |
 
 Both prompt restrictions reproduced the C drafts on the three 65528-ID traces, which start with only eight prompt IDs. Test both against C on separate Python edits. Judge the extra gap rule against prompt source alone. Give priority to matched, correct answers, measured CPU time and changes to free generation.
+
+### Short edit comparison
+
+Before imposing the prompt boundary, compare four ways to resume a copy. Use the eight new C++ inputs from `substitutions(root)` and separately rerun the six earlier `edit.*` code prompts. The single-token bridge checks 12 older matches after skipping one ID in each sequence. Rename also substitutes the new ID for the old one in the draft. The variable gap test checks one to three skipped IDs independently and copies the original continuation. Require the previous draft to agree in full. All modes ran twice in rotated and reversed order.
+
+| Eight new edits | Source tokens/s | Bridge | Rename | Variable gap | Source to variable gap, elapsed seconds |
+|---|---:|---:|---:|---:|---:|
+| Qwen4 | 27.04 | 27.76 | 27.63 | 28.63 | 202.88 to 194.06 |
+| Qwen2.5 | 109.94 | 112.48 | 112.77 | 117.26 | 46.16 to 44.10 |
+
+All four variants returned the same IDs in both passes on each model. Qwen4 passed six of eight strict checks. Its pooled gain for variable gaps was 5.90% (resampling interval +3.58 to +8.34%), or 5.72% on those six correct answers. Qwen2.5 gained 6.65% (+1.63 to +11.23%) across all eight but only two passed. Rerun all eight Qwen4 measurements of `change.grammar` because a proof compilation overlapped some of the first timings. The replacement runs reproduced the IDs, proposal counts and accepted counts.
+
+Including the six earlier examples, Qwen4 passed 11 of 14. The source and variable gap policies agreed over 9276 IDs. Throughput rose from 28.92 to 30.77 tokens/s, with 413.71 and 394.46 seconds of request time. The 11 correct answers gained 6.17% (interval +3.21 to +9.81%). On Qwen2.5 the corresponding totals were 7842 IDs, 117.73 and 122.83 tokens/s and 91.68 and 89.02 seconds. Only the same two answers passed. This motivated testing variable gaps under the prompt restriction.
+
+### Targeted column retest
+
+An aligned record can appear at several spacings. In a separate CPU variant, remember the first aligned spacing seen while attempting the ordinary field extension. A retry for a missing field skips all earlier spacings. Increasing the required draft width can exclude more spacings. It cannot turn a failed alignment into a successful one because alignment only reads the committed record and the sample.
+
+Compare the source candidate with and without this implementation of recurring columns. Select alphabet, months, hexadecimal, hours and conflicting columns, all at 512 tokens, plus the 3072-token code continuation. This is a targeted retest after seeing the earlier results. Two passes returned identical IDs on each model, 11264 per mode. Both passed the same prefix checks, including the incomplete final code record.
+
+| Model | Source tokens/s | With columns | Elapsed request seconds | Alphabet | Hex | Long code |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen4 | 38.64 | 39.92 | 335.75 to 326.40 | +21.71% | +7.74% | +1.69% |
+| Qwen2.5 | 121.33 | 127.81 | 104.97 to 100.23 | +28.04% | +8.92% | +2.86% |
+
+To test transfer beyond these prompts, fix twelve more inputs before running the predictor again. Use `schedules()` at `48d4912` on `poc-branch`. It includes four code sequences with increasing indices, four fixed cycles and four patterns in which an ordered pair has several successors. For each, compare 1024 greedy IDs with the reference prefix as well as with the other mode.
