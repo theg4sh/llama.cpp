@@ -3428,3 +3428,26 @@ For each model, check 152 documentation replies (19 passages, four modes, two pa
 A separate Python replay of C and E covered the 64 structured requests in four passes per model, the copy and record comparison, five short continuations, long continuations, both alternative ceilings, the two transcription sets and all 13 Gemma inputs. It reproduced every accepted and proposed count in 1712 responses, including 1464 ending at EOS. These are response counts including repeats.
 
 At `5bf245e`, `Ranking.origin` adds a converse to the sufficient conditions in `Ranking.fills`. If this step changes the proposal, some supplied start has a suffix of the claimed length in both histories, and the result equals the full budget read from that start within the warm prompt. Rocq checked all six specification modules and 2078 generated equations again without added axioms. The main SMT checks still total 119 pairs per solver. With the additional early-copy experiment, `poc-branch` passed 24 pairs per solver, its Rocq checks and 83 Python tests.
+
+### Streaming and reused contexts
+
+Repeat the eight `utf8` requests, article 50 and the zDNN paragraph through the streaming completion endpoint. Compare to the non-streaming response in S, C and E. Include the final event when concatenating token arrays and text. All 60 pairs agreed in text, token IDs and stop condition. The three punctuation differences on Qwen2.5 appeared identically in both response formats.
+
+Use a grammar allowing a single four-byte character. Select U+1FAF6 and U+1FAE8 on Qwen2.5 and U+1F9EA and U+1FAF6 on Qwen4. Each encodes to three IDs in the selected vocabulary. Repeat with limits one through four, covering every partial character, the completed character and EOS. All 48 pairs matched in IDs and reported lengths. The 24 partial cases show a difference in rendering. The non-streaming JSON contains U+FFFD. The stream withholds the unfinished character. With all character IDs present, both forms return the same text. Also stop the original code completion at `def test_value_6():` with a 185-token limit. All six pairs returned the same IDs and text with the stop string suppressed.
+
+For each model and mode, run `json.0`, `edit.1`, `break.3` and `lookup.4` once without prompt reuse and once with it. Also vary the requested row in `lookup.4` through 68, 69, 70, 68 and the site in `edit.1` through 20, 19, 22, 20. Run the entire sequence without reuse before repeating with it. All 72 pairs matched. The cache recovered all but four prompt IDs on Qwen4 and all but one on Qwen2.5, even for earlier variants. These are checks on previously submitted prompts.
+
+Use `-np 2 -c 8192` and submit two requests concurrently, one per slot. Take `utf8.1`, `json.2`, `edit.2`, `utf8.2`, `code.3`, `code.5`, `json.6` and `edit.6` in that order, pairing adjacent entries. C and E each matched the single-slot results on all eight tasks per model. With speculation disabled, running two slots changed one Qwen2.5 response on `code.5`. It failed in both cases. Strict scores stayed at eight on Qwen4 and two on Qwen2.5 in all modes. Scheduling can differ between runs.
+
+### Checking the sampler
+
+First, isolate sampling order. Use the IDs for A and B (32 and 33) alternating 96 times as the input. Request 512 IDs at temperature 131072, top-k two, top-p and typical-p one, min-p zero and repeat penalty one. Apply logit biases of 1073742080 and 1073741824 to the two IDs. Use seeds 19, 947 and 3021. All modes sampled both letters, giving the same 1536 IDs per model, including 777 A tokens. C and E each proposed 766 IDs on Qwen4 and 927 on Qwen2.5. This checks random-number consumption under controlled choices. The two artificial logits suppress most of the effect of target rounding.
+
+Repeat the 64 structured requests with temperature 0.7, top-k 40, top-p 0.9, min-p 0.05 and seed 3001. Keep all answers, including truncations.
+
+| Model | Strict S / C / E | Allow a fence S / C / E | Identical S vs E | Identical C vs E |
+|---|---:|---:|---:|---:|
+| Qwen4 | 44 / 42 / 42 | 52 / 50 / 50 | 61/64 | 64/64 |
+| Qwen2.5 | 14 / 16 / 16 | 27 / 31 / 31 | 49/64 | 64/64 |
+
+Relative to S, both hyperword versions lost `order.4` and `order.5` on Qwen4. On Qwen2.5 they gained `break.1`, `break.2` and `break.6` and lost `break.4`. C and E changed proposal or acceptance counts on 17 Qwen4 and 14 Qwen2.5 requests while keeping the same outputs. Python replay matched both counters on all 268 hyperword responses in the two sampling checks. One seed per natural prompt does not determine the distribution of quality over seeds.
