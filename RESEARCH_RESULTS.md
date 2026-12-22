@@ -187,8 +187,8 @@ All five [launcher presets](run-fastest.sh) resolved their local model files. Th
 |---|---:|
 | Release tests | 81/81 passed |
 | CPU `MUL_MAT_ID` tests | 1,838/1,838 passed |
-| Z3 proof pairs on `mz32-devel` | 120/120 passed |
-| Bitwuzla proof pairs on `mz32-devel` | 120/120 passed |
+| Z3 proof pairs on `mz32-devel` | 122/122 passed |
+| Bitwuzla proof pairs on `mz32-devel` | 122/122 passed |
 | Hyperword specification and generated cases | Rocq verified 2,044 binary, 8 clipping and extension, 9 agreement, 2 field, 6 source and 9 gap cases without axioms |
 | Rocq kernel and memory modules | 4 verified without axioms |
 | Native NUMA routing cases | 80/80 per tested mask |
@@ -217,6 +217,8 @@ The [template extension](RESEARCH_HISTORY.md#hyperword-templates-2026-12-21) reu
 With [prompt copying](RESEARCH_HISTORY.md#repeating-the-server-measurements-after-the-reset-fix), Qwen4 improved by 8.28% (95% interval +4.29 to +12.85%) over `e5511a4` on 64 structured requests. Request time across four passes fell from 1311.86 to 1242.84 seconds. Copying and editing gained 35.92%. The other 48 tasks lost 0.72%. Qwen2.5 gained 6.79% overall. The outputs were identical between versions, including failures. Qwen4 passed 45/64 and Qwen2.5 passed 19/64 strictly.
 
 On seven correct copy and edit requests, Qwen4 ran at 37.73 tokens/s versus 21.26 with the previous hyperword rule and 34.65 with ngram-map-k. On 18 correct documentation copies the same rates were 31.44, 17.56 and 37.33. Keep the launcher default for general use. [Separate tests](RESEARCH_HISTORY.md#physical-batch-size-and-the-first-changed-id) found new errors on identifier edits and transcriptions. Three dropped spaces came from different punctuation choices. The server returned every token ID.
+
+The [integration of interceo-test](RESEARCH_HISTORY.md#integration-of-interceo-test) adds an optional [project index and MTP continuation](docs/speculative.md#using-a-project-corpus-and-mtp). The CPU rates above predate the change to recurrent replay. After integration, eight Qwen4 and Qwen2.5 checks reproduced the previous replies and token IDs. The [SM89 measurements](SM89_RESEARCH_SUMMARY.md) come from the patch author. This host had no CUDA device.
 
 The separate `poc-branch` holds the learned embeddings, graph research and sibling-thread pipeline. Local commit `8de10e0` on that branch extends the six replay policies in `f3d5fb8` with literal and field extensions. The Qwen4 pipeline did not produce a repeatable gain over the same worker placement. The ternary kernels and migration tools remain on `poc-ternary`. Historical hashes in these notes identify the original measurements before the branch split.
 

@@ -173,6 +173,8 @@ The [prompt copy rule](RESEARCH_HISTORY.md#prompt-copy-implementation-and-valida
 
 [Quality checks](RESEARCH_HISTORY.md#verbatim-copying-and-token-accounting) found regressions outside that set, including one more incorrect identifier edit on Qwen4 and a paraphrase and a punctuation spacing change on Qwen2.5. Verification still depends on the target logits, which can vary with batch size. The launcher retains its previous default.
 
+The [integration of interceo-test](RESEARCH_HISTORY.md#integration-of-interceo-test) adds an optional [project index and MTP continuation](docs/speculative.md#using-a-project-corpus-and-mtp). The CPU rates above predate the change to recurrent replay. After integration, eight Qwen4 and Qwen2.5 checks reproduced the previous replies and token IDs. The [SM89 measurements](SM89_RESEARCH_SUMMARY.md) come from the patch author. This host had no CUDA device.
+
 The separate `poc-branch` holds the learned embeddings, graph research and sibling-thread pipeline. Local commit `8de10e0` on that branch extends the six replay policies in `f3d5fb8` with literal and field extensions. The Qwen4 pipeline did not produce a repeatable gain over the same worker placement. The ternary kernels and migration tools remain on `poc-ternary`. Historical hashes in these notes identify the original measurements before the branch split.
 
 ## Verification and papers
@@ -192,10 +194,10 @@ Rocq/Coq specifications cover [routing, block order and slot reuse](tests/CpuKer
 | [Hyperword replay and drafting](tests/Hyperword.smt2) | 11 | Reference packing, overlapping copies, bounded drafts, collision probes, stack coverage, progress, in-place compaction, history eviction, table capacity, context offsets and adaptive limits |
 | [Hyperword vocabulary](tests/HyperwordVocab.smt2) | 9 | Occurrence links, suffix and prefix offsets, first disagreement, table capacity, eligible starts, ranking, feedback storage and disjoint spans |
 | [Hyperword templates](tests/HyperwordTemplate.smt2) | 9 | Aligned windows, literal and field indices, ambiguity, support, extension, feedback bounds, empty slots and fixed columns |
-| [Hyperword source](tests/HyperwordSource.smt2) | 4 | Score margins, bounded continuations and prefix preservation, including short edits |
+| [Hyperword source](tests/HyperwordSource.smt2) | 6 | Score margins, bounded continuations, prefix preservation, short edits, corpus feedback and MTP tail budgets |
 | [Warm prompt](tests/HyperwordPrompt.smt2) | 5 | History eviction, source eligibility, changed prefixes, absolute positions and reset behavior |
 
-Both solvers passed all 120 pairs, including the [incremental dictionary](RESEARCH_HISTORY.md#persistent-hyperword-dictionaries-on-qwen4), [vocabulary](RESEARCH_HISTORY.md#hyperword-vocabulary-selection-2026-12-21), [template](RESEARCH_HISTORY.md#hyperword-templates-2026-12-21) and [prompt copy](RESEARCH_HISTORY.md#prompt-copy-implementation-and-validation-2026-12-22) checks. Rocq checked `CpuKernels.v`, `DecodeKernels.v`, [PageFaults.v](tests/PageFaults.v), [InferenceData.v](tests/InferenceData.v), [ReasoningBudget.v](tests/ReasoningBudget.v) and [Hyperword.v](tests/Hyperword.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
+Both solvers passed all 122 pairs, including the [incremental dictionary](RESEARCH_HISTORY.md#persistent-hyperword-dictionaries-on-qwen4), [vocabulary](RESEARCH_HISTORY.md#hyperword-vocabulary-selection-2026-12-21), [template](RESEARCH_HISTORY.md#hyperword-templates-2026-12-21) and [prompt copy](RESEARCH_HISTORY.md#prompt-copy-implementation-and-validation-2026-12-22) checks. Rocq checked `CpuKernels.v`, `DecodeKernels.v`, [PageFaults.v](tests/PageFaults.v), [InferenceData.v](tests/InferenceData.v), [ReasoningBudget.v](tests/ReasoningBudget.v) and [Hyperword.v](tests/Hyperword.v) without axioms. The proofs cover the stated models. Compiler output, floating-point reductions, OS behavior and speed require separate tests.
 
 **[Production AVX2 kernels](RESEARCH_HISTORY.md#production-avx2-kernels-2026-12-20).** The following changes require no flags. The speed figures compare paired runs on the EPYC host. The research log gives separate stock benchmark results.
 

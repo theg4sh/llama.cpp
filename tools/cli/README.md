@@ -215,6 +215,10 @@
 | `--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-dflash,draft-dspark,draft-dflash2,draft-lilicorr,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-cache,hyperword` | comma-separated list of types of speculative decoding to use (default: none)<br/><br/>(env: LLAMA_ARG_SPEC_TYPE) |
 | `--spec-hyperword-history N` | maximum committed tokens per hyperword dictionary (4 to 32768, default: 4096)<br/>(env: LLAMA_ARG_SPEC_HYPERWORD_HISTORY) |
 | `--spec-hyperword-adaptive, --no-spec-hyperword-adaptive` | adapt hyperword draft length up to --spec-draft-n-max (default: enabled)<br/>(env: LLAMA_ARG_SPEC_HYPERWORD_ADAPTIVE) |
+| `--spec-hyperword-corpus PATH` | warm up --spec-type hyperword from a text file or project directory (up to 4 MiB, no prompt or KV usage)<br/>(env: LLAMA_ARG_SPEC_HYPERWORD_CORPUS) |
+| `--spec-hyperword-cache PATH` | load a Hyperword index or build it from --spec-hyperword-corpus on a cache miss (delete to refresh)<br/>(env: LLAMA_ARG_SPEC_HYPERWORD_CACHE) |
+| `--spec-hyperword-n-max N` | maximum Hyperword draft length (negative uses --spec-draft-n-max, default: -1)<br/>(env: LLAMA_ARG_SPEC_HYPERWORD_N_MAX) |
+| `--spec-hyperword-n-min N` | Hyperword drafts shorter than N yield to the next drafter (default: 1)<br/>(env: LLAMA_ARG_SPEC_HYPERWORD_N_MIN) |
 | `--spec-ngram-mod-n-min N` | minimum number of ngram tokens to use for ngram-based speculative decoding (default: 48) |
 | `--spec-ngram-mod-n-max N` | maximum number of ngram tokens to use for ngram-based speculative decoding (default: 64) |
 | `--spec-ngram-mod-n-match N` | ngram-mod lookup length (default: 24) |

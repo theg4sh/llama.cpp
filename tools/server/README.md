@@ -275,6 +275,8 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-draft-override-tensor, -otd, --override-tensor-draft <tensor name pattern>=<buffer type>,...` | override tensor buffer type for draft model |
 | `--spec-draft-cpu-moe, -cmoed, --cpu-moe-draft` | keep all Mixture of Experts (MoE) weights in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_CPU_MOE) |
 | `--spec-draft-n-cpu-moe, --spec-draft-ncmoe, -ncmoed, --n-cpu-moe-draft N` | keep the Mixture of Experts (MoE) weights of the first N layers in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE) |
+| `--spec-draft-lm-head-vocab N` | Qwen MTP output rows, a multiple of 256 (0 disables the separate head) |
+| `--spec-draft-lm-head-type TYPE` | Qwen MTP output quantization: q6_k (default) or q4_0 |
 | `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
 | `--spec-draft-n-min N` | minimum number of draft tokens to use for speculative decoding (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN) |
 | `--spec-draft-n-ubatch N` | physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH) |
@@ -290,6 +292,10 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-dflash,draft-dspark,draft-dflash2,draft-lilicorr,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-cache,hyperword` | comma-separated list of types of speculative decoding to use (default: none)<br/><br/>(env: LLAMA_ARG_SPEC_TYPE) |
 | `--spec-hyperword-history N` | maximum committed tokens per hyperword dictionary (4 to 32768, default: 4096)<br/>(env: LLAMA_ARG_SPEC_HYPERWORD_HISTORY) |
 | `--spec-hyperword-adaptive, --no-spec-hyperword-adaptive` | adapt hyperword draft length up to --spec-draft-n-max (default: enabled)<br/>(env: LLAMA_ARG_SPEC_HYPERWORD_ADAPTIVE) |
+| `--spec-hyperword-corpus PATH` | warm up --spec-type hyperword from a text file or project directory (up to 4 MiB, no prompt or KV usage)<br/>(env: LLAMA_ARG_SPEC_HYPERWORD_CORPUS) |
+| `--spec-hyperword-cache PATH` | load a Hyperword index or build it from --spec-hyperword-corpus on a cache miss (delete to refresh)<br/>(env: LLAMA_ARG_SPEC_HYPERWORD_CACHE) |
+| `--spec-hyperword-n-max N` | maximum Hyperword draft length (negative uses --spec-draft-n-max, default: -1)<br/>(env: LLAMA_ARG_SPEC_HYPERWORD_N_MAX) |
+| `--spec-hyperword-n-min N` | Hyperword drafts shorter than N yield to the next drafter (default: 1)<br/>(env: LLAMA_ARG_SPEC_HYPERWORD_N_MIN) |
 | `--spec-ngram-mod-n-min N` | minimum number of ngram tokens to use for ngram-based speculative decoding (default: 48) |
 | `--spec-ngram-mod-n-max N` | maximum number of ngram tokens to use for ngram-based speculative decoding (default: 64) |
 | `--spec-ngram-mod-n-match N` | ngram-mod lookup length (default: 24) |
