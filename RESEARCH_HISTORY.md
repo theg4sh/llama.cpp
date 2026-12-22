@@ -3409,3 +3409,22 @@ At ceiling eight, the 3072-token code continuation matched in both passes across
 Every reply matched across C and E and across repetitions. Allowing one Markdown fence raises the scores to 56 and 34 of 64 respectively. On the strict passes alone E gained 12.05% on Qwen4 and 31.36% on Qwen2.5. The latter includes all eight UTF-8 copies and none of the eight edits. Another llama service remained resident. Its measured load and that of other llama processes together stayed below 0.016 of one core per timed request across the comparisons above.
 
 E sped up all 16 UTF-8 and edit tasks on both models. It was slower on all 48 other Qwen4 tasks despite identical proposal and acceptance counts. The median change across all 64 tasks was -0.70% on Qwen4 and -0.19% on Qwen2.5. A bootstrap interval computed across requests cannot capture systematic differences between two long-running server processes.
+
+### Verbatim copying and token accounting
+
+The Qwen2.5 documentation error above prompted a separate check on the 39 WikiText-2 test passages selected in `488e4fc` on `poc-branch`. Use one qualifying passage per previously unused article. All 39 requests ended at EOS in each mode on each model. Grade exact text as before. For diagnosis, count failures with identical word and punctuation sequences using Python `re.findall(r"\w+|[^\w\s]", text)`. This still distinguishes "apart" from "a part". The targets often include spaces before punctuation and markers like `@-@`.
+
+| Model | Exact S / N / C / E | Additional spacing-only differences S / N / C / E | Same IDs C vs E | Strict losses / gains C to E |
+|---|---:|---:|---:|---:|
+| Qwen4 | 8 / 7 / 7 / 7 | 14 / 14 / 14 / 14 | 37/39 | 0 / 0 |
+| Qwen2.5 | 4 / 3 / 3 / 2 | 11 / 10 / 11 / 11 | 35/39 | 1 / 0 |
+
+Qwen4 changed two incorrect answers, one only in spacing. On article 41, all three drafters removed the markers around a hyphen that S copied correctly. Qwen2.5 changed four answers between C and E. Two changes affected only spacing. Another changed "watchers" to "viewers". Both versions of that reply already failed the exact check.
+
+The one additional strict failure on Qwen2.5, article 50, removed three spaces before punctuation. All four responses had 61 IDs including EOS. At one-based positions 33 and 60, E returned 13 (`"."`) instead of 659 (`" ."`). At position 48 it returned 11 (`","`) instead of 1154 (`" ,"`). The other 58 IDs agreed. Each missing space belonged to the punctuation token.
+
+For each model, check 152 documentation replies (19 passages, four modes, two passes) and 156 WikiText replies (39 passages, four modes). Compare each response length in IDs with `tokens_predicted` and `timings.predicted_n`. Load the model vocabulary and concatenate the bytes returned by `llama_token_to_piece` on each ID, with `lstrip=0` and `special=false`. The bytes matched `content` in all 616 cases. These replies used non-streaming requests.
+
+A separate Python replay of C and E covered the 64 structured requests in four passes per model, the copy and record comparison, five short continuations, long continuations, both alternative ceilings, the two transcription sets and all 13 Gemma inputs. It reproduced every accepted and proposed count in 1712 responses, including 1464 ending at EOS. These are response counts including repeats.
+
+At `5bf245e`, `Ranking.origin` adds a converse to the sufficient conditions in `Ranking.fills`. If this step changes the proposal, some supplied start has a suffix of the claimed length in both histories, and the result equals the full budget read from that start within the warm prompt. Rocq checked all six specification modules and 2078 generated equations again without added axioms. The main SMT checks still total 119 pairs per solver. With the additional early-copy experiment, `poc-branch` passed 24 pairs per solver, its Rocq checks and 83 Python tests.
