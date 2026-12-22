@@ -793,6 +793,51 @@ Theorem first_prompt warmup available kept :
   step false warmup true available kept = (true, available).
 Proof. destruct warmup; reflexivity. Qed.
 
+(* Relate a retained window to the initial prompt, even after several shifts. *)
+Definition sourced (warm : list nat) start ids count :=
+  count <= length ids /\ (0 < count -> firstn count ids = skipn start warm).
+
+Lemma loaded warm start :
+  sourced warm start (skipn start warm) (length (skipn start warm)).
+Proof. split; [lia | intros; apply firstn_all]. Qed.
+
+Lemma cleared warm start ids : sourced warm start ids 0.
+Proof. unfold sourced. lia. Qed.
+
+Lemma appended warm start ids count more :
+  sourced warm start ids count -> sourced warm start (ids ++ more) count.
+Proof.
+  intros [bound same]. split; [rewrite app_length; lia |].
+  rewrite firstn_app. replace (count - length ids) with 0 by lia.
+  now rewrite firstn_O, app_nil_r.
+Qed.
+
+Lemma rebuilt warm previous next old now count :
+  sourced warm previous old count ->
+  sourced warm next now (carry previous next count old now).
+Proof.
+  intros [bound same]. destruct (carried previous next count old now bound) as [size kept].
+  split; [exact size |]. intros positive.
+  destruct (kept positive) as [moved [endpos prefix]].
+  rewrite prefix, same by lia. rewrite skipn_skipn. f_equal. lia.
+Qed.
+
+Theorem copied warm start ids sample positions count cap budget prior :
+  sourced warm start ids count -> 0 < cap -> budget <= cap ->
+  let d := Ranking.draft ids sample positions count cap budget prior in
+  d <> prior ->
+  exists pos, In pos positions /\ start + pos + cap <= length warm /\
+    length d = budget /\ d = firstn budget (skipn (start + pos) warm).
+Proof.
+  intros [bound same] positive limit d changed.
+  destruct (Ranking.origin ids sample positions count cap budget prior bound limit changed)
+    as [pos [suffix [member [room [_ [_ [_ [_ [size source]]]]]]]]].
+  specialize (same ltac:(lia)).
+  rewrite same, skipn_skipn, Nat.add_comm in source.
+  apply (f_equal (@length nat)) in same. rewrite firstn_length, skipn_length in same.
+  exists pos. repeat split; try assumption; lia.
+Qed.
+
 End Prompt.
 
 Print Assumptions Prompt.eligible.
@@ -804,3 +849,8 @@ Print Assumptions Prompt.advanced.
 Print Assumptions Prompt.no_promotion.
 Print Assumptions Prompt.invalid_reset.
 Print Assumptions Prompt.first_prompt.
+Print Assumptions Prompt.loaded.
+Print Assumptions Prompt.cleared.
+Print Assumptions Prompt.appended.
+Print Assumptions Prompt.rebuilt.
+Print Assumptions Prompt.copied.
